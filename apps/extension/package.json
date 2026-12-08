@@ -17,12 +17,12 @@
     "react-dom": "19.3.1"
   },
   "devDependencies": {
-    "@tailwindcss/vite": "4.3.3",
+    "@tailwindcss/vite": "4.3.5",
     "@types/react": "latest",
     "@types/react-dom": "latest",
     "@wxt-dev/module-react": "1.2.2",
-    "tailwindcss": "4.3.3",
-    "vite": "^8.3.5",
-    "wxt": "0.21.4"
+    "tailwindcss": "4.3.5",
+    "vite": "^8.4.0",
+    "wxt": "0.21.5"
   }
 }
