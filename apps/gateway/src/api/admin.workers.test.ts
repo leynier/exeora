@@ -265,7 +265,7 @@ describe("admin actions", () => {
       .where(eq(schema.devices.id, "dev_subject_online"))
       .get();
 
-    expect(device?.revokedAt).not.toBeNull();
+    expect(device?.revokedAt).toBeInstanceOf(Date);
   });
 
   it("returns 404 when the machine is not that user's", async () => {
@@ -287,7 +287,7 @@ describe("admin actions", () => {
       .where(eq(schema.projectClients.id, "pcl_subject"))
       .get();
 
-    expect(client?.revokedAt).not.toBeNull();
+    expect(client?.revokedAt).toBeInstanceOf(Date);
   });
 
   it("deletes another user and cascades their rows", async () => {

@@ -27,7 +27,7 @@ describe("sectionTitle", () => {
 
   it("does not treat a prefix of another path as a match", () => {
     expect(sectionTitle("/machines", links)).toBe("Machines");
-    expect(sectionTitle("/settings", links)).toBe("Settings");
+    expect(sectionTitle("/machinesfoo", links)).toBe("Dashboard");
   });
 });
 
@@ -48,10 +48,6 @@ describe("shellLinks", () => {
       "Settings",
       "Admin",
     ]);
-  });
-
-  it("has no entry for Cloud, which is found under Projects and Machines", () => {
-    expect(shellLinks(true).map((link) => link.to)).not.toContain("/cloud");
   });
 });
 

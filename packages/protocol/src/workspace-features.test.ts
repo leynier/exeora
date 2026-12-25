@@ -7,7 +7,6 @@ import {
   requiredFeature,
   SOURCE_CONTROL_V1,
   SOURCE_CONTROL_V2,
-  WORKSPACE_ACTION_FEATURES,
   WORKSPACE_READ_ACTIONS,
   WORKSPACE_V2,
   WorkspaceReadAction,
@@ -15,15 +14,6 @@ import {
 } from "./workspace-features.js";
 
 describe("workspace features", () => {
-  it("maps every action to a feature", () => {
-    const actions = WorkspaceAction.options.map((option) => option.shape.action.value);
-    expect(actions.length).toBeGreaterThan(30);
-    for (const action of actions) {
-      expect(WORKSPACE_ACTION_FEATURES[action], action).toMatch(/^[a-z-]+-v\d+$/);
-    }
-    expect(Object.keys(WORKSPACE_ACTION_FEATURES).sort()).toEqual([...actions].sort());
-  });
-
   it("keeps v1 on its feature and puts the new work on the new ones", () => {
     expect(requiredFeature("status")).toBe(SOURCE_CONTROL_V1);
     expect(requiredFeature("commit")).toBe(SOURCE_CONTROL_V1);

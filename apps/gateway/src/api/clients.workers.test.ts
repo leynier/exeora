@@ -64,7 +64,7 @@ describe("revoking", () => {
       .from(schema.projectClients)
       .where(eq(schema.projectClients.id, "pcl_one"))
       .get();
-    expect(row?.revokedAt).not.toBeNull();
+    expect(row?.revokedAt).toBeInstanceOf(Date);
   });
 
   it("drops every grant for this client on this project, and only those", async () => {

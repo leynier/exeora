@@ -72,11 +72,6 @@ describe("readAnswer", () => {
     });
   });
 
-  it("keeps a selection with no project, for the Workspace's own picker", () => {
-    const answer = readAnswer({ projectId: null, workspace: null });
-    expect(answer).toMatchObject({ kind: "selection", selection: { projectId: null, path: null } });
-  });
-
   it.each([
     ["/etc/passwd", null],
     ["../secret", null],

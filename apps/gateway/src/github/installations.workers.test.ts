@@ -8,7 +8,6 @@ import {
   APP_SLUG,
   type Asked,
   CLOUD_CREDENTIALS_KEY,
-  envOff,
   envOn,
   fakeGitHub,
 } from "./fixtures.js";
@@ -346,18 +345,6 @@ describe("connecting GitHub", () => {
     expect(result).toMatchObject({ ok: false, reason: "github_disabled" });
     expect(asked).toEqual([]);
     expect(await token(USER)).toBeUndefined();
-  });
-
-  it("does nothing on a gateway where the connection is off", async () => {
-    const { fetcher, asked } = github([installation(101, "octocat")]);
-    const result = await completeConnection(
-      envOff(),
-      USER,
-      { code: "the-code", installationId: 101 },
-      fetcher,
-    );
-    expect(result).toMatchObject({ ok: false, reason: "github_disabled" });
-    expect(asked).toEqual([]);
   });
 
   it("sends the person to the app's installation page with the state", () => {

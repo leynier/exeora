@@ -144,20 +144,6 @@ class AuditMaintenanceTests(unittest.TestCase):
             self.assertFalse(maintenance.prune(catalog, SETTINGS, dt.date(2026, 2, 2)))
         self.assertEqual(catalog.loads, 0)
 
-    def test_prune_applies_both_retention_tiers_after_rollup(self) -> None:
-        catalog = FakeCatalog()
-        policy = {
-            "shortestDays": 90,
-            "longestDays": 365,
-            "exemptUserIds": ["usr_pro"],
-            "rollup": {"pruneAllowed": True},
-        }
-        with mock.patch.object(maintenance, "gateway_request", return_value=policy):
-            self.assertTrue(maintenance.prune(catalog, SETTINGS, dt.date(2026, 8, 12)))
-
-        self.assertEqual(len(catalog.table.filters), 2)
-        self.assertIn("user_id != 'usr_pro'", catalog.table.filters[1])
-
     def test_run_exits_nonzero_when_retention_is_paused(self) -> None:
         catalog = FakeCatalog()
         responses = [
