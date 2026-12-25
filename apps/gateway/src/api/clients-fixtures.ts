@@ -187,3 +187,51 @@ export const surviving = async () => {
     .all();
   return { clients: clients.map((row) => row.id) };
 };
+
+/** The real database, counting round trips: a batch is one, whatever it holds. */
+export function countedDatabase() {
+  const trips = { count: 0 };
+  const originals = new WeakMap<object, D1PreparedStatement>();
+
+  const counted = (statement: D1PreparedStatement): D1PreparedStatement => {
+    const proxy = new Proxy(statement, {
+      get(target, key) {
+        const value = Reflect.get(target, key, target);
+        if (typeof value !== "function") return value;
+        return (...args: unknown[]) => {
+          if (key === "bind") return counted(value.apply(target, args));
+          trips.count += 1;
+          return value.apply(target, args);
+        };
+      },
+    });
+    originals.set(proxy, statement);
+    return proxy;
+  };
+
+  const DB = {
+    prepare: (query: string) => counted(env.DB.prepare(query)),
+    batch: (statements: D1PreparedStatement[]) => {
+      trips.count += 1;
+      return env.DB.batch(statements.map((statement) => originals.get(statement) ?? statement));
+    },
+  } as unknown as D1Database;
+
+  return { DB, trips };
+}
+
+/** Makes the last write of an access change fail, after the project rows were written. */
+export async function whileAccountClientsRefuseWrites(run: () => Promise<void>) {
+  for (const event of ["INSERT", "UPDATE"]) {
+    await env.DB.prepare(
+      `CREATE TRIGGER refuse_${event} BEFORE ${event} ON account_clients
+       BEGIN SELECT RAISE(ABORT, 'refused by the test'); END`,
+    ).run();
+  }
+  try {
+    await run();
+  } finally {
+    await env.DB.prepare("DROP TRIGGER refuse_INSERT").run();
+    await env.DB.prepare("DROP TRIGGER refuse_UPDATE").run();
+  }
+}
