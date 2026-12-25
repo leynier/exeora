@@ -1,4 +1,5 @@
 import { expect, type Page, test } from "@playwright/test";
+import { signedIn } from "./dashboard-mock.js";
 
 const user = {
   id: "usr_admin",
@@ -27,14 +28,6 @@ const subject = {
   lastActivityAt: Date.now(),
   cloudEnabled: false,
 };
-
-async function signedIn(page: Page) {
-  await page.addInitScript(() => {
-    if (!window.location.pathname.startsWith("/dashboard")) return;
-    sessionStorage.setItem("exeora.access_token", "e2e-token");
-    sessionStorage.setItem("exeora.expires_at", String(Date.now() + 3_600_000));
-  });
-}
 
 async function mockApi(page: Page) {
   await page.route("**/api/**", async (route) => {

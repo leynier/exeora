@@ -1,4 +1,5 @@
-import { expect, type FrameLocator, type Page, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
+import { comment, openReview, selectFirstLine, waiting } from "./comment-steps.js";
 import {
   callAppTool,
   changeHostContext,
@@ -82,33 +83,6 @@ async function openPanel(page: Page, scenario: Partial<HostScenario> = {}) {
     result: place({ path: "src/main.ts", tab: "explorer" }),
     ...scenario,
   });
-}
-
-/** Selects the first line of the open file in the editor. */
-async function selectFirstLine(page: Page, panel: FrameLocator) {
-  const editor = panel.locator(".cm-content");
-  await expect(editor).toContainText("export const answer = 42;");
-  await editor.locator(".cm-line").first().click();
-  await page.keyboard.press("Home");
-  await page.keyboard.press("Shift+End");
-}
-
-async function comment(panel: FrameLocator, button: string, text: string) {
-  await panel.getByRole("button", { name: button }).click();
-  const dialog = panel.getByRole("dialog", { name: "Comment on the selection" });
-  await dialog.getByLabel("Comment").fill(text);
-  await dialog.getByRole("button", { name: "Add comment" }).click();
-  await expect(dialog).toBeHidden();
-}
-
-async function openReview(panel: FrameLocator) {
-  await panel.getByRole("button", { name: /^Comments, \d+ waiting$/ }).click();
-  return panel.getByRole("dialog", { name: "Comments" });
-}
-
-/** The comments waiting in the review, apart from the batches already attached. */
-function waiting(review: ReturnType<FrameLocator["getByRole"]>) {
-  return review.getByRole("region", { name: "Waiting comments" }).getByRole("listitem");
 }
 
 /** Whatever reached the model, as one string, to search for leaks. */

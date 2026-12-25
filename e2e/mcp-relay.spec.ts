@@ -1,4 +1,5 @@
 import { expect, type FrameLocator, type Page, test } from "@playwright/test";
+import { comment, openReview, selectFirstLine } from "./comment-steps.js";
 import { appRequest, callAppTool, hostLog, openInHost, releaseHeld } from "./mcp-host.js";
 import { relayGateway } from "./panel-relay.js";
 import { mockWorkspaceV2, project } from "./workspace-v2-mock.js";
@@ -180,16 +181,9 @@ test("keeps comment batches attached while the relay moves the panel", async ({ 
     place({ tab: "explorer", path: "readme.md", panelId: PANEL }),
   ]);
   const socket = await gateway.connect(0, PANEL);
-  const editor = panel.locator(".cm-content");
-  await editor.locator(".cm-line").first().click();
-  await page.keyboard.press("Home");
-  await page.keyboard.press("Shift+End");
-  await panel.getByRole("button", { name: "Comment on the selection" }).click();
-  const composer = panel.getByRole("dialog", { name: "Comment on the selection" });
-  await composer.getByLabel("Comment").fill("Keep me attached");
-  await composer.getByRole("button", { name: "Add comment" }).click();
-  await panel.getByRole("button", { name: /^Comments, 1 waiting$/ }).click();
-  const review = panel.getByRole("dialog", { name: "Comments" });
+  await selectFirstLine(page, panel);
+  await comment(panel, "Comment on the selection", "Keep me attached");
+  const review = await openReview(panel);
   await review.getByRole("button", { name: "Add to context" }).click();
   await expect(review.getByText("Exeora Workspace: 1 comment on 1 file")).toBeVisible();
   await review.getByRole("button", { name: "Close" }).click();
@@ -212,15 +206,9 @@ test("closes for good when the host tears the panel down, even with its frame st
   ]);
   const socket = await gateway.connect(0, PANEL);
   // A comment batch attached before the teardown.
-  await panel.locator(".cm-content .cm-line").first().click();
-  await page.keyboard.press("Home");
-  await page.keyboard.press("Shift+End");
-  await panel.getByRole("button", { name: "Comment on the selection" }).click();
-  const composer = panel.getByRole("dialog", { name: "Comment on the selection" });
-  await composer.getByLabel("Comment").fill("Still attached");
-  await composer.getByRole("button", { name: "Add comment" }).click();
-  await panel.getByRole("button", { name: /^Comments, 1 waiting$/ }).click();
-  const review = panel.getByRole("dialog", { name: "Comments" });
+  await selectFirstLine(page, panel);
+  await comment(panel, "Comment on the selection", "Still attached");
+  const review = await openReview(panel);
   await review.getByRole("button", { name: "Add to context" }).click();
   await expect(review.getByText("Exeora Workspace: 1 comment on 1 file")).toBeVisible();
   await review.getByRole("button", { name: "Close" }).click();

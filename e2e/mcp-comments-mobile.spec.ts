@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { selectFirstLine } from "./comment-steps.js";
 import { hostLog, openInHost } from "./mcp-host.js";
 import { mockWorkspaceV2, project } from "./workspace-v2-mock.js";
 
@@ -21,11 +22,7 @@ test("comments and adds them on a narrow panel", async ({ page }) => {
       },
     },
   });
-  const editor = panel.locator(".cm-content");
-  await expect(editor).toContainText("export const answer = 42;");
-  await editor.locator(".cm-line").first().click();
-  await page.keyboard.press("Home");
-  await page.keyboard.press("Shift+End");
+  await selectFirstLine(page, panel);
   await panel.getByRole("button", { name: "Comment on the selection" }).click();
 
   const composer = panel.getByRole("dialog", { name: "Comment on the selection" });

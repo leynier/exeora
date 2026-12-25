@@ -1,13 +1,10 @@
-import { expect, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
 import { openWorkspace, signedIn } from "./dashboard-mock.js";
 import { aiStatus, mockWorkspaceV2, project } from "./workspace-v2-mock.js";
 
-test("requires replacing a retired plan preference explicitly before saving API-key settings", async ({
-  page,
-}) => {
-  await signedIn(page);
-  await mockWorkspaceV2(page, { ai: true });
-  await page.route("**/api/ai", (route) =>
+/** ChatGPT linked by an API key, with these settings changed. */
+const mockKeyedAi = (page: Page, settings: Record<string, unknown>) =>
+  page.route("**/api/ai", (route) =>
     route.fulfill({
       status: 200,
       json: {
@@ -17,17 +14,23 @@ test("requires replacing a retired plan preference explicitly before saving API-
             ? { ...provider, linked: { kind: "api_key", accountLabel: null } }
             : provider,
         ),
-        settings: {
-          ...aiStatus.settings,
-          defaultProvider: "chatgpt",
-          operations: {
-            ...aiStatus.settings.operations,
-            commit: { ...aiStatus.settings.operations.commit, model: "retired-machine-model" },
-          },
-        },
+        settings: { ...aiStatus.settings, ...settings },
       },
     }),
   );
+
+test("requires replacing a retired plan preference explicitly before saving API-key settings", async ({
+  page,
+}) => {
+  await signedIn(page);
+  await mockWorkspaceV2(page, { ai: true });
+  await mockKeyedAi(page, {
+    defaultProvider: "chatgpt",
+    operations: {
+      ...aiStatus.settings.operations,
+      commit: { ...aiStatus.settings.operations.commit, model: "retired-machine-model" },
+    },
+  });
   await openWorkspace(page, "/dashboard/settings");
   const choice = page.getByRole("button", { name: /^Default provider/ });
   await expect(choice).toContainText("Previous ChatGPT plan (not linked)");
@@ -53,26 +56,12 @@ for (const [operation, label] of [
   test(`requires a named provider for the retired ${operation} override`, async ({ page }) => {
     await signedIn(page);
     await mockWorkspaceV2(page, { ai: true });
-    await page.route("**/api/ai", (route) =>
-      route.fulfill({
-        status: 200,
-        json: {
-          ...aiStatus,
-          providers: aiStatus.providers.map((provider) =>
-            provider.id === "openai"
-              ? { ...provider, linked: { kind: "api_key", accountLabel: null } }
-              : provider,
-          ),
-          settings: {
-            ...aiStatus.settings,
-            operations: {
-              ...aiStatus.settings.operations,
-              [operation]: { ...aiStatus.settings.operations[operation], provider: "chatgpt" },
-            },
-          },
-        },
-      }),
-    );
+    await mockKeyedAi(page, {
+      operations: {
+        ...aiStatus.settings.operations,
+        [operation]: { ...aiStatus.settings.operations[operation], provider: "chatgpt" },
+      },
+    });
     await openWorkspace(page, "/dashboard/settings");
     await expect(page.getByRole("button", { name: "Save settings", exact: true })).toBeDisabled();
     await page.getByRole("button", { name: new RegExp(`^${label} provider`) }).click();
@@ -161,20 +150,7 @@ test("blocks Ship before mutations when the previous plan would use an API key",
         mutations.push(request.url());
     },
   });
-  await page.route("**/api/ai", (route) =>
-    route.fulfill({
-      status: 200,
-      json: {
-        ...aiStatus,
-        providers: aiStatus.providers.map((provider) =>
-          provider.id === "openai"
-            ? { ...provider, linked: { kind: "api_key", accountLabel: null } }
-            : provider,
-        ),
-        settings: { ...aiStatus.settings, defaultProvider: "chatgpt" },
-      },
-    }),
-  );
+  await mockKeyedAi(page, { defaultProvider: "chatgpt" });
   await openWorkspace(page, `/dashboard/workspace?project=${project.id}`);
   await page
     .getByRole("complementary", { name: "Source Control" })
