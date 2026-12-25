@@ -14,11 +14,11 @@ import { dispatch, ownedTarget, targetQuery, workspaceError } from "../api/works
 import { beginAudit, finishAudit } from "../audit.js";
 import { AI_PROVIDER_IDS, type AiOperation, type AiProviderId } from "../db/schema-ai.js";
 import "../env.js";
+import { outbound } from "../github/outbound.js";
 import { uiClientName } from "../props.js";
 import { defaultModel } from "./catalog.js";
 import { cleanupCommitMessage, cleanupPullRequest } from "./cleanup.js";
 import { current, linkedProviders } from "./credentials.js";
-import { outbound } from "./outbound.js";
 import { commitPrompt, type Prompt, pullRequestPrompt } from "./prompts.js";
 import { GENERATE_TIMEOUT_MS, withTimeout } from "./providers/http.js";
 import { aiConfig, offeredProvider } from "./providers/index.js";

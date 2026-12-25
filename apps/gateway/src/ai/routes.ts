@@ -4,10 +4,10 @@ import { Hono } from "hono";
 import { z } from "zod";
 import type { ApiEnv } from "../api/router.js";
 import "../env.js";
+import { outbound } from "../github/outbound.js";
 import { curatedModels } from "./catalog.js";
 import { current, forgetCredential, linkedProviders, storeCredential } from "./credentials.js";
 import { deleteLogin, readLogin, storeLogin } from "./logins.js";
-import { outbound } from "./outbound.js";
 import {
   type AiConfig,
   aiConfig,

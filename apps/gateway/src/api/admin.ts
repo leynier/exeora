@@ -6,8 +6,10 @@ import { revokeOwnedDevice } from "../cloud/revoke.js";
 import { db, schema } from "../db/client.js";
 import { NOWHERE_KIND } from "../nowhere.js";
 import { normalizeEmail } from "../oauth/users.js";
-import { deviceOnline, deviceOnlineSql, isDeviceOnline, presenceCutoff } from "../presence.js";
+import { deviceOnline, isDeviceOnline, presenceCutoff } from "../presence.js";
 import { queryWarehouseCalls } from "../warehouse-calls.js";
+import { toClientView } from "./clients.js";
+import { toDeviceView } from "./devices.js";
 import { deleteAccount, revokeClient } from "./ops.js";
 
 /**
@@ -141,7 +143,7 @@ admin.get("/api/admin/users", async (c) => {
           Number,
         ),
       devicesOnline:
-        sql<number>`(select count(*) from ${schema.devices} where ${schema.devices.userId} = ${outerUserId} and ${deviceOnlineSql()})`.mapWith(
+        sql<number>`(select count(*) from ${schema.devices} where ${schema.devices.userId} = ${outerUserId} and ${deviceOnline()})`.mapWith(
           Number,
         ),
       projects:
@@ -164,22 +166,7 @@ admin.get("/api/admin/users", async (c) => {
     .orderBy(desc(schema.users.createdAt))
     .all();
 
-  return c.json(
-    rows.map((row) => ({
-      id: row.id,
-      email: row.email,
-      name: row.name,
-      avatarUrl: row.avatarUrl,
-      createdAt: row.createdAt.getTime(),
-      cloudEnabled: row.cloudEnabled,
-      devices: row.devices,
-      devicesOnline: row.devicesOnline,
-      projects: row.projects,
-      clients: row.clients,
-      toolCalls: row.toolCalls,
-      lastActivityAt: row.lastActivityAt ?? null,
-    })),
-  );
+  return c.json(rows.map((row) => ({ ...row, createdAt: row.createdAt.getTime() })));
 });
 
 admin.get("/api/admin/users/:id", async (c) => {
@@ -257,17 +244,7 @@ admin.get("/api/admin/users/:id", async (c) => {
     clients: activeClients,
     toolCalls: Number(toolCallCount?.n ?? 0),
     lastActivityAt: lastActivity?.at?.getTime() ?? null,
-    machineList: devices.map((device) => ({
-      id: device.id,
-      name: device.name,
-      platform: device.platform,
-      kind: device.kind,
-      cliVersion: device.cliVersion,
-      online: isDeviceOnline(device, cutoff),
-      lastSeenAt: device.lastSeenAt?.getTime() ?? null,
-      revokedAt: device.revokedAt?.getTime() ?? null,
-      createdAt: device.createdAt.getTime(),
-    })),
+    machineList: devices.map((device) => toDeviceView(device, isDeviceOnline(device, cutoff))),
     projectList: projects.map((project) => ({
       id: project.id,
       name: project.name,
@@ -276,19 +253,7 @@ admin.get("/api/admin/users/:id", async (c) => {
       localPath: project.localPath,
       createdAt: project.createdAt.getTime(),
     })),
-    clientList: clients.map((client) => ({
-      id: client.id,
-      projectId: client.projectId,
-      endpoint: client.endpoint,
-      clientId: client.clientId,
-      clientName: client.clientName,
-      clientUri: client.clientUri,
-      mcpName: client.mcpName,
-      mcpVersion: client.mcpVersion,
-      authorizedAt: client.authorizedAt.getTime(),
-      lastUsedAt: client.lastUsedAt?.getTime() ?? null,
-      revokedAt: client.revokedAt?.getTime() ?? null,
-    })),
+    clientList: clients.map(toClientView),
     recentCalls,
   });
 });

@@ -110,7 +110,7 @@ export async function dispatchMcpToDevice(
     );
   }
 
-  const fail = async (error: ExeoraError): Promise<never> => {
+  const fail = async (error: unknown): Promise<never> => {
     await record(env, {
       userId,
       projectId,
@@ -118,7 +118,7 @@ export async function dispatchMcpToDevice(
       caller,
       audit,
       status: "error",
-      errorCode: error.code,
+      errorCode: error instanceof ExeoraError ? error.code : "INTERNAL_ERROR",
       endpoint,
     });
     throw error;
@@ -176,17 +176,7 @@ export async function dispatchMcpToDevice(
     });
     return { kind: "value", value };
   } catch (error) {
-    await record(env, {
-      userId,
-      projectId,
-      tool: tool.exposedName,
-      caller,
-      audit,
-      status: "error",
-      errorCode: error instanceof ExeoraError ? error.code : "INTERNAL_ERROR",
-      endpoint,
-    });
-    throw error;
+    return fail(error);
   }
 }
 

@@ -83,7 +83,8 @@ clients.delete("/api/clients/:id/permanently", async (c) => {
 
   return c.json({ ok: true });
 });
-function toClientView(client: typeof schema.projectClients.$inferSelect) {
+
+export function toClientView(client: typeof schema.projectClients.$inferSelect) {
   return {
     id: client.id,
     projectId: client.projectId,

@@ -4,7 +4,7 @@ import {
   PRESENCE_SIGNAL_INTERVAL_MS,
   PRESENCE_TIMEOUT_MS,
 } from "@exeora/protocol";
-import { and, gt, isNull, type SQL, sql } from "drizzle-orm";
+import { and, gt, isNull, type SQL } from "drizzle-orm";
 import { observeD1 } from "./cost-metrics.js";
 import { schema } from "./db/client.js";
 import "./env.js";
@@ -40,14 +40,6 @@ export function deviceOnline(cutoff = presenceCutoff()): SQL {
     isNull(schema.devices.disconnectedAt),
     gt(schema.devices.lastSeenAt, cutoff),
   ) as SQL;
-}
-
-/**
- * The same predicate as a raw fragment, for the admin panel's counts: those are
- * correlated subselects written in SQL and cannot take a builder condition.
- */
-export function deviceOnlineSql(cutoffMs = presenceCutoff().getTime()): SQL {
-  return sql`${schema.devices.revokedAt} is null and ${schema.devices.disconnectedAt} is null and ${schema.devices.lastSeenAt} > ${cutoffMs}`;
 }
 
 /** The same predicate over a row already in memory. */

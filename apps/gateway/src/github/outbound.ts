@@ -1,9 +1,9 @@
 /**
- * The fetcher the routes reach GitHub with.
+ * The fetcher the routes reach GitHub and the AI providers with.
  *
- * Everything under `github/` takes its fetcher as an argument. A route has
- * nobody to take one from, so it asks here, and a test that drives a route
- * puts a fake in its place for as long as it runs.
+ * Everything under `github/` and `ai/` takes its fetcher as an argument. A
+ * route has nobody to take one from, so it asks here, and a test that drives a
+ * route puts a fake in its place for as long as it runs.
  */
 
 // Wrapped: the runtime's fetch throws when called as a method of anything.
