@@ -40,7 +40,7 @@ test("a branch can be clicked", async ({ page }) => {
   await page.getByRole("button", { name: "Current branch main" }).click();
   await page
     .getByRole("dialog", { name: "Branches" })
-    .getByRole("button", { name: /experiment/ })
+    .getByRole("option", { name: /experiment/ })
     .first()
     .click();
   await expect(page.getByRole("button", { name: "Current branch experiment" })).toBeVisible();
