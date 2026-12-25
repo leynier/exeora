@@ -141,7 +141,6 @@ describe("the shell", () => {
     const { deps, connect, ask } = world();
     ask(connect(), { kind: "signOut" });
     await vi.waitFor(() => expect(deps.signOut).toHaveBeenCalled());
-    expect(deps.signOut).toHaveBeenCalled();
   });
 
   it("tells a newer panel it does not know a request", async () => {

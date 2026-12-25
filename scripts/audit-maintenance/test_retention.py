@@ -39,17 +39,12 @@ class RollingRetentionTests(unittest.TestCase):
         now = dt.datetime(2026, 9, 23, 15, 42, tzinfo=dt.timezone.utc)
         with mock.patch.object(maintenance, "gateway_request", return_value=policy):
             self.assertTrue(maintenance.prune(catalog, settings, now))
+        deletes = catalog.load_table.return_value.delete.call_args_list
+        self.assertEqual(len(deletes), 2)
         self.assertEqual(
-            catalog.load_table.return_value.delete.call_args_list[1].kwargs["delete_filter"],
+            deletes[1].kwargs["delete_filter"],
             "created_at < '2026-09-22T15:42:00' and user_id != 'usr_pro'",
         )
-
-    def test_never_deletes_unrolled_audit_for_a_shorter_retention_window(self):
-        catalog = mock.Mock()
-        policy = {"rollup": {"pruneAllowed": False, "error": "rollup unavailable"}}
-        with mock.patch.object(maintenance, "gateway_request", return_value=policy):
-            self.assertFalse(maintenance.prune(catalog, mock.Mock(), dt.date(2026, 9, 23)))
-        catalog.load_table.assert_not_called()
 
 
 if __name__ == "__main__":

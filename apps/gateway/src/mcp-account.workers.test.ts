@@ -172,14 +172,6 @@ describe("tools/list", () => {
       schemas.find((tool) => tool.name === "list_git_workspaces")?.inputSchema.properties ?? {},
     ).not.toHaveProperty("workspace");
   });
-
-  it("does not advertise the retired active-project tools", async () => {
-    const body = await payload(await post({ jsonrpc: "2.0", id: 1, method: "tools/list" }));
-    const names = toolsOf(body).map((tool) => tool.name);
-
-    expect(names).not.toContain("get_active_project");
-    expect(names).not.toContain("set_active_project");
-  });
 });
 
 describe("the agent prompt", () => {

@@ -103,7 +103,6 @@ describe("CommentStore", () => {
   });
 
   it("lets restored comments over the limit be trimmed by hand, not dropped", () => {
-    const saved = new CommentStore();
     const drafts = Array.from({ length: 26 }, (_, i) => ({
       id: `r${i}`,
       source: SELECTED.source,
@@ -119,7 +118,6 @@ describe("CommentStore", () => {
     expect(store.get().error).toContain("At most 25");
     store.remove("r0");
     expect(store.begin()).toHaveLength(25);
-    expect(saved.get().drafts).toEqual([]);
   });
 
   it("keeps working, in memory, when the widget state refuses to be read", () => {

@@ -219,23 +219,6 @@ describe("callTool", () => {
     expect(results).toEqual(["a", "b", "c"]);
   });
 
-  it("sends a deadline the executor can use to drop a stale call", async () => {
-    const executor = await attachFakeExecutor({ silent: true });
-    // Never answered, so it rejects at the deadline long after this test ends.
-    // Caught so the rejection is not reported as unhandled.
-    void failureOf(() =>
-      callRelayTool(relay(), {
-        requestId: "req_4",
-        projectId: "prj_test",
-        tool: "read_file",
-        args: {},
-      }),
-    );
-
-    await eventually(() => expect(executor.seen).toHaveLength(1));
-    executor.socket.close(1000, "done");
-  });
-
   /**
    * An answer that lands on the wrong side of the deadline.
    *

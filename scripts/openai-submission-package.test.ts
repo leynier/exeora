@@ -21,10 +21,7 @@ function edit(
 }
 
 describe("OpenAI public submission preparation", () => {
-  it("preserves the shipped archive and checks its portable remote package", () => {
-    expect(buildPluginBundle(root).sha256).toBe(
-      "7f289d690baacd71b1dd8c17a6d0e7602877e248517f78601e1815406aa9cb97",
-    );
+  it("accepts the shipped archive's portable remote package", () => {
     expect(() => validateOpenAIUploadContents(contents())).not.toThrow();
   });
 

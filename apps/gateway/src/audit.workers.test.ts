@@ -111,7 +111,7 @@ describe("audit pipeline event", () => {
       .from(schema.auditOutbox)
       .where(eq(schema.auditOutbox.id, handle.id))
       .get();
-    expect(accepted?.acceptedAt).not.toBeNull();
+    expect(accepted?.acceptedAt).toBeInstanceOf(Date);
   });
 
   it("includes workspace identity in frozen worktree columns after the v2 stream is configured", async () => {

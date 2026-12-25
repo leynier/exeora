@@ -104,7 +104,7 @@ describe("resolving where a call goes", () => {
       clientId: CLIENT,
     });
 
-    expect(target?.clientRevokedAt).not.toBeNull();
+    expect(target?.clientRevokedAt).toBeInstanceOf(Date);
   });
 
   it("does not hold one client's revocation against another", async () => {

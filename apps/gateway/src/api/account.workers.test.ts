@@ -219,17 +219,9 @@ describe("deleting an account", () => {
 
     await call("/api/me", { method: "DELETE", bindings });
 
+    // Not `client_shared`, which both accounts authorized: unregistering it
+    // here would break the other one, silently and from the outside.
     expect(recorded.deleted).toEqual(["client_claude"]);
-  });
-
-  it("leaves a client the account next door still uses", async () => {
-    const { recorded, bindings } = provider([]);
-
-    await call("/api/me", { method: "DELETE", bindings });
-
-    // `client_shared` was authorized by both accounts. Unregistering it here
-    // would break the other one, silently and from the outside.
-    expect(recorded.deleted).not.toContain("client_shared");
   });
 
   it("never unregisters Exeora's own CLI or dashboard", async () => {

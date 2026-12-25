@@ -219,14 +219,13 @@ describe("ContextWriter", () => {
   it("takes the host's latest snapshot over this write when an older batch went meanwhile", async () => {
     const h = host();
     const writer = new ContextWriter(h.fake, 0);
-    const first = await writer.publish([DRAFT]);
+    await writer.publish([DRAFT]);
     h.fake.during = () => writer.fromHost({ updateId: "host-removed", content: [] });
     await expect(writer.publish([{ ...DRAFT, id: "d2" }])).rejects.toThrow(CHANGED_MEANWHILE);
     await settle();
     expect(writer.batches()).toEqual([]);
     const last = h.writes.at(-1)?.content.map((block) => block._meta?.["exeora/batch"]);
     expect(last).toEqual([]);
-    expect(last).not.toContain(first.id);
   });
 
   it("tells links to different resources apart, so a changed one is no echo", async () => {

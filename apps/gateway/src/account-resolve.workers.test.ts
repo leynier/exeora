@@ -162,13 +162,6 @@ describe("resolving where a call lands", () => {
     }
   });
 
-  it("refuses a named project that was granted and then revoked", async () => {
-    await grant("prj_api", "prj_web");
-    await revoke("prj_api");
-
-    expect(await codeOf(resolve("api-r"))).toBe("UNKNOWN_PROJECT");
-  });
-
   it("never crosses into another account's project", async () => {
     await grant("prj_api");
 

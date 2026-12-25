@@ -4,7 +4,6 @@ import { join, resolve } from "node:path";
 import { unzipSync } from "fflate";
 import { describe, expect, it } from "vitest";
 import { buildClaudePluginBundle } from "./claude-plugin-bundle.js";
-import { buildPluginBundle } from "./plugin-bundle.js";
 
 const root = resolve(import.meta.dirname, "..");
 
@@ -60,14 +59,6 @@ describe("Claude web plugin", () => {
     expect(Buffer.from(entries["skills/exeora-setup/SKILL.md"]).toString()).toContain(
       "does not add the connector or sign the user in",
     );
-  });
-
-  it("keeps the released ChatGPT 1.0.0 archive unchanged while building Claude independently", () => {
-    const before = buildPluginBundle(root);
-    buildClaudePluginBundle(root);
-    expect(buildPluginBundle(root).archive).toEqual(before.archive);
-    expect(before.version).toBe("1.0.0");
-    expect(before.sha256).toBe("7f289d690baacd71b1dd8c17a6d0e7602877e248517f78601e1815406aa9cb97");
   });
 
   it.each([

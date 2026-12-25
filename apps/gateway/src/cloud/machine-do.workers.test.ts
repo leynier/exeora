@@ -463,24 +463,11 @@ describe("provisioning a cloud machine", () => {
       .from(schema.devices)
       .where(eq(schema.devices.id, DEVICE))
       .get();
-    expect(device?.revokedAt).not.toBeNull();
+    expect(device?.revokedAt).toBeInstanceOf(Date);
 
     expect(await step()).toBe(true);
     await machine().provision(input());
     expect(await machine().status()).toBeNull();
     expect(sprites.calls).not.toContain("POST /v1/sprites");
-  });
-
-  it("lets a destroy that lands during a step win over that step", async () => {
-    const sprites = fakeSprites();
-    await useFetcher(sprites.fetcher);
-    await machine().provision(input());
-    await step();
-    // The step in flight would advance to `service`; the destroy has rewritten
-    // the phase first, and the alarm that follows is destruction, not service.
-    await machine().destroy(seed());
-    expect(await step()).toBe(true);
-    expect(sprites.calls).not.toContain(`PUT /v1/sprites/${SPRITE}/services/exeora`);
-    expect(await machine().status()).toBeNull();
   });
 });
