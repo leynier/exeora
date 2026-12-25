@@ -1,4 +1,5 @@
 import { expect, type Page, test } from "@playwright/test";
+import { comment, openReview, selectFirstLine } from "./comment-steps.js";
 import { mockApi, project, user } from "./dashboard-mock.js";
 import { appRequest, changeHostContext, hostLog, openInHost, releaseHeld } from "./mcp-host.js";
 import { relayGateway } from "./panel-relay.js";
@@ -212,17 +213,9 @@ test("adds Workspace comments to the conversation from the Dashboard in ChatGPT"
   const files = frame.getByRole("tree", { name: "Files" });
   await files.getByRole("treeitem", { name: "src" }).click();
   await files.getByRole("treeitem", { name: "main.ts" }).click();
-  const editor = frame.locator(".cm-content");
-  await expect(editor).toContainText("export const answer = 42;");
-  await editor.locator(".cm-line").first().click();
-  await page.keyboard.press("Home");
-  await page.keyboard.press("Shift+End");
-  await frame.getByRole("button", { name: "Comment on the selection" }).click();
-  const composer = frame.getByRole("dialog", { name: "Comment on the selection" });
-  await composer.getByLabel("Comment").fill("From the Dashboard app");
-  await composer.getByRole("button", { name: "Add comment" }).click();
-  await frame.getByRole("button", { name: "Comments, 1 waiting" }).click();
-  const review = frame.getByRole("dialog", { name: "Comments" });
+  await selectFirstLine(page, frame);
+  await comment(frame, "Comment on the selection", "From the Dashboard app");
+  const review = await openReview(frame);
   await review.getByRole("button", { name: "Add to context" }).click();
   await expect(review.getByRole("region", { name: "Attached to context" })).toBeVisible();
   expect((await hostLog(page)).modelContexts.at(-1)?.content?.[0]?.text).toContain(
@@ -301,24 +294,28 @@ async function openRelayedDashboard(
   return { frame, gateway, pairings };
 }
 
+/**
+ * The gateway's answer to a sign-in it pairs. The page plays the gateway, and
+ * its origin is known by the time pairing is asked for.
+ */
+const paired = (page: Page) => () => ({
+  status: 200,
+  json: {
+    panelId: PANEL,
+    protocol: 1,
+    url: `${new URL(page.url()).origin}/relay-socket?ticket=paired`,
+    expiresAt: Date.now() + 60_000,
+  },
+});
+
 const tickets = async (page: Page) =>
   (await hostLog(page)).calls.filter((call) => call.name === "exeora_panel_relay_ticket");
 
 test("lets ChatGPT move its Workspace only once its own sign-in is paired, until signing out", async ({
   page,
 }) => {
-  // The page plays the gateway; its origin is known once the host is open.
-  let origin = "";
-  const { frame, gateway, pairings } = await openRelayedDashboard(page, () => ({
-    status: 200,
-    json: {
-      panelId: PANEL,
-      protocol: 1,
-      url: `${origin}/relay-socket?ticket=paired`,
-      expiresAt: Date.now() + 60_000,
-    },
-  }));
-  origin = new URL(page.url()).origin;
+  const { frame, gateway, pairings } = await openRelayedDashboard(page, paired(page));
+  const origin = new URL(page.url()).origin;
   // Signed out, ChatGPT controls nothing here and nothing is asked for.
   await expect(
     frame.getByRole("heading", { name: "Sign in to the Exeora Dashboard" }),
@@ -389,25 +386,11 @@ test("leaves ChatGPT without control when the Dashboard is signed in as another 
 test("lands no move the model asked for once the person has gone elsewhere in the Dashboard", async ({
   page,
 }) => {
-  let origin = "";
-  const { frame, gateway } = await openRelayedDashboard(
-    page,
-    () => ({
-      status: 200,
-      json: {
-        panelId: PANEL,
-        protocol: 1,
-        url: `${origin}/relay-socket?ticket=paired`,
-        expiresAt: Date.now() + 60_000,
-      },
-    }),
-    [
-      destination("src/main.ts"),
-      destination("readme.md", { held: true }),
-      destination("src/main.ts", { held: true }),
-    ],
-  );
-  origin = new URL(page.url()).origin;
+  const { frame, gateway } = await openRelayedDashboard(page, paired(page), [
+    destination("src/main.ts"),
+    destination("readme.md", { held: true }),
+    destination("src/main.ts", { held: true }),
+  ]);
   const resolutions = async () =>
     (await hostLog(page)).calls.filter((call) => call.name === "exeora_panel_resolve_navigation")
       .length;
@@ -455,17 +438,7 @@ test("lands no move the model asked for once the person has gone elsewhere in th
 test("ends ChatGPT's control, and never pairs again, once the host tears the Dashboard down", async ({
   page,
 }) => {
-  let origin = "";
-  const { frame, gateway, pairings } = await openRelayedDashboard(page, () => ({
-    status: 200,
-    json: {
-      panelId: PANEL,
-      protocol: 1,
-      url: `${origin}/relay-socket?ticket=paired`,
-      expiresAt: Date.now() + 60_000,
-    },
-  }));
-  origin = new URL(page.url()).origin;
+  const { frame, gateway, pairings } = await openRelayedDashboard(page, paired(page));
   await frame.getByRole("button", { name: "Sign in with a code" }).click();
   const socket = await gateway.connect(0, PANEL);
   await appRequest(page, "ui/resource-teardown", {});

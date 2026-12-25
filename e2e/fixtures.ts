@@ -189,18 +189,7 @@ export const laptop = {
   lastSeenAt: now as number | null,
   createdAt: now,
   revokedAt: null as number | null,
-  projects: [
-    {
-      projectId: project.id,
-      slug: project.slug,
-      name: project.name,
-      localPath: project.localPath as string | null,
-      status: "ready",
-      error: null,
-      default: true,
-      workspaces: 1,
-    },
-  ],
+  projects: [{ ...held(project), workspaces: 1 }],
 };
 
 /** A repository on a laptop, a desktop that has not cloned it yet, and Exeora Cloud. */
@@ -311,37 +300,14 @@ export const desktop = {
   deviceId: "dev_desktop",
   name: "Desktop",
   platform: "macos",
-  projects: [
-    {
-      projectId: widgets.id,
-      slug: widgets.slug,
-      name: widgets.name,
-      localPath: null,
-      status: "pending",
-      error: null,
-      default: false,
-      workspaces: 0,
-    },
-  ],
+  projects: [{ ...held(widgets), localPath: null, status: "pending", default: false }],
 };
 
 /** Every machine of the account that holds `widgets` and `project`. */
 export const machines = [
   {
     ...laptop,
-    projects: [
-      ...laptop.projects,
-      {
-        projectId: widgets.id,
-        slug: widgets.slug,
-        name: widgets.name,
-        localPath: "/work/widgets",
-        status: "ready",
-        error: null,
-        default: true,
-        workspaces: 1,
-      },
-    ],
+    projects: [...laptop.projects, { ...held(widgets), workspaces: 1 }],
   },
   desktop,
   instance(),

@@ -1,5 +1,6 @@
-import { expect, type FrameLocator, type Page, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
 import { openInChromeShell } from "./chrome-shell.js";
+import { comment, openReview, selectFirstLine, waiting } from "./comment-steps.js";
 import { openWorkspace, signedIn } from "./dashboard-mock.js";
 import { mockWorkspaceV2, project, workspace } from "./workspace-v2-mock.js";
 
@@ -8,32 +9,6 @@ import { mockWorkspaceV2, project, workspace } from "./workspace-v2-mock.js";
  * and the Chrome side panel. Every Workspace comments and copies; only
  * ChatGPT's panel adds to a model's context, so neither of these shows it.
  */
-
-type Root = Page | FrameLocator;
-
-async function selectFirstLine(page: Page, root: Root) {
-  const editor = root.locator(".cm-content");
-  await expect(editor).toContainText("export const answer = 42;");
-  await editor.locator(".cm-line").first().click();
-  await page.keyboard.press("Home");
-  await page.keyboard.press("Shift+End");
-}
-
-async function comment(root: Root, button: string, text: string) {
-  await root.getByRole("button", { name: button }).click();
-  const dialog = root.getByRole("dialog", { name: "Comment on the selection" });
-  await dialog.getByLabel("Comment").fill(text);
-  await dialog.getByRole("button", { name: "Add comment" }).click();
-  await expect(dialog).toBeHidden();
-}
-
-async function openReview(root: Root) {
-  await root.getByRole("button", { name: /^Comments, \d+ waiting$/ }).click();
-  return root.getByRole("dialog", { name: "Comments" });
-}
-
-const waiting = (review: ReturnType<Root["getByRole"]>) =>
-  review.getByRole("region", { name: "Waiting comments" }).getByRole("listitem");
 
 async function dashboardFile(page: Page) {
   await signedIn(page);
