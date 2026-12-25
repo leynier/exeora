@@ -1,9 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { FileText } from "lucide-react";
 import {
-  lazy,
   type ReactNode,
-  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -13,6 +11,7 @@ import {
 } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { type Annotations, AnnotationsProvider } from "../components/comments/annotations.js";
+import { CodeBoundary, lazyCode } from "../components/lazyCode.js";
 import { GlobalTerminals, TerminalsProvider } from "../components/Terminals.js";
 import { ToastProvider } from "../components/toast.js";
 import { WorkspaceSurfaceProvider } from "../components/workspace/surface.js";
@@ -26,7 +25,7 @@ import type { PanelRelay } from "./relay.js";
 import { dashboardUrl, deepLinkRoute, gatewayOrigin, selectionRoute } from "./selection.js";
 import { useOpening } from "./useOpening.js";
 
-const Workspace = lazy(() =>
+const Workspace = lazyCode(() =>
   import("../pages/Workspace.js").then((module) => ({ default: module.Workspace })),
 );
 
@@ -212,9 +211,9 @@ function PanelWorkspace({
                       <Route
                         path="/workspace"
                         element={
-                          <Suspense fallback={<Notice text="Loading workspace…" />}>
+                          <CodeBoundary fallback={<Notice text="Loading workspace…" />}>
                             <Workspace />
-                          </Suspense>
+                          </CodeBoundary>
                         }
                       />
                       <Route path="*" element={<ElsewhereInDashboard open={open} />} />

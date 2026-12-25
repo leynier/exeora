@@ -1,26 +1,26 @@
-import { lazy, Suspense } from "react";
+import { CodeBoundary, lazyCode } from "../lazyCode.js";
 import type { WorkspaceContext } from "./context.js";
 import type { Detail } from "./workspaceLayout.js";
 
 // Detail panes are opened on demand. They include diff rendering, CodeMirror or
 // pull-request data and should not inflate the workspace route before a detail
 // is selected.
-const FileView = lazy(() =>
+const FileView = lazyCode(() =>
   import("../explorer/FileView.js").then((module) => ({ default: module.FileView })),
 );
-const RangeDiff = lazy(() =>
+const RangeDiff = lazyCode(() =>
   import("../pull-request/RangeDiff.js").then((module) => ({ default: module.RangeDiff })),
 );
-const CommitDetail = lazy(() =>
+const CommitDetail = lazyCode(() =>
   import("../source-control/CommitDetail.js").then((module) => ({ default: module.CommitDetail })),
 );
-const WorkingFileDiff = lazy(() =>
+const WorkingFileDiff = lazyCode(() =>
   import("../source-control/FileDiff.js").then((module) => ({ default: module.WorkingFileDiff })),
 );
-const AllChangesDiff = lazy(() =>
+const AllChangesDiff = lazyCode(() =>
   import("../source-control/FileDiff.js").then((module) => ({ default: module.AllChangesDiff })),
 );
-const CommitFileDiff = lazy(() =>
+const CommitFileDiff = lazyCode(() =>
   import("../source-control/FileDiff.js").then((module) => ({ default: module.CommitFileDiff })),
 );
 
@@ -35,9 +35,9 @@ function DetailLoading() {
 /** What a detail shows, whichever way it was opened. */
 export function DetailContent({ ctx, detail }: { ctx: WorkspaceContext; detail: Detail }) {
   return (
-    <Suspense fallback={<DetailLoading />}>
+    <CodeBoundary fallback={<DetailLoading />}>
       <DetailBody ctx={ctx} detail={detail} />
-    </Suspense>
+    </CodeBoundary>
   );
 }
 
