@@ -15,6 +15,21 @@ const requiredWorkspaceRouting = {
   workspace: WorkspaceRef.describe("The connected Git workspace to change, by slug or stable id."),
 };
 
+/** What the SDK is told of an executor tool beside its schemas. */
+export const meta = <N extends ToolName>(name: N) => {
+  const definition = TOOL_DEFINITIONS[name] as (typeof TOOL_DEFINITIONS)[N] & {
+    destructive?: boolean;
+  };
+  return {
+    title: definition.title,
+    description: definition.description,
+    annotations: {
+      readOnlyHint: definition.readOnly,
+      ...(definition.destructive === undefined ? {} : { destructiveHint: definition.destructive }),
+    },
+  };
+};
+
 /** Registers canonical executor tools with project-endpoint workspace routing. */
 export function registerExecutorTools(
   server: McpServer,
@@ -25,22 +40,6 @@ export function registerExecutorTools(
     context: ServerContext,
   ) => Promise<CallToolResult | InputRequiredResult>,
 ) {
-  const meta = <N extends ToolName>(name: N) => {
-    const definition = TOOL_DEFINITIONS[name] as (typeof TOOL_DEFINITIONS)[N] & {
-      destructive?: boolean;
-    };
-    return {
-      title: definition.title,
-      description: definition.description,
-      annotations: {
-        readOnlyHint: definition.readOnly,
-        ...(definition.destructive === undefined
-          ? {}
-          : { destructiveHint: definition.destructive }),
-      },
-    };
-  };
-
   if (offers("read_file")) {
     server.registerTool(
       "read_file",

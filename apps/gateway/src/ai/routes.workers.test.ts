@@ -3,7 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { decryptSecret } from "../cloud/credentials.js";
 import { db, schema } from "../db/client.js";
-import { limiterFor } from "../rate-limit.js";
+import { replaceOutbound } from "../github/outbound.js";
 import {
   type Asked,
   aiOff,
@@ -15,7 +15,6 @@ import {
   seedUser,
 } from "./fixtures.js";
 import { storeLogin } from "./logins.js";
-import { replaceOutbound } from "./outbound.js";
 import { XAI_PUBLIC_CLIENT_ID } from "./providers/xai.js";
 
 /** AI Assist as the dashboard reaches it: linking, unlinking, models and settings. */
@@ -93,15 +92,6 @@ describe("a gateway without AI Assist", () => {
     const keyless = aiOn({ CLOUD_CREDENTIALS_KEY: undefined });
     const status = await call("/api/ai", { userId: USER, env: keyless });
     expect(await status.json()).toMatchObject({ enabled: false });
-  });
-
-  it("counts every AI request that spends something as a write", () => {
-    expect(limiterFor(env, "POST", "/api/ai/providers/openai/device")).toBe(env.RL_WRITE);
-    expect(limiterFor(env, "POST", "/api/ai/providers/xai/device/poll")).toBe(env.RL_WRITE);
-    expect(limiterFor(env, "POST", "/api/projects/prj_1/ai/commit-message")).toBe(env.RL_WRITE);
-    expect(limiterFor(env, "POST", "/api/projects/prj_1/ai/pull-request")).toBe(env.RL_WRITE);
-    expect(limiterFor(env, "GET", "/api/ai")).toBeUndefined();
-    expect(limiterFor(env, "GET", "/api/ai/providers/openai/models")).toBeUndefined();
   });
 });
 

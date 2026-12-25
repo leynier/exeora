@@ -135,45 +135,63 @@ export function registerPluginExtensions(server: McpServer, env: Env, projectId?
     extensions: { "openai/settings": settingsCapability },
   });
 
-  for (const [name, uri] of [
-    ["exeora_workspace", PANEL_RESOURCE],
-    ["exeora_workspace_legacy", "ui://exeora/workspace"],
-  ] as const)
-    server.registerResource(name, uri, { title: "Exeora Workspace", mimeType: MIME }, async () => {
-      await access().projects();
-      const origin = new URL(env.EXEORA_BASE_URL).origin;
-      const asset = await env.ASSETS.fetch(new Request(`${origin}/dashboard/mcp-panel`));
-      if (!asset.ok || !(asset.headers.get("content-type") ?? "").includes("text/html"))
-        throw new Error("Build the Exeora MCP panel before using its resource.");
-      const html = (await asset.text())
-        .replace("<!--exeora:base-->", `<base href="${origin}/dashboard/" target="_blank">`)
-        .replace(/(src|href)="\/(?!\/)/g, `$1="${origin}/`);
-      return {
-        contents: [
-          {
-            uri,
-            mimeType: MIME,
-            text: html,
-            _meta: {
-              ui: {
-                permissions: { clipboardWrite: {} },
-                csp: {
-                  resourceDomains: [origin],
-                  connectDomains: [origin, origin.replace(/^http/, "ws")],
-                  baseUriDomains: [origin],
+  const registerPage = (page: {
+    uris: ReadonlyArray<readonly [name: string, uri: string]>;
+    title: string;
+    path: string;
+    /** What to say when the site was built without it. */
+    missing: string;
+    displayModes: string[];
+    description: string;
+  }) => {
+    for (const [name, uri] of page.uris)
+      server.registerResource(name, uri, { title: page.title, mimeType: MIME }, async () => {
+        await access().projects();
+        const origin = new URL(env.EXEORA_BASE_URL).origin;
+        const asset = await env.ASSETS.fetch(new Request(`${origin}${page.path}`));
+        if (!asset.ok || !(asset.headers.get("content-type") ?? "").includes("text/html"))
+          throw new Error(page.missing);
+        const html = (await asset.text())
+          .replace("<!--exeora:base-->", `<base href="${origin}/dashboard/" target="_blank">`)
+          .replace(/(src|href)="\/(?!\/)/g, `$1="${origin}/`);
+        return {
+          contents: [
+            {
+              uri,
+              mimeType: MIME,
+              text: html,
+              _meta: {
+                ui: {
+                  permissions: { clipboardWrite: {} },
+                  csp: {
+                    resourceDomains: [origin],
+                    connectDomains: [origin, origin.replace(/^http/, "ws")],
+                    baseUriDomains: [origin],
+                  },
                 },
+                "openai/ui": {
+                  preferredDisplayMode: "fullscreen",
+                  availableDisplayModes: page.displayModes,
+                },
+                "openai/widgetDescription": page.description,
               },
-              "openai/ui": {
-                preferredDisplayMode: "fullscreen",
-                availableDisplayModes: ["inline", "fullscreen"],
-              },
-              "openai/widgetDescription":
-                "Exeora workspace explorer, editor, source control and terminal.",
             },
-          },
-        ],
-      };
-    });
+          ],
+        };
+      });
+  };
+
+  registerPage({
+    uris: [
+      ["exeora_workspace", PANEL_RESOURCE],
+      ["exeora_workspace_legacy", "ui://exeora/workspace"],
+    ],
+    title: "Exeora Workspace",
+    path: "/dashboard/mcp-panel",
+    missing: "Build the Exeora MCP panel before using its resource.",
+    displayModes: ["inline", "fullscreen"],
+    description: "Exeora workspace explorer, editor, source control and terminal.",
+  });
 
   server.registerTool(
     "exeora_open_panel",
@@ -194,44 +212,17 @@ export function registerPluginExtensions(server: McpServer, env: Env, projectId?
       }),
   );
 
-  for (const [name, uri] of [
-    ["exeora_dashboard", DASHBOARD_RESOURCE],
-    ["exeora_dashboard_legacy", "ui://exeora/dashboard"],
-  ] as const)
-    server.registerResource(name, uri, { title: "Exeora Dashboard", mimeType: MIME }, async () => {
-      await access().projects();
-      const origin = new URL(env.EXEORA_BASE_URL).origin;
-      const asset = await env.ASSETS.fetch(new Request(`${origin}/dashboard/mcp-dashboard`));
-      if (!asset.ok || !(asset.headers.get("content-type") ?? "").includes("text/html"))
-        throw new Error("Build the Exeora Dashboard Sideapp before using its resource.");
-      const html = (await asset.text())
-        .replace("<!--exeora:base-->", `<base href="${origin}/dashboard/" target="_blank">`)
-        .replace(/(src|href)="\/(?!\/)/g, `$1="${origin}/`);
-      return {
-        contents: [
-          {
-            uri,
-            mimeType: MIME,
-            text: html,
-            _meta: {
-              ui: {
-                permissions: { clipboardWrite: {} },
-                csp: {
-                  resourceDomains: [origin],
-                  connectDomains: [origin, origin.replace(/^http/, "ws")],
-                  baseUriDomains: [origin],
-                },
-              },
-              "openai/ui": {
-                preferredDisplayMode: "fullscreen",
-                availableDisplayModes: ["fullscreen"],
-              },
-              "openai/widgetDescription": "The full Exeora dashboard with its own user sign-in.",
-            },
-          },
-        ],
-      };
-    });
+  registerPage({
+    uris: [
+      ["exeora_dashboard", DASHBOARD_RESOURCE],
+      ["exeora_dashboard_legacy", "ui://exeora/dashboard"],
+    ],
+    title: "Exeora Dashboard",
+    path: "/dashboard/mcp-dashboard",
+    missing: "Build the Exeora Dashboard Sideapp before using its resource.",
+    displayModes: ["fullscreen"],
+    description: "The full Exeora dashboard with its own user sign-in.",
+  });
   server.registerTool(
     "exeora_open_dashboard",
     {

@@ -136,11 +136,7 @@ export async function dispatchToDevice(
     );
   }
 
-  if (!verdict.allowed) {
-    const error = new ExeoraError(
-      "FORBIDDEN",
-      verdict.reason ?? "This project does not allow that.",
-    );
+  const fail = async (error: unknown): Promise<never> => {
     await record(env, {
       userId,
       projectId,
@@ -148,10 +144,16 @@ export async function dispatchToDevice(
       caller,
       audit,
       status: "error",
-      errorCode: error.code,
+      errorCode: error instanceof ExeoraError ? error.code : "INTERNAL_ERROR",
       endpoint,
     });
     throw error;
+  };
+
+  if (!verdict.allowed) {
+    return fail(
+      new ExeoraError("FORBIDDEN", verdict.reason ?? "This project does not allow that."),
+    );
   }
 
   // Where the call goes. A workspace tool chooses among the project's
@@ -175,17 +177,7 @@ export async function dispatchToDevice(
       }
     }
   } catch (error) {
-    await record(env, {
-      userId,
-      projectId,
-      tool,
-      caller,
-      audit,
-      status: "error",
-      errorCode: error instanceof ExeoraError ? error.code : "INTERNAL_ERROR",
-      endpoint,
-    });
-    throw error;
+    return fail(error);
   }
 
   const requestId = newId("req");
@@ -219,26 +211,15 @@ export async function dispatchToDevice(
     });
 
     if (outcome !== "approved") {
-      const error =
+      return fail(
         outcome === "declined"
           ? new ExeoraError("APPROVAL_DECLINED", "The call was not approved.")
           : new ExeoraError(
               "APPROVAL_TIMEOUT",
               "This project asks for every change to be confirmed, and nobody answered. " +
                 "Confirm it in the terminal running `exeora connect`, or in the Exeora dashboard.",
-            );
-
-      await record(env, {
-        userId,
-        projectId,
-        tool,
-        caller,
-        audit,
-        status: "error",
-        errorCode: error.code,
-        endpoint,
-      });
-      throw error;
+            ),
+      );
     }
   }
 
@@ -282,17 +263,7 @@ export async function dispatchToDevice(
     await record(env, { userId, projectId, tool, caller, audit, status: "ok", endpoint });
     return { kind: "value", value };
   } catch (error) {
-    await record(env, {
-      userId,
-      projectId,
-      tool,
-      caller,
-      audit,
-      status: "error",
-      errorCode: error instanceof ExeoraError ? error.code : "INTERNAL_ERROR",
-      endpoint,
-    });
-    throw error;
+    return fail(error);
   }
 }
 

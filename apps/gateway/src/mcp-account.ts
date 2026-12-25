@@ -12,6 +12,7 @@ import { McpServer, type ServerContext } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
 import { approvalCodec, approvalFor, askToConfirm } from "./approval.js";
 import type { CallerIdentity } from "./clients.js";
+import { meta } from "./mcp-executor-tools.js";
 import "./env.js";
 import { mcpClientInfo, propsOf, registerAgentPrompt, toolResult } from "./mcp.js";
 import { MAX_MCP_BODY_BYTES, MAX_MCP_INPUT_ELEMENTS } from "./mcp-limits.js";
@@ -210,25 +211,9 @@ export function createAccountMcpHandler(
         return toolResult(value);
       };
 
-      // Registered one by one, as in `mcp.ts` and for the same reason: the SDK
+      // Registered one by one, as in `mcp-executor-tools.ts` and for the same reason: the SDK
       // infers each callback's argument type from its own schema, and a loop
       // would collapse the schemas into a union that erases that inference.
-      const meta = <N extends ToolName>(name: N) => {
-        const definition = TOOL_DEFINITIONS[name] as (typeof TOOL_DEFINITIONS)[N] & {
-          destructive?: boolean;
-        };
-        return {
-          title: definition.title,
-          description: definition.description,
-          annotations: {
-            readOnlyHint: definition.readOnly,
-            ...(definition.destructive === undefined
-              ? {}
-              : { destructiveHint: definition.destructive }),
-          },
-        };
-      };
-
       const manageMeta = <N extends AccountToolName>(name: N) => ({
         title: ACCOUNT_TOOL_DEFINITIONS[name].title,
         description: ACCOUNT_TOOL_DEFINITIONS[name].description,

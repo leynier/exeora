@@ -3,8 +3,8 @@ import { and, eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { decryptSecret } from "../cloud/credentials.js";
 import { db, schema } from "../db/client.js";
+import { replaceOutbound } from "../github/outbound.js";
 import { type Asked, aiOn, CREDENTIALS_KEY, call, fakeProvider, seedUser } from "./fixtures.js";
-import { replaceOutbound } from "./outbound.js";
 
 /** AI Assist as the dashboard reaches it, continued: API keys, models and settings. */
 

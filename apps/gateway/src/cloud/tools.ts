@@ -1,4 +1,5 @@
 import script from "./tools.sh";
+import type { ToolsReport } from "./tools-report.js";
 
 /**
  * The toolset of a machine: the script that installs it, and how to read
@@ -22,34 +23,7 @@ export const TOOLS_SENTINEL = "EXEORA_TOOLS_OK";
  */
 export const TOOLS_TIMEOUT_MS = 330_000;
 
-export type ToolState = "present" | "installed" | "failed" | "skipped";
-
-export interface ToolReport {
-  name: string;
-  /** `present` was there already; `skipped` could not even be attempted. */
-  state: ToolState;
-  version: string | null;
-  /** Whether the machine is unusable without it. */
-  required: boolean;
-  /** Why it failed or was skipped, or where an installed one came from. */
-  reason: string | null;
-}
-
-export interface ToolsEnvironment {
-  /** `ID-VERSION_ID` of /etc/os-release, such as `ubuntu-25.10`. */
-  os: string | null;
-  arch: string | null;
-  /** Root answers without asking for a password. */
-  sudo: boolean;
-  apt: boolean;
-  /** /dev/shm is kept in memory. */
-  memoryDisk: boolean;
-}
-
-export interface ToolsReport {
-  tools: ToolReport[];
-  environment: ToolsEnvironment;
-}
+type ToolReport = ToolsReport["tools"][number];
 
 const TOOL_LINE = /^EXEORA_TOOL (\S+) (present|installed|failed|skipped) (\S+) (yes|no)(?: (.*))?$/;
 const ENV_MARK = "EXEORA_ENV ";
@@ -67,7 +41,7 @@ const orNull = (value: string | undefined): string | null =>
  */
 export function parseToolsReport(output: string): ToolsReport {
   const tools = new Map<string, ToolReport>();
-  const environment: ToolsEnvironment = {
+  const environment: ToolsReport["environment"] = {
     os: null,
     arch: null,
     sudo: false,
@@ -80,7 +54,7 @@ export function parseToolsReport(output: string): ToolsReport {
       const name = tool[1] as string;
       tools.set(name, {
         name,
-        state: tool[2] as ToolState,
+        state: tool[2] as ToolReport["state"],
         version: orNull(tool[3]),
         required: tool[4] === "yes",
         reason: orNull(tool[5]?.trim()),

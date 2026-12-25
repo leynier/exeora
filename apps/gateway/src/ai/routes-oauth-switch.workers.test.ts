@@ -1,8 +1,8 @@
 import { env } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { db, schema } from "../db/client.js";
+import { replaceOutbound } from "../github/outbound.js";
 import { aiOn, call, fakeProvider, seedUser } from "./fixtures.js";
-import { replaceOutbound } from "./outbound.js";
 
 const USER = "usr_ai_oauth_switch";
 let restore: (() => void) | undefined;

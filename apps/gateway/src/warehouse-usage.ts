@@ -61,18 +61,7 @@ export async function rollupUsageDailyFromWarehouse(
   const source = sourceKey(config);
   const now = options.now ?? new Date();
   const yesterday = addUtcDays(utcDay(now), -1);
-  let checkpoint = await db(env)
-    .select({ day: schema.usageRollupState.lastCompleteDay })
-    .from(schema.usageRollupState)
-    .where(eq(schema.usageRollupState.source, source))
-    .get();
-  if (!checkpoint && config.legacyTable) {
-    checkpoint = await db(env)
-      .select({ day: schema.usageRollupState.lastCompleteDay })
-      .from(schema.usageRollupState)
-      .where(eq(schema.usageRollupState.source, legacySourceKey(config)))
-      .get();
-  }
+  const checkpoint = await readCheckpoint(env, config);
 
   const days = daysToProcess(config.startDay, checkpoint?.day, yesterday);
   let rowsWritten = 0;
@@ -136,6 +125,20 @@ export async function rollupUsageDailyFromWarehouse(
   return { days: days.length, rows: rowsWritten };
 }
 
+/** The last day rolled up, also when it was recorded under the table's former name. */
+async function readCheckpoint(env: Pick<Env, "DB">, config: WarehouseConfig) {
+  const under = (source: string) =>
+    db(env)
+      .select({ day: schema.usageRollupState.lastCompleteDay })
+      .from(schema.usageRollupState)
+      .where(eq(schema.usageRollupState.source, source))
+      .get();
+  return (
+    (await under(sourceKey(config))) ??
+    (config.legacyTable ? await under(legacySourceKey(config)) : undefined)
+  );
+}
+
 /** Retention must not remove a day the durable rollup has not consumed. */
 export async function warehouseRollupStatus(
   env: Pick<Env, "DB">,
@@ -143,18 +146,7 @@ export async function warehouseRollupStatus(
 ): Promise<WarehouseRollupStatus> {
   const config = options.config ?? warehouseConfig(env as Env);
   const targetDay = addUtcDays(utcDay(options.now ?? new Date()), -1);
-  let checkpoint = await db(env)
-    .select({ day: schema.usageRollupState.lastCompleteDay })
-    .from(schema.usageRollupState)
-    .where(eq(schema.usageRollupState.source, sourceKey(config)))
-    .get();
-  if (!checkpoint && config.legacyTable) {
-    checkpoint = await db(env)
-      .select({ day: schema.usageRollupState.lastCompleteDay })
-      .from(schema.usageRollupState)
-      .where(eq(schema.usageRollupState.source, legacySourceKey(config)))
-      .get();
-  }
+  const checkpoint = await readCheckpoint(env, config);
   const lastCompleteDay = checkpoint?.day ?? null;
   const neededStart = lastCompleteDay ? addUtcDays(lastCompleteDay, 1) : config.startDay;
   return {

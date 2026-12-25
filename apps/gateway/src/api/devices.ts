@@ -142,7 +142,7 @@ devices.delete("/api/devices/:id/permanently", async (c) => {
 
   return c.json({ ok: true });
 });
-function toDeviceView(device: typeof schema.devices.$inferSelect, online = false) {
+export function toDeviceView(device: typeof schema.devices.$inferSelect, online = false) {
   return {
     id: device.id,
     name: device.name,

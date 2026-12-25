@@ -3,6 +3,7 @@ import type { WorkspaceValue } from "@exeora/protocol";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { db, schema } from "../db/client.js";
+import { replaceOutbound } from "../github/outbound.js";
 import { storeCredential } from "./credentials.js";
 import {
   type Asked,
@@ -14,7 +15,6 @@ import {
   fakeProvider,
   seedUser,
 } from "./fixtures.js";
-import { replaceOutbound } from "./outbound.js";
 import { writeSettings } from "./settings.js";
 
 /**
