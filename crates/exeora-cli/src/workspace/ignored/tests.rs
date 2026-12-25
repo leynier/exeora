@@ -2,7 +2,7 @@
 //! is what the Explorer ran before.
 
 use super::{comparable_entries, ignored_from};
-use crate::{error::ErrorCode, workspace::git::GitWorkspace};
+use crate::workspace::git::GitWorkspace;
 use std::{
     collections::HashSet,
     fs,
@@ -398,5 +398,5 @@ async fn stops_when_it_is_cancelled() {
     )
     .await
     .unwrap_err();
-    assert_eq!(error.code, ErrorCode::Cancelled);
+    assert_eq!(error.code, crate::error::ErrorCode::Cancelled);
 }
