@@ -4,6 +4,7 @@
 //! actions has a module of its own. `run.rs` is the one door to the binary.
 
 mod branch;
+mod branches;
 mod commit;
 mod context;
 mod diff;
@@ -48,12 +49,15 @@ const READS: &[&str] = &[
 pub struct GitWorkspace {
     /// Held by every mutation of the checkout, including the Explorer's.
     pub(crate) operation: Mutex<()>,
+    /// Comparisons of branches with their upstreams, for the next status.
+    compared: branches::Compared,
 }
 
 impl GitWorkspace {
     pub fn new() -> Self {
         Self {
             operation: Mutex::new(()),
+            compared: branches::Compared::default(),
         }
     }
 

@@ -56,6 +56,17 @@ impl GitWorkspace {
         run_git(root, args, stdin, env, GIT_TIMEOUT, cancel).await
     }
 
+    /// For output that is not sent on, and may be longer than what is.
+    pub(super) async fn run_up_to(
+        &self,
+        limit: usize,
+        root: &Path,
+        args: &[&str],
+        cancel: &CancellationToken,
+    ) -> Result<GitOutput, ExeoraError> {
+        run_git_up_to(limit, root, args, None, &[], GIT_TIMEOUT, cancel).await
+    }
+
     /// Stdout of a command that must succeed, as text.
     pub(super) async fn text(
         &self,
@@ -131,6 +142,18 @@ pub(crate) async fn run_git<S: AsRef<std::ffi::OsStr>>(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<GitOutput, ExeoraError> {
+    run_git_up_to(MAX_GIT_OUTPUT, cwd, args, stdin, env, timeout, cancel).await
+}
+
+async fn run_git_up_to<S: AsRef<std::ffi::OsStr>>(
+    limit: usize,
+    cwd: &Path,
+    args: &[S],
+    stdin: Option<&[u8]>,
+    env: &[(&str, &str)],
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<GitOutput, ExeoraError> {
     let mut wrapped = CommandWrap::with_new(OsStr::new("git"), |command| {
         crate::cgroup::drop_oom_exemption(command);
         command
@@ -159,7 +182,7 @@ pub(crate) async fn run_git<S: AsRef<std::ffi::OsStr>>(
     let stdout = child.stdout().take();
     let stderr = child.stderr().take();
     let mut readers = vec![
-        tokio::spawn(read_bounded(stdout, MAX_GIT_OUTPUT)),
+        tokio::spawn(read_bounded(stdout, limit)),
         tokio::spawn(read_bounded(stderr, MAX_GIT_OUTPUT)),
     ];
     if let Some(input) = stdin

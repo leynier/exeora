@@ -6,8 +6,20 @@ use super::{
 };
 use crate::error::ExeoraError;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
+
+/// Where a project is in its repository, and what state that is in.
+pub(super) struct Place {
+    /// See [`GitWorkspace::prefix`].
+    pub(super) prefix: String,
+    /// The merge, rebase or the like that is under way.
+    pub(super) operation: Option<&'static str>,
+    /// The common directory, the same for every worktree.
+    pub(super) repository: Option<PathBuf>,
+    /// Neither shallow nor grafted, so that history is what commits say.
+    pub(super) plain: bool,
+}
 
 impl GitWorkspace {
     pub(crate) async fn status(
@@ -35,11 +47,12 @@ impl GitWorkspace {
         if !output.success {
             return Ok(empty_status());
         }
-        let prefix = self.prefix(root, cancel).await?;
-        let mut result = parse_status(&output.stdout, &prefix)?;
-        result["branches"] = self.branches(root, cancel).await?;
+        let place = self.place(root, cancel).await?;
+        let mut result = parse_status(&output.stdout, &place.prefix)?;
+        let refs = self.list_refs(root, cancel).await?;
+        result["branches"] = self.branches(root, &place, &refs, cancel).await?;
         result["remotes"] = self.remotes(root, cancel).await?;
-        result["operation"] = self.operation_state(root, cancel).await?.into();
+        result["operation"] = place.operation.into();
         result["gitWorkspaces"] = self.git_worktrees(root, cancel).await?;
         Ok(result)
     }
@@ -58,53 +71,81 @@ impl GitWorkspace {
             .to_owned())
     }
 
-    async fn branches(
+    /// All of it from one `git rev-parse`.
+    pub(super) async fn place(
         &self,
         root: &Path,
         cancel: &CancellationToken,
-    ) -> Result<Value, ExeoraError> {
-        let output = self
-            .run(
-                root,
-                &[
-                    "for-each-ref",
-                    "--format=%(refname)%09%(objectname:short)%09%(upstream:short)%09%(upstream:track)",
-                    "refs/heads",
-                    "refs/remotes",
-                ],
-                None,
-                cancel,
-            )
-            .await?;
-        ensure_success(&output)?;
-        let current = self.current_branch(root, cancel).await?;
-        let values = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| {
-                let mut fields = line.split('\t');
-                let full = fields.next()?;
-                let short_oid = fields.next().unwrap_or_default();
-                let upstream = fields.next().unwrap_or_default();
-                let track = fields.next().unwrap_or_default();
-                let (name, remote) = if let Some(name) = full.strip_prefix("refs/heads/") {
-                    (name, false)
-                } else {
-                    (full.strip_prefix("refs/remotes/")?, true)
-                };
-                if name.ends_with("/HEAD") {
-                    return None;
-                }
-                Some(json!({
-                    "name": name,
-                    "shortOid": short_oid,
-                    "upstream": if upstream.is_empty() { Value::Null } else { json!(upstream) },
-                    "ahead": if remote || upstream.is_empty() { Value::Null } else { ahead_of_upstream(track) },
-                    "remote": remote,
-                    "current": !remote && current.as_deref() == Some(name),
-                }))
-            })
-            .collect::<Vec<_>>();
-        Ok(json!(values))
+    ) -> Result<Place, ExeoraError> {
+        const OPERATIONS: [(&str, &str); 6] = [
+            ("merge", "MERGE_HEAD"),
+            ("rebase", "rebase-merge"),
+            ("rebase", "rebase-apply"),
+            ("cherry-pick", "CHERRY_PICK_HEAD"),
+            ("revert", "REVERT_HEAD"),
+            ("bisect", "BISECT_LOG"),
+        ];
+        let mut questions: Vec<&[&str]> = vec![
+            &["--show-prefix"],
+            &["--is-shallow-repository"],
+            &["--git-common-dir"],
+            &["--git-path", "info/grafts"],
+        ];
+        let markers = OPERATIONS.map(|(_, marker)| ["--git-path", marker]);
+        questions.extend(markers.iter().map(|question| &question[..]));
+        let mut answers = self.rev_parse(root, &questions, cancel).await?.into_iter();
+        let mut answer = || answers.next().flatten();
+        let prefix = match answer() {
+            Some(prefix) => prefix,
+            None => self.prefix(root, cancel).await?,
+        };
+        let shallow = answer();
+        let repository = answer()
+            // Not UTF-8, so not the path it seems to be.
+            .filter(|path| !path.contains(char::REPLACEMENT_CHARACTER))
+            .and_then(|path| root.join(path).canonicalize().ok());
+        let grafts = answer();
+        let operation = OPERATIONS
+            .iter()
+            .find(|_| answer().is_some_and(|marker| root.join(marker).exists()))
+            .map(|(name, _)| *name);
+        Ok(Place {
+            prefix,
+            operation,
+            repository,
+            plain: shallow.as_deref() == Some("false")
+                && grafts.is_some_and(|grafts| !root.join(grafts).exists())
+                && std::env::var_os("GIT_REPLACE_REF_BASE").is_none(),
+        })
+    }
+
+    /// What `git rev-parse` answers to each question, or none where it fails.
+    async fn rev_parse(
+        &self,
+        root: &Path,
+        questions: &[&[&str]],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Option<String>>, ExeoraError> {
+        let mut args = vec!["rev-parse"];
+        args.extend(questions.iter().copied().flatten());
+        let output = self.run(root, &args, None, cancel).await?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let lines = text.lines().collect::<Vec<_>>();
+        if output.success && lines.len() == questions.len() {
+            return Ok(lines
+                .into_iter()
+                .map(|line| Some(line.trim().to_owned()))
+                .collect());
+        }
+        // One of them failed, or a path has a line break in it.
+        let mut answers = Vec::new();
+        for question in questions {
+            let args = [&["rev-parse"], *question].concat();
+            let output = self.run(root, &args, None, cancel).await?;
+            let text = String::from_utf8_lossy(&output.stdout);
+            answers.push(output.success.then(|| text.trim().to_owned()));
+        }
+        Ok(answers)
     }
 
     /// The checked-out branch, or none on a detached HEAD.
@@ -121,7 +162,11 @@ impl GitWorkspace {
         Ok((!current.is_empty()).then_some(current))
     }
 
-    async fn remotes(&self, root: &Path, cancel: &CancellationToken) -> Result<Value, ExeoraError> {
+    pub(super) async fn remotes(
+        &self,
+        root: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<Value, ExeoraError> {
         let output = self.run(root, &["remote"], None, cancel).await?;
         ensure_success(&output)?;
         Ok(json!(
@@ -132,7 +177,7 @@ impl GitWorkspace {
         ))
     }
 
-    async fn git_worktrees(
+    pub(super) async fn git_worktrees(
         &self,
         root: &Path,
         cancel: &CancellationToken,
@@ -144,37 +189,6 @@ impl GitWorkspace {
             return Ok(json!([]));
         }
         Ok(json!(parse_worktree_list(&output.stdout)))
-    }
-
-    async fn operation_state(
-        &self,
-        root: &Path,
-        cancel: &CancellationToken,
-    ) -> Result<Option<&'static str>, ExeoraError> {
-        for (name, marker) in [
-            ("merge", "MERGE_HEAD"),
-            ("rebase", "rebase-merge"),
-            ("rebase", "rebase-apply"),
-            ("cherry-pick", "CHERRY_PICK_HEAD"),
-            ("revert", "REVERT_HEAD"),
-            ("bisect", "BISECT_LOG"),
-        ] {
-            let output = self
-                .run(root, &["rev-parse", "--git-path", marker], None, cancel)
-                .await?;
-            if output.success {
-                let marker_path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-                let marker_path = if Path::new(&marker_path).is_absolute() {
-                    marker_path.into()
-                } else {
-                    root.join(marker_path)
-                };
-                if marker_path.exists() {
-                    return Ok(Some(name));
-                }
-            }
-        }
-        Ok(None)
     }
 
     /// The hash of a revision, or none when it does not resolve.
@@ -519,7 +533,7 @@ pub(super) fn parse_worktree_list(bytes: &[u8]) -> Vec<Value> {
     worktrees
 }
 
-fn empty_status() -> Value {
+pub(super) fn empty_status() -> Value {
     json!({
         "kind": "status", "repository": false, "head": Value::Null, "oid": Value::Null,
         "upstream": Value::Null, "ahead": 0, "behind": 0, "operation": Value::Null,
