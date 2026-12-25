@@ -95,8 +95,6 @@ export const aiApi = {
     ),
   unlink: (provider: AiProviderId) =>
     request<{ ok: true }>(`/api/ai/providers/${provider}`, { method: "DELETE" }),
-  models: (provider: AiProviderId) =>
-    request<{ models: AiModel[] }>(`/api/ai/providers/${provider}/models`),
   saveSettings: (patch: AiSettingsPatch) =>
     request<AiSettings>("/api/ai/settings", json(patch, "PUT")),
   commitMessage: (
@@ -128,5 +126,4 @@ function target(workspace: string | undefined): string {
 
 export const aiKeys = {
   status: ["ai"] as const,
-  models: (provider: AiProviderId) => ["ai", "models", provider] as const,
 };

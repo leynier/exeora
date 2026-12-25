@@ -243,8 +243,6 @@ export function WebTerminal({
     }
   }, [active]);
 
-  const idle = !autoConnect && !connected && !connecting;
-
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-white/10 bg-[#0b0d10]">
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-white/10 px-4 py-3">
@@ -276,15 +274,6 @@ export function WebTerminal({
       </header>
       <div className="relative min-h-0 flex-1">
         <div className="web-terminal-surface absolute inset-0" ref={host} />
-        {idle && (
-          <div className="absolute inset-0 grid place-items-center text-center font-mono text-sm text-gray-500">
-            <p>
-              {available
-                ? `Start an interactive shell in ${targetLabel}.`
-                : "Connect or update the Exeora CLI to enable the terminal."}
-            </p>
-          </div>
-        )}
       </div>
       <ConfirmDialog
         open={confirming}

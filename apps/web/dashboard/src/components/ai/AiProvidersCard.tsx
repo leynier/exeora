@@ -1,13 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { errorText } from "../../api.js";
-import {
-  type AiProviderId,
-  type AiProviderView,
-  type AiSettings,
-  aiApi,
-  aiKeys,
-} from "../../api-ai.js";
+import { type AiProviderId, type AiProviderView, aiApi, aiKeys } from "../../api-ai.js";
 import { ConfirmDialog } from "../ConfirmDialog.js";
 import { useToast } from "../toast.js";
 import { Badge, Card, Divided, Row, SkeletonRows } from "../ui.js";
@@ -161,5 +155,3 @@ export function AiProvidersCard({ className = "" }: { className?: string }) {
 function label(provider: AiProviderId): string {
   return provider === "openai" ? "ChatGPT" : "Grok";
 }
-
-export type { AiSettings };

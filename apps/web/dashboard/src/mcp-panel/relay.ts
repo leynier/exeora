@@ -57,10 +57,8 @@ export interface RelaySocket {
   readonly readyState: number;
   send: (data: string) => void;
   close: (code?: number, reason?: string) => void;
-  onopen: ((event: unknown) => void) | null;
   onmessage: ((event: { data: unknown }) => void) | null;
   onclose: ((event: { code?: number; reason?: string }) => void) | null;
-  onerror: ((event: unknown) => void) | null;
 }
 
 export interface RelayOptions {
@@ -195,7 +193,6 @@ export class PanelRelay {
       this.shut();
       this.retry("The connection to Exeora closed.");
     };
-    socket.onerror = () => undefined;
   }
 
   private receive(socket: RelaySocket, data: unknown): void {
@@ -319,7 +316,6 @@ export class PanelRelay {
     if (socket) {
       socket.onmessage = null;
       socket.onclose = null;
-      socket.onerror = null;
       try {
         socket.close(1000, "closed by the panel");
       } catch {

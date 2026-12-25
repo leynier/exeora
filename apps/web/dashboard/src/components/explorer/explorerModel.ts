@@ -88,17 +88,6 @@ export function baseName(path: string): string {
   return path.slice(path.lastIndexOf("/") + 1);
 }
 
-/** Every directory above `path`, outermost first. */
-export function ancestors(path: string): string[] {
-  const out: string[] = [];
-  let at = path.indexOf("/");
-  while (at > 0) {
-    out.push(path.slice(0, at));
-    at = path.indexOf("/", at + 1);
-  }
-  return out;
-}
-
 /** A name a new file or folder may take: one segment, nothing git or the OS refuses. */
 export function validName(name: string): string | null {
   const trimmed = name.trim();

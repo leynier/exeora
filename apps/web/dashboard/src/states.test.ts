@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
   instanceExceptions,
   instanceSummary,
-  isInFlight,
   isReachable,
   runtimeHint,
   STATES,
@@ -56,12 +55,6 @@ describe("isReachable", () => {
     expect(isReachable("removing")).toBe(false);
     // Nothing runs there to open until an instance is made.
     expect(isReachable("no instance")).toBe(false);
-  });
-});
-
-describe("isInFlight", () => {
-  it("names the two states that settle on their own", () => {
-    expect(STATES.filter(isInFlight)).toEqual(["setting up", "removing"]);
   });
 });
 

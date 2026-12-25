@@ -112,19 +112,6 @@ export const useStashes = (target: Target, enabled: boolean) =>
     enabled,
   });
 
-export const useFileTree = (target: Target, path: string, showIgnored: boolean, enabled = true) =>
-  useQuery({
-    queryKey: workspaceKeys.tree(target.projectId, target.targetKey, path, showIgnored),
-    queryFn: ({ signal }) =>
-      workspaceRead(
-        target.projectId,
-        { action: "tree", path, showIgnored },
-        target.workspace,
-        signal,
-      ),
-    enabled,
-  });
-
 export const useFileContent = (
   target: Target,
   path: string,

@@ -221,8 +221,6 @@ export function createAuth(deps: AuthDeps) {
   };
 }
 
-export type Auth = ReturnType<typeof createAuth>;
-
 function randomString(bytes: number): string {
   return base64Url(crypto.getRandomValues(new Uint8Array(bytes)));
 }

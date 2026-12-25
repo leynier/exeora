@@ -1,6 +1,6 @@
 import { IconButton, type MenuEntry, MenuPanel, placeAnchored } from "@exeora/design/react";
 import { useQuery } from "@tanstack/react-query";
-import { LoaderCircle, type LucideIcon, Sparkles, Square } from "lucide-react";
+import { type LucideIcon, Sparkles, Square } from "lucide-react";
 import { type CSSProperties, useEffect, useId, useRef, useState } from "react";
 import { errorText } from "../../api.js";
 import { type AiProviderId, aiApi, aiKeys } from "../../api-ai.js";
@@ -121,12 +121,6 @@ export function GenerateButton({
           void run(undefined);
         }}
       />
-      {busy ? (
-        <LoaderCircle
-          aria-hidden="true"
-          className="text-brand pointer-events-none absolute size-3 animate-spin opacity-0"
-        />
-      ) : null}
       {linked.length > 1 ? (
         <MenuPanel
           ref={panel}

@@ -66,11 +66,6 @@ export function isReachable(state: string): boolean {
   return state === "online" || state === "asleep";
 }
 
-/** Whether the state is one that settles on its own, and so is worth polling for. */
-export function isInFlight(state: string): boolean {
-  return state === "setting up" || state === "removing";
-}
-
 /**
  * What the provider says an instance is doing, as a hint beside its state.
  *
