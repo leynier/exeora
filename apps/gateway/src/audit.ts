@@ -234,24 +234,6 @@ export async function reconcileAuditOutbox(env: AuditEnv): Promise<number> {
   return delivered;
 }
 
-/** Direct sender kept as a narrow seam for tests and operational tooling. */
-export async function writeAuditEvent(
-  env: Pick<AuditEnv, "AUDIT_STREAM">,
-  event: AuditEvent,
-): Promise<void> {
-  if (!env.AUDIT_STREAM) {
-    observePipeline(event.id, "failed");
-    throw new Error("AUDIT_STREAM is not configured");
-  }
-  try {
-    await env.AUDIT_STREAM.send([event]);
-    observePipeline(event.id, "accepted");
-  } catch (error) {
-    observePipeline(event.id, "failed");
-    throw error;
-  }
-}
-
 export function auditEvent(
   id: string,
   entry: {

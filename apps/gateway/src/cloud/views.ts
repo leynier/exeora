@@ -54,7 +54,6 @@ export async function listCloudProjects(
       repoUrl: schema.cloudProjects.repoUrl,
       defaultBranch: schema.cloudProjects.defaultBranch,
       credentialCiphertext: schema.cloudProjects.credentialCiphertext,
-      createdAt: schema.projects.createdAt,
     })
     .from(schema.cloudProjects)
     .innerJoin(schema.projects, eq(schema.projects.id, schema.cloudProjects.projectId))

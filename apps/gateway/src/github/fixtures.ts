@@ -3,7 +3,7 @@ import { Hono } from "hono";
 import { vi } from "vitest";
 import { api } from "../api/index.js";
 import { setSession } from "../oauth/session.js";
-import { base64Url, forgetInstallationTokens } from "./app.js";
+import { forgetInstallationTokens } from "./app.js";
 import { type GrantedTokens, storeUserTokens } from "./user-token.js";
 
 /**
@@ -353,5 +353,3 @@ export function githubWorld(
     return undefined;
   });
 }
-
-export { base64Url };

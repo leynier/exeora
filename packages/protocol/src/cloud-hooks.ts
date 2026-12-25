@@ -50,7 +50,6 @@ export const CLOUD_HOOK_GATE_MS = 30_000;
 export const CLOUD_HOOK_OUTPUT_BYTES = 8_000;
 
 export const CLOUD_HOOK_STATUSES = ["running", "ok", "failed", "timed_out", "skipped"] as const;
-export type CloudHookStatus = (typeof CLOUD_HOOK_STATUSES)[number];
 
 /** One run of a script, as the instance reports it and the dashboard shows it. */
 export const CloudHookRun = z.object({

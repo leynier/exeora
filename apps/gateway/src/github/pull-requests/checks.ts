@@ -57,13 +57,6 @@ export interface GroupedChecks {
   successful: Check[];
 }
 
-const FAILING = new Set([
-  "failure",
-  "cancelled",
-  "timed_out",
-  "action_required",
-  "startup_failure",
-]);
 const NEUTRAL = new Set(["neutral", "skipped", "stale"]);
 
 /** The state of a check run, from what GitHub says of it. */
@@ -72,9 +65,8 @@ export function checkRunState(run: Pick<CheckRun, "status" | "conclusion">): Che
   const conclusion = run.conclusion ?? "";
   if (conclusion === "success") return "successful";
   if (NEUTRAL.has(conclusion)) return "neutral";
-  if (FAILING.has(conclusion)) return "failing";
-  // A conclusion this file does not know is shown as a failure rather than
-  // hidden among what passed: a wrong "all green" costs more than a look.
+  // Everything else GitHub names is a failure. A conclusion this file does not
+  // know is shown as one too, rather than hidden among what passed: a wrong "all green" costs more than a look.
   return "failing";
 }
 

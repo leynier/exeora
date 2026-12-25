@@ -11,8 +11,6 @@ const paths = z.array(path).min(1).max(100);
 
 /** Largest content `file_write` takes, in bytes of UTF-8. */
 export const MAX_FILE_WRITE_BYTES = 1_000_000;
-/** How many entries `tree` lists in one directory before it says it stopped. */
-export const MAX_TREE_ENTRIES = 2_000;
 
 export const FileTreeEntry = z.object({
   name: z.string(),

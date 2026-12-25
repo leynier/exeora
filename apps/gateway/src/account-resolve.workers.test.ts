@@ -4,7 +4,7 @@ import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
 import { rememberAuthorization } from "./clients.js";
 import { db, schema } from "./db/client.js";
-import { resolveAccountProject } from "./index.js";
+import { resolveAccountProject } from "./dispatch-account.js";
 
 /**
  * Which repository a call on the account URL lands in.

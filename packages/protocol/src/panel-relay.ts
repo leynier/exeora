@@ -1,7 +1,6 @@
 /** Plugin UI relay only: not part of the native executor's wire protocol. */
 import { z } from "zod";
 
-export const PANEL_RELAY_PROTOCOL = 1;
 export const PanelId = z.uuid();
 export const RelayTab = z.enum(["explorer", "search", "source", "pr", "terminal", "logs"]);
 const path = z.string().min(1).max(4096);
@@ -29,7 +28,6 @@ export const RelayNavigation = z
     search: RelaySearch.partial().optional(),
   })
   .strict();
-export type RelayNavigateArgs = z.infer<typeof RelayNavigation>;
 export const RelayState = z
   .object({
     projectId: z.string().max(128).nullable(),

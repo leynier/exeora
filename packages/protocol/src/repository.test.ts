@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { httpsRepositoryUrl, repositoryKey, sshRepositoryUrl } from "./repository.js";
+import { httpsRepositoryUrl, repositoryKey } from "./repository.js";
 
 describe("repositoryKey", () => {
   it("reduces every spelling of one repository to the same key", () => {
@@ -60,14 +60,12 @@ describe("slashes", () => {
 });
 
 describe("clone addresses", () => {
-  it("writes the https and ssh forms of whatever it was given", () => {
+  it("writes the https form of whatever it was given", () => {
     expect(httpsRepositoryUrl("git@github.com:Acme/API.git")).toBe(
       "https://github.com/Acme/API.git",
     );
     expect(httpsRepositoryUrl("https://github.com/acme/api")).toBe(
       "https://github.com/acme/api.git",
     );
-    expect(sshRepositoryUrl("https://github.com/Acme/API")).toBe("git@github.com:Acme/API.git");
-    expect(sshRepositoryUrl("/home/me/code")).toBeNull();
   });
 });

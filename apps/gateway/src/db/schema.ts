@@ -476,15 +476,7 @@ export const auditDeletions = sqliteTable(
   ],
 );
 
-export type User = typeof users.$inferSelect;
-export type AdminUser = typeof adminUsers.$inferSelect;
-export type Device = typeof devices.$inferSelect;
-export type Project = typeof projects.$inferSelect;
-export type Workspace = typeof workspaces.$inferSelect;
 export type ProjectClient = typeof projectClients.$inferSelect;
 export type ClientEndpoint = ProjectClient["endpoint"];
-export type UsageDaily = typeof usageDaily.$inferSelect;
 export type AuditDeletion = typeof auditDeletions.$inferSelect;
 export type AuditDeletionScope = AuditDeletion["scope"];
-export type AuditOutbox = typeof auditOutbox.$inferSelect;
-export type UserPlan = User["plan"];

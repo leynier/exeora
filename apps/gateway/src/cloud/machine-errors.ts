@@ -8,17 +8,14 @@
  * for the day the sentence is not enough.
  */
 
-export const MACHINE_ERROR_CODES = [
-  "clone_auth_failed",
-  "repo_not_found",
-  "branch_not_found",
-  "machine_unavailable",
-  "timed_out",
-  "tools_failed",
-  "setup_failed",
-] as const;
-
-export type MachineErrorCode = (typeof MACHINE_ERROR_CODES)[number];
+export type MachineErrorCode =
+  | "clone_auth_failed"
+  | "repo_not_found"
+  | "branch_not_found"
+  | "machine_unavailable"
+  | "timed_out"
+  | "tools_failed"
+  | "setup_failed";
 
 export interface MachineFailure {
   code: MachineErrorCode;

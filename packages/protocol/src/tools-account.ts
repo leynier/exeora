@@ -126,10 +126,3 @@ export const ACCOUNT_TOOL_NAMES = Object.keys(ACCOUNT_TOOL_DEFINITIONS) as Accou
 export function isAccountToolName(value: unknown): value is AccountToolName {
   return typeof value === "string" && value in ACCOUNT_TOOL_DEFINITIONS;
 }
-
-export type AccountToolInput<N extends AccountToolName> = z.infer<
-  (typeof ACCOUNT_TOOL_DEFINITIONS)[N]["inputSchema"]
->;
-export type AccountToolOutput<N extends AccountToolName> = z.infer<
-  (typeof ACCOUNT_TOOL_DEFINITIONS)[N]["outputSchema"]
->;

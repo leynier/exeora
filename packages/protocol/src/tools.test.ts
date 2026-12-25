@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { TOOL_DEFINITIONS, TOOL_NAMES, toolFields, toolInputSchema } from "./tools.js";
+import { TOOL_DEFINITIONS, TOOL_NAMES, toolFields } from "./tools.js";
 
 /**
  * The contract as the documentation reads it.
@@ -64,18 +64,18 @@ describe("tool definitions", () => {
 
   it("validates workspace lifecycle combinations", () => {
     expect(
-      toolInputSchema("create_workspace").safeParse({
+      TOOL_DEFINITIONS.create_workspace.inputSchema.safeParse({
         branch: "feature/api",
         from: "main",
         reuseExistingBranch: true,
       }).success,
     ).toBe(false);
-    expect(toolInputSchema("attach_workspace").safeParse({ branch: "feature/api" }).success).toBe(
-      true,
-    );
-    expect(toolInputSchema("attach_workspace").safeParse({}).success).toBe(false);
     expect(
-      toolInputSchema("attach_workspace").safeParse({
+      TOOL_DEFINITIONS.attach_workspace.inputSchema.safeParse({ branch: "feature/api" }).success,
+    ).toBe(true);
+    expect(TOOL_DEFINITIONS.attach_workspace.inputSchema.safeParse({}).success).toBe(false);
+    expect(
+      TOOL_DEFINITIONS.attach_workspace.inputSchema.safeParse({
         path: "/work/feature-api",
         branch: "feature/api",
       }).success,
