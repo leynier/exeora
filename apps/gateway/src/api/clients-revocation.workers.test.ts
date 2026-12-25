@@ -119,6 +119,29 @@ describe("deleting permanently", () => {
     expect((await surviving()).clients).toEqual(["pcl_one"]);
   });
 
+  it("counts as done when the same request is sent twice", async () => {
+    const { bindings } = provider([{ id: "a", clientId: "client_claude", projectId: "prj_one" }]);
+    // Both have read the row before either of them deletes it.
+    let waiting = 0;
+    let release = () => {};
+    const both = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    bindings.OAUTH_PROVIDER.revokeGrant = async () => {
+      waiting += 1;
+      if (waiting === 2) release();
+      await both;
+    };
+
+    const answers = await Promise.all([answer(DELETE, bindings), answer(DELETE, bindings)]);
+
+    expect(answers).toEqual([
+      { status: 200, body: { ok: true } },
+      { status: 200, body: { ok: true } },
+    ]);
+    expect((await surviving()).clients).toEqual([]);
+  });
+
   it("does not depend on the grants for a client of the account URL", async () => {
     await db(env)
       .update(schema.projectClients)
