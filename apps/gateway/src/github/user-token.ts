@@ -91,19 +91,6 @@ export async function hasUserToken(env: Pick<Env, "DB">, userId: string): Promis
 }
 
 /**
- * A token GitHub will accept as the person, renewed first when it is about
- * to expire. Throws `GitHubReconnectError` when there is none to be had.
- */
-export async function userAccessToken(
-  env: UserTokenEnv,
-  userId: string,
-  fetcher: typeof fetch,
-  now: number = Date.now(),
-): Promise<string> {
-  return (await current(env, userId, fetcher, now)).token;
-}
-
-/**
  * A request to GitHub as the person. A token GitHub refuses outright was
  * revoked there, and is forgotten here, so the account is told to connect
  * again instead of failing the same way on every request.

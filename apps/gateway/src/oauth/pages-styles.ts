@@ -257,15 +257,6 @@ export const styles = `
     overflow-wrap: anywhere;
   }
 
-  .empty {
-    margin: 0 0 1.25rem;
-    padding: .8rem;
-    border: 1px solid var(--color-border-subtle);
-    border-radius: var(--radius-lg);
-    color: var(--color-foreground-faint);
-    font-size: .8125rem;
-  }
-
   .field { display: grid; gap: .4rem; margin: 0 0 1.25rem; }
   .field span { color: var(--color-foreground-faint); font-size: .8125rem; }
   .field input {

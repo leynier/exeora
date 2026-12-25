@@ -3,7 +3,6 @@ import { type AccountChoice, rememberAccountAuthorization } from "../account-acc
 import { rememberAuthorization } from "../clients.js";
 import { db, schema } from "../db/client.js";
 import { rememberExtensionConsent } from "./extension.js";
-import { UpstreamAuthError } from "./providers/index.js";
 import { grantedScopes } from "./scopes.js";
 import { authScopeFromResource, refusedResource } from "./target.js";
 
@@ -89,7 +88,6 @@ export function callbackUri(env: Env, providerId: string): string {
 }
 
 export function describe(error: unknown): string {
-  if (error instanceof UpstreamAuthError) return error.message;
   if (error instanceof Error) return error.message;
   return "Unexpected error.";
 }

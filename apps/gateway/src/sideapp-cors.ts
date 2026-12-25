@@ -44,17 +44,7 @@ export function sideappPreflight(request: Request, env?: UiOrigins): Response | 
     headers.some((name) => !ALLOWED_HEADERS.has(name))
   )
     return new Response(null, { status: 403 });
-  return withSideappCors(
-    request,
-    new Response(null, {
-      status: 204,
-      headers: {
-        "Access-Control-Allow-Methods": method,
-        "Access-Control-Allow-Headers": "Authorization, Content-Type",
-      },
-    }),
-    env,
-  );
+  return withSideappCors(request, new Response(null, { status: 204 }), env);
 }
 
 /** No cookies are shared with the isolated Sideapp, and no wildcard account API origin is admitted. */

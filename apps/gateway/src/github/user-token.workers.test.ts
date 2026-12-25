@@ -12,7 +12,7 @@ import {
   envOn,
   fakeGitHub,
 } from "./fixtures.js";
-import { hasUserToken, userAccessToken, userFetch } from "./user-token.js";
+import { currentUserToken, hasUserToken, userFetch } from "./user-token.js";
 
 /**
  * The person's own token: kept encrypted, renewed before it runs out, and
@@ -76,15 +76,15 @@ describe("the token of the person who connected", () => {
     });
     const { fetcher, asked } = renewing("ghr_first", {});
     const late = NOW + (8 * HOUR - 6 * 60) * 1000;
-    expect(await userAccessToken(await envOn(), USER, fetcher, late)).toBe("ghu_first");
+    expect((await currentUserToken(await envOn(), USER, fetcher, late)).token).toBe("ghu_first");
     expect(asked).toEqual([]);
 
     // One that does not expire is never renewed.
     await authorize(USER, { accessToken: "ghu_forever", now: NOW });
     expect((await stored())?.accessExpiresAt).toBeNull();
-    expect(await userAccessToken(await envOn(), USER, fetcher, NOW + 365 * 24 * HOUR * 1000)).toBe(
-      "ghu_forever",
-    );
+    expect(
+      (await currentUserToken(await envOn(), USER, fetcher, NOW + 365 * 24 * HOUR * 1000)).token,
+    ).toBe("ghu_forever");
     expect(asked).toEqual([]);
   });
 
@@ -103,7 +103,7 @@ describe("the token of the person who connected", () => {
     });
     const late = NOW + (8 * HOUR - 4 * 60) * 1000;
 
-    expect(await userAccessToken(await envOn(), USER, fetcher, late)).toBe("ghu_second");
+    expect((await currentUserToken(await envOn(), USER, fetcher, late)).token).toBe("ghu_second");
     expect(asked).toHaveLength(1);
     expect(asked[0]?.body).toEqual({
       client_id: "Iv1.not-a-real-client",
@@ -120,7 +120,9 @@ describe("the token of the person who connected", () => {
     expect(row?.login).toBe("octocat");
 
     // The next request finds the new one, and has no reason to ask again.
-    expect(await userAccessToken(await envOn(), USER, fetcher, late + 60_000)).toBe("ghu_second");
+    expect((await currentUserToken(await envOn(), USER, fetcher, late + 60_000)).token).toBe(
+      "ghu_second",
+    );
     expect(asked).toHaveLength(1);
   });
 
@@ -134,7 +136,7 @@ describe("the token of the person who connected", () => {
     const { fetcher } = renewing("ghr_something_else", { access_token: "never" });
     const late = NOW + 8 * HOUR * 1000;
 
-    const error = await userAccessToken(await envOn(), USER, fetcher, late).catch(
+    const error = await currentUserToken(await envOn(), USER, fetcher, late).catch(
       (thrown) => thrown,
     );
     expect(error).toBeInstanceOf(GitHubReconnectError);
@@ -148,7 +150,7 @@ describe("the token of the person who connected", () => {
     expect(await hasUserToken(env, USER)).toBe(false);
     // And it stays that way without GitHub being asked again.
     const quiet = fakeGitHub(() => undefined);
-    await expect(userAccessToken(await envOn(), USER, quiet.fetcher, late)).rejects.toBeInstanceOf(
+    await expect(currentUserToken(await envOn(), USER, quiet.fetcher, late)).rejects.toBeInstanceOf(
       GitHubReconnectError,
     );
     expect(quiet.asked).toEqual([]);
@@ -158,7 +160,7 @@ describe("the token of the person who connected", () => {
     await authorize(USER, { accessToken: "ghu_first", expiresIn: HOUR, now: NOW });
     const { fetcher, asked } = renewing("any", {});
     await expect(
-      userAccessToken(await envOn(), USER, fetcher, NOW + HOUR * 1000),
+      currentUserToken(await envOn(), USER, fetcher, NOW + HOUR * 1000),
     ).rejects.toBeInstanceOf(GitHubReconnectError);
     expect(asked).toEqual([]);
     expect(await hasUserToken(env, USER)).toBe(false);
@@ -173,7 +175,7 @@ describe("the token of the person who connected", () => {
     });
     const late = NOW + 8 * HOUR * 1000;
     const down = fakeGitHub(() => Response.json({}, { status: 503 }));
-    const error = await userAccessToken(await envOn(), USER, down.fetcher, late).catch(
+    const error = await currentUserToken(await envOn(), USER, down.fetcher, late).catch(
       (thrown) => thrown,
     );
     expect(error).toBeInstanceOf(GitHubError);
@@ -183,7 +185,7 @@ describe("the token of the person who connected", () => {
     const misconfigured = fakeGitHub(() =>
       Response.json({ error: "incorrect_client_credentials" }),
     );
-    const wrong = await userAccessToken(await envOn(), USER, misconfigured.fetcher, late).catch(
+    const wrong = await currentUserToken(await envOn(), USER, misconfigured.fetcher, late).catch(
       (thrown) => thrown,
     );
     expect(wrong).toMatchObject({ status: 401 });
@@ -212,7 +214,9 @@ describe("the token of the person who connected", () => {
       return Response.json({ error: "bad_refresh_token" });
     });
 
-    expect(await userAccessToken(await envOn(), USER, fetcher, late)).toBe("ghu_by_the_other");
+    expect((await currentUserToken(await envOn(), USER, fetcher, late)).token).toBe(
+      "ghu_by_the_other",
+    );
     expect(await opened((await stored())?.refreshCiphertext)).toBe("ghr_by_the_other");
   });
 
@@ -229,12 +233,12 @@ describe("the token of the person who connected", () => {
 
   it("is not to be had for an account that never connected, under a key that changed, or with the connection off", async () => {
     const { fetcher } = fakeGitHub(() => undefined);
-    await expect(userAccessToken(await envOn(), USER, fetcher)).rejects.toBeInstanceOf(
+    await expect(currentUserToken(await envOn(), USER, fetcher)).rejects.toBeInstanceOf(
       GitHubReconnectError,
     );
 
     await authorize(USER, { accessToken: "ghu_first" });
-    await expect(userAccessToken(envOff(), USER, fetcher)).rejects.toBeInstanceOf(
+    await expect(currentUserToken(envOff(), USER, fetcher)).rejects.toBeInstanceOf(
       GitHubReconnectError,
     );
     expect(await hasUserToken(env, USER)).toBe(true);
@@ -242,7 +246,7 @@ describe("the token of the person who connected", () => {
     const rotated = await envOn({
       CLOUD_CREDENTIALS_KEY: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
     });
-    await expect(userAccessToken(rotated, USER, fetcher)).rejects.toBeInstanceOf(
+    await expect(currentUserToken(rotated, USER, fetcher)).rejects.toBeInstanceOf(
       GitHubReconnectError,
     );
     expect(await hasUserToken(env, USER)).toBe(false);
