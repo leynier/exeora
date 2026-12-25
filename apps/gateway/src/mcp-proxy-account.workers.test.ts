@@ -1,6 +1,7 @@
 import { createExecutionContext } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { ACCOUNT_MCP_ROUTE, createAccountMcpHandler } from "./mcp-account.js";
+import { payload } from "./mcp-fixtures.js";
 
 const SECRET = "test-secret-that-is-at-least-32-bytes-long";
 const NAME = "mcp__search__query";
@@ -73,15 +74,6 @@ function post(body: unknown, seen: Array<Record<string, unknown>> = [], activeCa
     },
   );
   return handler(request, {}, ctx);
-}
-
-async function payload(response: Response): Promise<Record<string, unknown>> {
-  const text = await response.text();
-  const line = text
-    .split("\n")
-    .find((candidate) => candidate.startsWith("data: ") || candidate.startsWith("{"));
-  if (!line) throw new Error(`no JSON-RPC payload in: ${text.slice(0, 200)}`);
-  return JSON.parse(line.startsWith("data: ") ? line.slice(6) : line);
 }
 
 describe("account MCP proxy tools", () => {

@@ -1,9 +1,9 @@
-import { createExecutionContext, env } from "cloudflare:test";
+import { env } from "cloudflare:test";
 import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
 import { db, schema } from "../db/client.js";
 import { PLANS } from "../plans.js";
-import { api } from "./index.js";
+import { call as request } from "./clients-fixtures.js";
 
 /**
  * Plan limits, usage rollup and per-plan audit retention.
@@ -16,27 +16,8 @@ import { api } from "./index.js";
 const FREE = "usr_plans_free";
 const PRO = "usr_plans_pro";
 
-function call(
-  path: string,
-  options: {
-    method?: string;
-    userId?: string;
-    body?: unknown;
-  } = {},
-) {
-  const init: RequestInit = { method: options.method ?? "GET" };
-  if (options.body !== undefined) {
-    init.headers = { "Content-Type": "application/json" };
-    init.body = JSON.stringify(options.body);
-  }
-  const request = new Request(`https://exeora.dev${path}`, init);
-  const ctx = createExecutionContext();
-  (ctx as { props?: { userId: string; scopes: string[] } }).props = {
-    userId: options.userId ?? FREE,
-    scopes: ["dashboard:manage"],
-  };
-  return api.fetch(request, env, ctx);
-}
+const call = (path: string, options: Parameters<typeof request>[1] = {}) =>
+  request(path, { userId: FREE, ...options });
 
 async function reset() {
   const database = db(env);

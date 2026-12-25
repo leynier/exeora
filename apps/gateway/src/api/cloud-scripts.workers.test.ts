@@ -13,6 +13,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { hookRunOf, hooksConfigFor } from "../cloud/hooks.js";
 import { db, schema } from "../db/client.js";
 import { listMachines } from "../machines-view.js";
+import { eventually } from "../relay-do-fixtures.js";
 import { call as request } from "./clients-fixtures.js";
 import { relayName } from "./ops.js";
 
@@ -151,18 +152,6 @@ const stored = async (column: "installHook" | "resumeHook") => {
  * the only way to know the relay has read one is to see what it wrote, and
  * how long that takes is the runner's to say, not a number chosen here.
  */
-async function eventually(check: () => Promise<void>): Promise<void> {
-  const deadline = Date.now() + 10_000;
-  for (;;) {
-    try {
-      return await check();
-    } catch (error) {
-      if (Date.now() > deadline) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-  }
-}
-
 describe("the scripts of a project, on its page", () => {
   it("has none until somebody writes one, and lets the repository's run", async () => {
     const response = await call(scripts);

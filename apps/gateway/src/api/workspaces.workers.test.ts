@@ -1,29 +1,14 @@
-import { createExecutionContext, env } from "cloudflare:test";
+import { env } from "cloudflare:test";
 import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
 import { db, schema } from "../db/client.js";
-import { api } from "./index.js";
+import { call as request } from "./clients-fixtures.js";
 
 const USER = "usr_workspaces";
 const OTHER = "usr_workspaces_other";
 
-function call(path: string, userId = USER, method = "GET", body?: unknown) {
-  const ctx = createExecutionContext();
-  (ctx as { props?: { userId: string; scopes: string[] } }).props = {
-    userId,
-    scopes: ["dashboard:manage"],
-  };
-  return api.fetch(
-    new Request(`https://exeora.dev${path}`, {
-      method,
-      ...(body === undefined
-        ? {}
-        : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
-    }),
-    env,
-    ctx,
-  );
-}
+const call = (path: string, userId = USER, method = "GET", body?: unknown) =>
+  request(path, { userId, method, body });
 
 beforeEach(async () => {
   for (const id of [USER, OTHER]) {

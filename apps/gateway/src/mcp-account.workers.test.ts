@@ -19,6 +19,7 @@ import {
   type AccountToolHandler,
   createAccountMcpHandler,
 } from "./mcp-account.js";
+import { payload } from "./mcp-fixtures.js";
 
 const SECRET = "test-secret-that-is-at-least-32-bytes-long";
 
@@ -86,15 +87,6 @@ function postModern(
       headers: { "Mcp-Method": "tools/call", "Mcp-Name": body.params.name },
     },
   );
-}
-
-async function payload(response: Response): Promise<Record<string, unknown>> {
-  const text = await response.text();
-  const line = text
-    .split("\n")
-    .find((candidate) => candidate.startsWith("data: ") || candidate.startsWith("{"));
-  if (!line) throw new Error(`no JSON-RPC payload in: ${text.slice(0, 200)}`);
-  return JSON.parse(line.startsWith("data: ") ? line.slice(6) : line);
 }
 
 function toolsOf(body: Record<string, unknown>) {

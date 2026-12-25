@@ -1,8 +1,8 @@
-import { createExecutionContext, env } from "cloudflare:test";
+import { env } from "cloudflare:test";
 import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
 import { db, schema } from "../db/client.js";
-import { api } from "./index.js";
+import { call as request } from "./clients-fixtures.js";
 
 /**
  * Setting a project's command policy.
@@ -16,22 +16,8 @@ import { api } from "./index.js";
 const USER = "usr_policy_test";
 const OTHER = "usr_policy_other";
 
-function call(path: string, options: { method?: string; body?: unknown; userId?: string } = {}) {
-  const request = new Request(`https://exeora.dev${path}`, {
-    method: options.method ?? "GET",
-    ...(options.body === undefined
-      ? {}
-      : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(options.body) }),
-  });
-  const ctx = createExecutionContext();
-  // What the OAuth provider attaches once it has validated the bearer token.
-  (ctx as { props?: { userId: string; scopes: string[] } }).props = {
-    userId: options.userId ?? USER,
-    scopes: ["dashboard:manage"],
-  };
-
-  return api.fetch(request, env, ctx);
-}
+const call = (path: string, options: Parameters<typeof request>[1] = {}) =>
+  request(path, { userId: USER, ...options });
 
 const stored = async () =>
   (

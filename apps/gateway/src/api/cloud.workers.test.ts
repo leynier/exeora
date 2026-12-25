@@ -1,9 +1,9 @@
-import { createExecutionContext, env, runInDurableObject } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { db, schema } from "../db/client.js";
 import { replaceOutbound } from "../github/outbound.js";
-import { api } from "./index.js";
+import { call as request } from "./clients-fixtures.js";
 
 /**
  * The Cloud routes: who may use them, what creating a project and a workspace
@@ -15,26 +15,16 @@ const ADMIN = "usr_cloud_api_admin";
 const ENABLED = "usr_cloud_api_enabled";
 const PLAIN = "usr_cloud_api_plain";
 
-function call(
+const call = (
   path: string,
   options: { method?: string; body?: unknown; userId?: string; env?: typeof env } = {},
-) {
-  const context = createExecutionContext();
-  (context as { props?: { userId: string; scopes: string[] } }).props = {
-    userId: options.userId ?? ENABLED,
-    scopes: ["dashboard:manage"],
-  };
-  return api.fetch(
-    new Request(`https://exeora.dev${path}`, {
-      method: options.method ?? (options.body ? "POST" : "GET"),
-      ...(options.body
-        ? { headers: { "content-type": "application/json" }, body: JSON.stringify(options.body) }
-        : {}),
-    }),
-    options.env ?? env,
-    context,
-  );
-}
+) =>
+  request(path, {
+    userId: ENABLED,
+    method: options.body ? "POST" : "GET",
+    bindings: { ...options.env },
+    ...options,
+  });
 
 const project = (slug: string, extra: Record<string, unknown> = {}) => ({
   name: slug,
