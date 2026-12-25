@@ -18,7 +18,9 @@ mod tests;
 #[cfg(test)]
 mod tests_v2;
 
-pub(crate) use run::{GitOutput, NON_INTERACTIVE_SSH, invalid, required_string, run_git};
+pub(crate) use run::{
+    GitOutput, MAX_GIT_OUTPUT, NON_INTERACTIVE_SSH, invalid, required_string, run_git,
+};
 
 use crate::error::ExeoraError;
 use serde_json::Value;

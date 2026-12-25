@@ -1,6 +1,7 @@
 pub mod clone;
 mod files;
 mod git;
+mod ignored;
 mod search;
 mod terminal;
 
