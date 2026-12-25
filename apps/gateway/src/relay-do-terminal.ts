@@ -399,7 +399,6 @@ export async function closeTerminalTarget(
 export {
   dropExecutor,
   forgetAllStoredTerminals,
-  type ListedTerminal,
   listTerminalSummaries,
   persistDetachedTerminal,
   resetExecutorTerminals,

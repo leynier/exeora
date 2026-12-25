@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { parseSse, SseParser, sseEvents } from "./sse.js";
+import { SseParser, sseEvents } from "./sse.js";
+
+/** Every event in a whole body. */
+const parseSse = (text: string) => {
+  const parser = new SseParser();
+  return [...parser.push(text), ...parser.flush()];
+};
 
 describe("SseParser", () => {
   it("hands back events as their blank line arrives, whatever the chunking", () => {

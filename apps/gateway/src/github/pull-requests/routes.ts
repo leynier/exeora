@@ -20,7 +20,7 @@ import { currentUserToken } from "../user-token.js";
 import { MERGE_METHODS, type PullRequestApi, pullRequestApi } from "./api.js";
 import { groupChecks } from "./checks.js";
 import { commentItem, conversation, reviewCommentItem } from "./conversation.js";
-import { installationFor, type RepositoryName, repositoryOf } from "./repo.js";
+import { pendingPermissionsFor, type RepositoryName, repositoryOf } from "./repo.js";
 
 /**
  * The pull request of a branch, from the dashboard.
@@ -146,13 +146,13 @@ pullRequests.get("/api/projects/:id/pull-request", zValidator("query", lookupQue
     return c.json({ repository: null, pullRequest: null, pending: [], reason: "not_github" });
   }
   return answering(c, async () => {
-    const [installation, repository, number] = await Promise.all([
-      installationFor(c.env, p.userId, p.name.owner),
+    const [pending, repository, number] = await Promise.all([
+      pendingPermissionsFor(c.env, p.userId, p.name.owner),
       p.api.repositoryInfo(),
       branch === undefined ? null : p.api.findPullRequestByHead(branch),
     ]);
     const pullRequest = number === null ? null : await p.api.getPullRequest(number);
-    return c.json({ repository, pullRequest, pending: installation?.pending ?? [] });
+    return c.json({ repository, pullRequest, pending });
   });
 });
 

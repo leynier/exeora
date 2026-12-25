@@ -72,28 +72,19 @@ export async function repositoryOf(
   return parseGitHubUrl(row.repoUrl);
 }
 
-export interface RepositoryInstallation {
-  installationId: number;
-  /** What the app asks for that this installation has not granted yet. */
-  pending: AppPermission[];
-}
-
 /**
- * The account's installation on the owner of a repository, with what it
- * still owes the app. Null when the owner never installed the app for this
- * account, in which case the person's own token is all there is, and the
- * dashboard has nothing to say about permissions.
+ * What the app asks for that the account's installation on the owner of a
+ * repository has not granted yet. Empty too when the owner never installed the
+ * app for this account, in which case the person's own token is all there is,
+ * and the dashboard has nothing to say about permissions.
  */
-export async function installationFor(
+export async function pendingPermissionsFor(
   env: Pick<Env, "DB">,
   userId: string,
   owner: string,
-): Promise<RepositoryInstallation | null> {
+): Promise<AppPermission[]> {
   const row = await db(env)
-    .select({
-      installationId: schema.githubInstallations.installationId,
-      permissions: schema.githubInstallations.permissions,
-    })
+    .select({ permissions: schema.githubInstallations.permissions })
     .from(schema.githubInstallations)
     .where(
       and(
@@ -102,6 +93,5 @@ export async function installationFor(
       ),
     )
     .get();
-  if (!row) return null;
-  return { installationId: row.installationId, pending: pendingPermissions(row.permissions) };
+  return row ? pendingPermissions(row.permissions) : [];
 }

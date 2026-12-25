@@ -94,8 +94,6 @@ export const ChatgptLoginError = z.enum([
   "cancelled",
 ]);
 
-export type ChatgptLoginError = z.infer<typeof ChatgptLoginError>;
-
 /** Public account information. Never add token, client ID, host ID or ID token fields here. */
 export const ChatgptAccount = z.strictObject({
   label: boundedLabel,
@@ -107,14 +105,10 @@ export const ChatgptAccount = z.strictObject({
   noticeId: z.uuid().optional(),
 });
 
-export type ChatgptAccount = z.infer<typeof ChatgptAccount>;
-
 export const ChatgptPending = z.object({
   /** Unix epoch milliseconds at which the loopback authorization attempt expires. */
   expiresAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
 });
-
-export type ChatgptPending = z.infer<typeof ChatgptPending>;
 
 export const ChatgptStatus = z.object({
   kind: z.literal("chatgpt_status"),
@@ -124,10 +118,7 @@ export const ChatgptStatus = z.object({
   loginError: ChatgptLoginError.optional(),
 });
 
-export type ChatgptStatus = z.infer<typeof ChatgptStatus>;
-
 export const ChatgptLoginMode = z.enum(["new", "reauth", "enable_plan"]);
-export type ChatgptLoginMode = z.infer<typeof ChatgptLoginMode>;
 
 export const ChatgptLogin = z.object({
   kind: z.literal("chatgpt_login"),
@@ -135,14 +126,10 @@ export const ChatgptLogin = z.object({
   expiresAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
 });
 
-export type ChatgptLogin = z.infer<typeof ChatgptLogin>;
-
 export const ChatgptLogout = z.object({
   kind: z.literal("chatgpt_logout"),
   revocationConfirmed: z.boolean(),
 });
-
-export type ChatgptLogout = z.infer<typeof ChatgptLogout>;
 
 export const ChatgptWelcomeAck = z.object({
   kind: z.literal("chatgpt_welcome_ack"),
@@ -154,14 +141,10 @@ export const ChatgptModel = z.object({
   label: boundedLabel,
 });
 
-export type ChatgptModel = z.infer<typeof ChatgptModel>;
-
 export const ChatgptModels = z.object({
   kind: z.literal("chatgpt_models"),
   models: z.array(ChatgptModel).max(CHATGPT_MAX_MODELS),
 });
-
-export type ChatgptModels = z.infer<typeof ChatgptModels>;
 
 export const ChatgptGenerationReason = z.enum([
   "usage_limit",
@@ -179,8 +162,6 @@ export const ChatgptGenerationReason = z.enum([
   "signed_out",
   "failed",
 ]);
-
-export type ChatgptGenerationReason = z.infer<typeof ChatgptGenerationReason>;
 
 const ChatgptGenerationCompleted = z.object({
   kind: z.literal("chatgpt_generation"),
@@ -204,8 +185,6 @@ export const ChatgptGeneration = z.discriminatedUnion("outcome", [
   ChatgptGenerationFailed,
 ]);
 
-export type ChatgptGeneration = z.infer<typeof ChatgptGeneration>;
-
 export const CHATGPT_ACTIONS = [
   z.object({ action: z.literal("chatgpt_status") }),
   z.object({ action: z.literal("chatgpt_login_start"), mode: ChatgptLoginMode }),
@@ -221,8 +200,6 @@ export const CHATGPT_ACTIONS = [
   }),
 ] as const;
 
-export type ChatgptAction = z.infer<(typeof CHATGPT_ACTIONS)[number]>;
-
 export const CHATGPT_VALUES = [
   ChatgptStatus,
   ChatgptLogin,
@@ -231,5 +208,3 @@ export const CHATGPT_VALUES = [
   ChatgptModels,
   ChatgptGeneration,
 ] as const;
-
-export type ChatgptValue = z.infer<(typeof CHATGPT_VALUES)[number]>;

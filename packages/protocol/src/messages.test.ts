@@ -8,7 +8,7 @@ import {
   PROTOCOL_VERSION,
   type RelayMessage,
 } from "./messages.js";
-import { isToolName, TOOL_NAMES, toolInputSchema } from "./tools.js";
+import { TOOL_DEFINITIONS, TOOL_NAMES } from "./tools.js";
 
 describe("executor → relay framing", () => {
   const cases: ExecutorMessage[] = [
@@ -220,19 +220,16 @@ describe("tool registry", () => {
     ]);
   });
 
-  it("recognises only known tool names", () => {
-    expect(isToolName("read_file")).toBe(true);
-    expect(isToolName("sudo")).toBe(false);
-  });
-
   it("builds a validating schema from each input shape", () => {
-    expect(toolInputSchema("read_file").safeParse({ path: "src/a.ts" }).success).toBe(true);
-    expect(toolInputSchema("read_file").safeParse({}).success).toBe(false);
-    expect(toolInputSchema("read_file").safeParse({ path: "" }).success).toBe(false);
+    expect(TOOL_DEFINITIONS.read_file.inputSchema.safeParse({ path: "src/a.ts" }).success).toBe(
+      true,
+    );
+    expect(TOOL_DEFINITIONS.read_file.inputSchema.safeParse({}).success).toBe(false);
+    expect(TOOL_DEFINITIONS.read_file.inputSchema.safeParse({ path: "" }).success).toBe(false);
   });
 
   it("caps run_command timeouts at the shared maximum", () => {
-    const schema = toolInputSchema("run_command");
+    const schema = TOOL_DEFINITIONS.run_command.inputSchema;
     expect(schema.safeParse({ command: "ls", timeoutMs: 300_000 }).success).toBe(true);
     expect(schema.safeParse({ command: "ls", timeoutMs: 300_001 }).success).toBe(false);
   });

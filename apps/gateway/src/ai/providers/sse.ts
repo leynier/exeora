@@ -36,12 +36,6 @@ export class SseParser {
   }
 }
 
-/** Every event in a whole body. */
-export function parseSse(text: string): SseEvent[] {
-  const parser = new SseParser();
-  return [...parser.push(text), ...parser.flush()];
-}
-
 /** The events of a response body as they arrive. */
 export async function* sseEvents(body: ReadableStream<Uint8Array>): AsyncGenerator<SseEvent> {
   const parser = new SseParser();

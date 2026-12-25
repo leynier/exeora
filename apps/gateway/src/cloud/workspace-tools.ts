@@ -251,10 +251,9 @@ async function createWorkspace(env: CloudEnv, call: CloudToolCall) {
       input.error.issues[0]?.message ?? "Invalid arguments.",
     );
   }
-  if (input.data.reuseExistingBranch) {
-    // A new machine clones the remote, so a branch exists there or not; there
-    // is no local branch to reuse. Accepted as a no-op rather than refused.
-  }
+  // `reuseExistingBranch` is accepted as a no-op rather than refused: a new
+  // machine clones the remote, so a branch exists there or not, and there is no
+  // local branch to reuse.
   await call.askMachine?.();
   const created = await createCloudWorkspace(env, call.userId, call.projectId, {
     branch: input.data.branch,

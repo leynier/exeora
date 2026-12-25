@@ -125,6 +125,3 @@ export const githubUserTokens = sqliteTable("github_user_tokens", {
   githubUserId: integer("github_user_id"),
   updatedAt: stamp("updated_at"),
 });
-
-export type GitHubInstallation = typeof githubInstallations.$inferSelect;
-export type GitHubRepository = typeof githubRepositories.$inferSelect;

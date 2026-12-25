@@ -264,25 +264,3 @@ describe("/api/me plan surface", () => {
     expect(body.accountMcpUrl).toContain("/mcp");
   });
 });
-
-async function _seedProject(
-  userId: string,
-  ids: { deviceId: string; projectId: string; slug: string },
-) {
-  const database = db(env);
-  await database
-    .insert(schema.devices)
-    .values({ id: ids.deviceId, userId, name: "box", platform: "linux" })
-    .run();
-  await database
-    .insert(schema.projects)
-    .values({
-      id: ids.projectId,
-      userId,
-      deviceId: ids.deviceId,
-      name: "api",
-      slug: ids.slug,
-      localPath: "/work",
-    })
-    .run();
-}

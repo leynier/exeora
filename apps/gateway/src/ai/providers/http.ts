@@ -145,7 +145,7 @@ function boundedOutput(value: string): string {
   return value;
 }
 
-function outputTooLarge(): AiError {
+export function outputTooLarge(): AiError {
   return new AiError("unavailable", "The AI provider returned too much text. Try again.");
 }
 

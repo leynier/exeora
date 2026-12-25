@@ -7,6 +7,7 @@ import {
   MAX_OUTPUT_TEXT_CHARS,
   outputItemsText,
   outputText,
+  outputTooLarge,
   providerFetch,
   readJson,
   responsesInput,
@@ -217,10 +218,7 @@ async function streamedText(body: ReadableStream<Uint8Array>): Promise<string> {
       const type = event.event ?? frame.type;
       if (type === "response.output_text.delta" && typeof frame.delta === "string") {
         length += frame.delta.length;
-        if (length > MAX_OUTPUT_TEXT_CHARS) {
-          await body.cancel().catch(() => undefined);
-          throw new AiError("unavailable", "The AI provider returned too much text. Try again.");
-        }
+        if (length > MAX_OUTPUT_TEXT_CHARS) throw outputTooLarge();
         deltas.push(frame.delta);
       } else if (type === "response.completed") {
         const completed = outputItemsText(frame.response?.output);

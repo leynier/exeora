@@ -409,13 +409,11 @@ export async function cloudProjectOf(env: Pick<Env, "DB">, userId: string, proje
       id: schema.projects.id,
       slug: schema.projects.slug,
       name: schema.projects.name,
-      deviceId: schema.projects.deviceId,
       repoUrl: schema.cloudProjects.repoUrl,
       defaultBranch: schema.cloudProjects.defaultBranch,
       credentialUsername: schema.cloudProjects.credentialUsername,
       credentialCiphertext: schema.cloudProjects.credentialCiphertext,
       deletingAt: schema.cloudProjects.deletingAt,
-      deletingScope: schema.cloudProjects.deletingScope,
     })
     .from(schema.cloudProjects)
     .innerJoin(schema.projects, eq(schema.projects.id, schema.cloudProjects.projectId))

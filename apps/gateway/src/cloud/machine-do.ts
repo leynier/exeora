@@ -37,8 +37,6 @@ const TOMBSTONE = "tombstone";
 /** How long one phase may keep failing before the machine is marked broken. */
 const PHASE_BUDGET_MS = 30 * 60_000;
 
-export type { MachineRecord, ProvisionInput } from "./machine-steps.js";
-
 /** Enough to destroy a machine whose provisioning never reached this object. */
 export interface MachineSeed {
   userId: string;

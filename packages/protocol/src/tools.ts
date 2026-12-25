@@ -446,15 +446,6 @@ export type ToolName = keyof typeof TOOL_DEFINITIONS;
 
 export const TOOL_NAMES = Object.keys(TOOL_DEFINITIONS) as ToolName[];
 
-export function isToolName(value: unknown): value is ToolName {
-  return typeof value === "string" && value in TOOL_DEFINITIONS;
-}
-
-/** The schema a tool's arguments must satisfy, checked on both sides of the relay. */
-export function toolInputSchema<N extends ToolName>(name: N) {
-  return TOOL_DEFINITIONS[name].inputSchema;
-}
-
 /** One argument of a tool, as something that only has to display it sees it. */
 export interface ToolField {
   name: string;
@@ -488,6 +479,3 @@ export function toolFields(name: ToolName | AccountToolName): ToolField[] {
     description: spec.description ?? "",
   }));
 }
-
-export type ToolInput<N extends ToolName> = z.infer<(typeof TOOL_DEFINITIONS)[N]["inputSchema"]>;
-export type ToolOutput<N extends ToolName> = z.infer<(typeof TOOL_DEFINITIONS)[N]["outputSchema"]>;

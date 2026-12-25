@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import { asc, inArray, isNull } from "drizzle-orm";
 import { db, schema } from "./db/client.js";
 import type { AuditDeletionScope } from "./db/schema.js";
 import "./env.js";
@@ -25,26 +25,6 @@ import { retentionTiers } from "./plans.js";
 const DRAIN_LIMIT = 100;
 const LEASE_MS = 10 * 60_000;
 const RECHECK_MS = 24 * 60 * 60_000;
-
-/**
- * Records that everything belonging to these targets must leave the archive.
- *
- * Throws when D1 cannot persist the request. Destructive routes either include
- * this insert in the same D1 batch as their delete or stop without deleting.
- */
-export async function enqueueAuditDeletion(
-  env: Pick<Env, "DB">,
-  scope: AuditDeletionScope,
-  targetIds: readonly string[],
-): Promise<void> {
-  if (targetIds.length === 0) return;
-
-  await db(env)
-    .insert(schema.auditDeletions)
-    .values(targetIds.map((targetId) => ({ id: newId("adl"), scope, targetId })))
-    .onConflictDoNothing({ target: [schema.auditDeletions.scope, schema.auditDeletions.targetId] })
-    .run();
-}
 
 /** Prepared insert used in a D1 batch with the destructive statement. */
 export function auditDeletionStatement(
@@ -132,21 +112,6 @@ export async function retentionPolicy(env: Pick<Env, "DB">): Promise<{
           .all();
 
   return { shortestDays, longestDays, exemptUserIds: exempt.map((row) => row.id) };
-}
-
-/** Every project on a machine, read while the machine still exists. */
-export async function projectIdsOfDevice(
-  env: Pick<Env, "DB">,
-  userId: string,
-  deviceId: string,
-): Promise<string[]> {
-  const rows = await db(env)
-    .select({ id: schema.projects.id })
-    .from(schema.projects)
-    .where(and(eq(schema.projects.userId, userId), eq(schema.projects.deviceId, deviceId)))
-    .all();
-
-  return rows.map((row) => row.id);
 }
 
 /** What the maintenance job still has to do, oldest first. */

@@ -245,9 +245,6 @@ authenticated.all(ACCOUNT_MCP_ROUTE, async (c) => {
   return response;
 });
 
-export { isToolName } from "@exeora/protocol";
-export { resolveAccountProject } from "./dispatch-account.js";
-
 const provider = new OAuthProvider({
   // Prefix matched, so `/mcp` also claims anything starting with those four
   // characters, and what it claims never reaches the static site: a path like

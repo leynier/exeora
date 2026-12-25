@@ -7,7 +7,6 @@ import {
   finishAudit,
   flushAuditOutbox,
   reconcileAuditOutbox,
-  writeAuditEvent,
 } from "./audit.js";
 import { db, schema } from "./db/client.js";
 
@@ -53,23 +52,6 @@ describe("audit pipeline event", () => {
     });
     expect(event).not.toHaveProperty("arguments");
     expect(event).not.toHaveProperty("result");
-  });
-
-  it("sends one record through the binding", async () => {
-    const send = sender();
-    const event = auditEvent("call_2", {
-      userId: "usr_1",
-      projectId: "prj_1",
-      tool: "grep",
-      status: "error",
-      durationMs: 4,
-      errorCode: "TOOL_FAILED",
-      caller: { clientId: undefined, clientName: undefined, mcp: undefined },
-    });
-
-    await writeAuditEvent({ AUDIT_STREAM: { send } }, event);
-
-    expect(send).toHaveBeenCalledWith([event]);
   });
 
   it("persists before fallback delivery and acknowledges the same stable event id", async () => {

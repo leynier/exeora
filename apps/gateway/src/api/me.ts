@@ -120,10 +120,6 @@ me.delete("/api/me", async (c) => {
   await deleteAccount(c.env, c.get("userId"));
   return c.json({ ok: true });
 });
-/** UTC calendar day as `YYYY-MM-DD`. */
-function _utcDay(date: Date): string {
-  return date.toISOString().slice(0, 10);
-}
 
 /** First day of the current UTC month as `YYYY-MM-DD`. */
 function monthStartUtc(now = new Date()): string {

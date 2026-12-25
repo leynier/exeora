@@ -89,12 +89,6 @@ export function httpsRepositoryUrl(url: string): string | null {
   return found ? `https://${found.host}/${found.path}.git` : null;
 }
 
-/** The ssh address of the same repository, for a machine whose git speaks ssh. */
-export function sshRepositoryUrl(url: string): string | null {
-  const found = parts(url);
-  return found ? `git@${found.host}:${found.path}.git` : null;
-}
-
 /**
  * A repository as the gateway describes it to a machine that is about to hold
  * a copy. `credential` says whose credentials the clone should try first:

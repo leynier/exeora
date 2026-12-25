@@ -106,4 +106,3 @@ export const aiOperationSettings = sqliteTable(
 );
 
 export type AiProviderRow = typeof aiProviders.$inferSelect;
-export type AiDeviceLoginRow = typeof aiDeviceLogins.$inferSelect;

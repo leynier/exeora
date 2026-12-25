@@ -141,8 +141,6 @@ const errorShape = z.object({
   message: z.string(),
 });
 
-export type WireError = z.infer<typeof errorShape>;
-
 // ---------------------------------------------------------------------------
 // CLI → relay
 // ---------------------------------------------------------------------------
@@ -238,13 +236,8 @@ export const ExecutorMessage = z.discriminatedUnion("type", [
 ]);
 
 export type HelloMessage = z.infer<typeof HelloMessage>;
-export type HeartbeatMessage = z.infer<typeof HeartbeatMessage>;
-export type PresenceMessage = z.infer<typeof PresenceMessage>;
-export type McpCatalogMessage = z.infer<typeof McpCatalogMessage>;
 export type ToolResultMessage = z.infer<typeof ToolResultMessage>;
 export type McpToolResultMessage = z.infer<typeof McpToolResultMessage>;
-export type WorkspaceResultMessage = z.infer<typeof WorkspaceResultMessage>;
-export type ApprovalAnswerMessage = z.infer<typeof ApprovalAnswerMessage>;
 export type ExecutorMessage = z.infer<typeof ExecutorMessage>;
 
 // ---------------------------------------------------------------------------
@@ -434,15 +427,7 @@ export const RelayMessage = z.discriminatedUnion("type", [
   CloudHookRunMessage,
 ]);
 
-export type HelloAckMessage = z.infer<typeof HelloAckMessage>;
-export type HeartbeatAckMessage = z.infer<typeof HeartbeatAckMessage>;
-export type ToolCallMessage = z.infer<typeof ToolCallMessage>;
-export type McpToolCallMessage = z.infer<typeof McpToolCallMessage>;
-export type WorkspaceCallMessage = z.infer<typeof WorkspaceCallMessage>;
-export type CancelMessage = z.infer<typeof CancelMessage>;
-export type ShutdownMessage = z.infer<typeof ShutdownMessage>;
 export type ApprovalRequestMessage = z.infer<typeof ApprovalRequestMessage>;
-export type ApprovalResolvedMessage = z.infer<typeof ApprovalResolvedMessage>;
 export type RelayMessage = z.infer<typeof RelayMessage>;
 
 // ---------------------------------------------------------------------------

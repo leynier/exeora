@@ -159,6 +159,3 @@ export const projectCloudScripts = sqliteTable(
   },
   (table) => [index("project_cloud_scripts_user").on(table.userId)],
 );
-
-export type CloudProject = typeof cloudProjects.$inferSelect;
-export type CloudMachine = typeof cloudMachines.$inferSelect;

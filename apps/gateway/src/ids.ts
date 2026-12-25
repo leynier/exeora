@@ -34,7 +34,3 @@ export function newId(prefix: IdPrefix): string {
   }
   return `${prefix}_${out}`;
 }
-
-export function hasPrefix(id: string, prefix: IdPrefix): boolean {
-  return id.startsWith(`${prefix}_`);
-}
