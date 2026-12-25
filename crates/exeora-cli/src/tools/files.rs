@@ -1,4 +1,7 @@
-use super::path::{Access, relative_string, resolve_in_project, resolve_path};
+use super::{
+    literals,
+    path::{Access, relative_string, resolve_in_project, resolve_path},
+};
 use crate::{
     error::{ErrorCode, ExeoraError},
     protocol::{MAX_GREP_MATCHES, MAX_LIST_ENTRIES, MAX_READ_BYTES},
@@ -9,13 +12,13 @@ use cap_std::{
     fs::{Dir, OpenOptions},
 };
 use globset::{Glob, GlobMatcher};
-use grep_matcher::{Match, Matcher, NoCaptures, NoError};
+use grep_matcher::{LineMatchKind, LineTerminator, Match, Matcher, NoCaptures, NoError};
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, sinks};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use memchr::{memchr, memmem};
+use memchr::{memchr, memmem, memrchr};
 use regex_syntax::{
     ParserBuilder,
-    hir::literal::{ExtractKind, Extractor, Literal},
+    hir::literal::{ExtractKind, Extractor},
 };
 use regress::Regex;
 use serde::Deserialize;
@@ -29,6 +32,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+use tokio_util::sync::CancellationToken;
 use unicode_normalization::{
     IsNormalized, UnicodeNormalization, char::canonical_combining_class, is_nfkc_quick,
 };
@@ -154,7 +158,11 @@ struct GrepArgs {
     max_results: Option<usize>,
 }
 
-pub async fn grep(root: &Path, args: Value) -> Result<Value, ExeoraError> {
+pub async fn grep(
+    root: &Path,
+    args: Value,
+    cancel: CancellationToken,
+) -> Result<Value, ExeoraError> {
     let root = root.to_owned();
     tokio::task::spawn_blocking(move || {
         let args: GrepArgs = parse(args)?;
@@ -167,11 +175,7 @@ pub async fn grep(root: &Path, args: Value) -> Result<Value, ExeoraError> {
         let mut truncated = walked.incomplete;
         // One searcher for the whole walk: it owns the line buffer, and a repo
         // is thousands of files to build and throw one away for.
-        let mut searcher = SearcherBuilder::new()
-            .line_number(true)
-            .bom_sniffing(false)
-            .binary_detection(BinaryDetection::quit(b'\0'))
-            .build();
+        let mut searcher = searcher();
         for entry in walked.entries {
             if entry.directory
                 || entry.symlink
@@ -180,6 +184,12 @@ pub async fn grep(root: &Path, args: Value) -> Result<Value, ExeoraError> {
                     .is_some_and(|glob| !glob.is_match(&entry.relative))
             {
                 continue;
+            }
+            if cancel.is_cancelled() {
+                return Err(ExeoraError::new(
+                    ErrorCode::Cancelled,
+                    "The call was cancelled while it was searching.",
+                ));
             }
 
             let Ok((file_rows, exceeded)) = search_path(
@@ -272,12 +282,15 @@ pub async fn write_file(root: &Path, args: Value) -> Result<Value, ExeoraError> 
  * but it is a backtracking engine with no literal prefilter: a pattern with no
  * anchor is attempted at every byte of every line. `prefilter` holds the set of
  * literals a match has to start with, when that can be proven, so a buffer with
- * none of them is skipped in one SIMD pass instead of being walked.
+ * none of them is skipped in one SIMD pass instead of being walked. `required`
+ * holds those it has to contain anywhere, one filter for each, and only the
+ * lines that satisfy all of them reach the engine.
  */
 #[derive(Clone)]
 struct RegressMatcher {
     regex: Arc<Regex>,
     prefilter: Option<Arc<Prefilter>>,
+    required: Arc<[Prefilter]>,
 }
 
 /**
@@ -296,6 +309,24 @@ enum Prefilter {
 }
 
 impl Prefilter {
+    /// The literals have to be ASCII when case is ignored.
+    fn new<L: AsRef<[u8]>>(literals: &[L], case_insensitive: bool) -> Option<Self> {
+        if let ([literal], false) = (literals, case_insensitive) {
+            return Some(Self::Single(Box::new(
+                memmem::Finder::new(literal.as_ref()).into_owned(),
+            )));
+        }
+        AhoCorasick::builder()
+            .match_kind(MatchKind::LeftmostFirst)
+            // Building a DFA costs more than the scan it saves for a filter that
+            // lives exactly as long as one call.
+            .kind(Some(AhoCorasickKind::ContiguousNFA))
+            .ascii_case_insensitive(case_insensitive)
+            .build(literals)
+            .ok()
+            .map(Self::Set)
+    }
+
     fn find(&self, haystack: &[u8], at: usize) -> Option<usize> {
         match self {
             Self::Single(finder) => finder.find(&haystack[at..]).map(|start| at + start),
@@ -318,6 +349,10 @@ impl RegressMatcher {
         Ok(Self {
             regex: Arc::new(regex),
             prefilter: prefilter(pattern, case_insensitive).map(Arc::new),
+            required: literals::required(pattern, case_insensitive)
+                .iter()
+                .filter_map(|set| Prefilter::new(set, case_insensitive))
+                .collect(),
         })
     }
 
@@ -329,6 +364,19 @@ impl RegressMatcher {
         // A literal is valid UTF-8, so its first byte is never a continuation
         // byte, so a hit is always on a character boundary of the haystack.
         prefilter.find(text.as_bytes(), at)
+    }
+
+    /// The first line that matches, trying each one alone.
+    fn find_matching_line(&self, haystack: &[u8]) -> Result<Option<LineMatchKind>, NoError> {
+        let mut line = 0;
+        while line < haystack.len() {
+            let end = memchr(b'\n', &haystack[line..]).map_or(haystack.len(), |end| line + end);
+            if self.find_at(&haystack[line..end], 0)?.is_some() {
+                return Ok(Some(LineMatchKind::Confirmed(line)));
+            }
+            line = end + 1;
+        }
+        Ok(None)
     }
 }
 
@@ -358,6 +406,37 @@ impl Matcher for RegressMatcher {
     }
     fn new_captures(&self) -> Result<NoCaptures, NoError> {
         Ok(NoCaptures::new())
+    }
+
+    /// Naming one makes the searcher ask for the next line that may match
+    /// instead of going through all of them.
+    fn line_terminator(&self) -> Option<LineTerminator> {
+        Some(LineTerminator::byte(b'\n'))
+    }
+
+    /// The first line holding everything required. Every filter moves on from
+    /// the furthest line another one reached, so none reads a byte twice. The
+    /// searcher then runs `find_at` on that line alone, without its newline.
+    fn find_candidate_line(&self, haystack: &[u8]) -> Result<Option<LineMatchKind>, NoError> {
+        if self.required.is_empty() {
+            return self.find_matching_line(haystack);
+        }
+        let mut line = 0;
+        let mut agreed = 0;
+        for required in self.required.iter().cycle() {
+            let Some(hit) = required.find(haystack, line) else {
+                return Ok(None);
+            };
+            if let Some(newline) = memrchr(b'\n', &haystack[line..hit]) {
+                line += newline + 1;
+                agreed = 0;
+            }
+            agreed += 1;
+            if agreed == self.required.len() {
+                break;
+            }
+        }
+        Ok(Some(LineMatchKind::Candidate(line)))
     }
 }
 
@@ -395,21 +474,7 @@ fn prefilter(pattern: &str, case_insensitive: bool) -> Option<Prefilter> {
     if case_insensitive && !literals.iter().all(|literal| literal.as_bytes().is_ascii()) {
         return None;
     }
-
-    if let ([literal], false) = (literals, case_insensitive) {
-        return Some(Prefilter::Single(Box::new(
-            memmem::Finder::new(literal.as_bytes()).into_owned(),
-        )));
-    }
-    AhoCorasick::builder()
-        .match_kind(MatchKind::LeftmostFirst)
-        // Building a DFA costs more than the scan it saves for a filter that
-        // lives exactly as long as one call.
-        .kind(Some(AhoCorasickKind::ContiguousNFA))
-        .ascii_case_insensitive(case_insensitive)
-        .build(literals.iter().map(Literal::as_bytes))
-        .ok()
-        .map(Prefilter::Set)
+    Prefilter::new(literals, case_insensitive)
 }
 
 /**
@@ -428,7 +493,7 @@ fn prefilter(pattern: &str, case_insensitive: bool) -> Option<Prefilter> {
  * negations stay because Rust reads them as Unicode classes far too large for
  * `limit_class`, which declines them before they can narrow anything.
  */
-fn escapes_agree(pattern: &str) -> bool {
+pub(super) fn escapes_agree(pattern: &str) -> bool {
     let bytes = pattern.as_bytes();
     let mut index = 0;
 
@@ -552,9 +617,17 @@ fn load_ignore(root: &Path) -> Gitignore {
     builder.build().unwrap_or_else(|_| Gitignore::empty())
 }
 
+fn searcher() -> Searcher {
+    SearcherBuilder::new()
+        .line_number(true)
+        .bom_sniffing(false)
+        .binary_detection(BinaryDetection::quit(b'\0'))
+        .build()
+}
+
 fn search_path(
     searcher: &mut Searcher,
-    matcher: &RegressMatcher,
+    matcher: &impl Matcher,
     entry: &WalkEntry,
     path: &str,
     limit: usize,
@@ -870,6 +943,9 @@ pub(crate) fn parse<T: for<'de> Deserialize<'de>>(value: Value) -> Result<T, Exe
 pub(crate) fn join_error(error: tokio::task::JoinError) -> ExeoraError {
     ExeoraError::tool(error.to_string())
 }
+
+#[cfg(test)]
+mod grep_tests;
 
 #[cfg(test)]
 mod tests {

@@ -1,4 +1,5 @@
 mod files;
+mod literals;
 mod patch;
 pub(crate) mod path;
 mod processes;
@@ -123,7 +124,7 @@ impl ToolEngine {
         match tool {
             ToolName::ReadFile => files::read_file(root, arguments).await,
             ToolName::ListFiles => files::list_files(root, arguments).await,
-            ToolName::Grep => files::grep(root, arguments).await,
+            ToolName::Grep => files::grep(root, arguments, cancel).await,
             ToolName::EditFile => files::edit_file(root, arguments).await,
             ToolName::WriteFile => files::write_file(root, arguments).await,
             ToolName::ApplyPatch => patch::apply_patch(root, arguments).await,
