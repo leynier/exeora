@@ -1,8 +1,9 @@
 import { QueryCache, QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { lazy, Suspense, useCallback, useState } from "react";
+import { useCallback, useState } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { Unauthorized } from "../api.js";
 import { AnnotationsProvider } from "../components/comments/annotations.js";
+import { CodeBoundary, lazyCode } from "../components/lazyCode.js";
 import { GlobalTerminals, TerminalsProvider } from "../components/Terminals.js";
 import { ToastProvider } from "../components/toast.js";
 import { useMe } from "../queries.js";
@@ -13,7 +14,7 @@ import { ElsewhereInDashboard } from "./ElsewhereInDashboard.js";
 // workspace editor, source-control renderer and terminal code load. The
 // dashboard route already does this; the side panel used to preload the whole
 // 1 MB workspace chunk before the first frame could render.
-const Workspace = lazy(() =>
+const Workspace = lazyCode(() =>
   import("../pages/Workspace.js").then((module) => ({ default: module.Workspace })),
 );
 
@@ -80,9 +81,9 @@ function Shell({ bridge }: { bridge: Bridge }) {
           <Route
             path="/workspace"
             element={
-              <Suspense fallback={<PanelLoading />}>
+              <CodeBoundary fallback={<PanelLoading />}>
                 <Workspace />
-              </Suspense>
+              </CodeBoundary>
             }
           />
           <Route path="*" element={<ElsewhereInDashboard open={open} />} />

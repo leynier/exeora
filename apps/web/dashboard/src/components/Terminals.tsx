@@ -1,8 +1,6 @@
 import {
   createContext,
-  lazy,
   type ReactNode,
-  Suspense,
   useCallback,
   useContext,
   useEffect,
@@ -22,12 +20,13 @@ import {
   listedTerminalTarget,
   terminalSessionKey,
 } from "../workspacePaths.js";
+import { CodeBoundary, lazyCode } from "./lazyCode.js";
 import { type OpenTerminalSession, OpenTerminals, sessionLabel } from "./OpenTerminals.js";
 
 // xterm is only needed once a terminal is actually opened. Keeping it behind
 // this boundary makes the Workspace route responsive for users who only browse
 // source control or files.
-const WebTerminal = lazy(() =>
+const WebTerminal = lazyCode(() =>
   import("./WebTerminal.js").then((module) => ({ default: module.WebTerminal })),
 );
 
@@ -181,7 +180,7 @@ export function GlobalTerminals() {
             key={session.key}
             className={shown ? "flex min-h-0 flex-1 flex-col" : "pointer-events-none hidden"}
           >
-            <Suspense fallback={<TerminalLoading />}>
+            <CodeBoundary fallback={<TerminalLoading />}>
               <WebTerminal
                 projectId={session.projectId}
                 workspace={session.workspaceId}
@@ -192,7 +191,7 @@ export function GlobalTerminals() {
                 kill={killing === session.key}
                 onExit={() => onExit(session.key)}
               />
-            </Suspense>
+            </CodeBoundary>
           </div>
         );
       })}

@@ -1,4 +1,5 @@
-import { lazy, type ReactNode, Suspense } from "react";
+import type { ReactNode } from "react";
+import { CodeBoundary, lazyCode } from "../lazyCode.js";
 import { ErrorBanner } from "../ui.js";
 import { WorkspaceTerminals } from "../WorkspaceTerminals.js";
 import type { WorkspaceContext } from "./context.js";
@@ -9,21 +10,21 @@ import type { WorkspaceView } from "./workspaceLayout.js";
 // The workspace shell is useful before any particular tool is selected. Keep
 // each heavy view behind its own boundary so source control, search, Explorer
 // and pull requests do not all arrive with the first workspace paint.
-const Explorer = lazy(() =>
+const Explorer = lazyCode(() =>
   import("../explorer/Explorer.js").then((module) => ({ default: module.Explorer })),
 );
-const LogsPanel = lazy(() =>
+const LogsPanel = lazyCode(() =>
   import("../logs/LogsPanel.js").then((module) => ({ default: module.LogsPanel })),
 );
-const PullRequestPanel = lazy(() =>
+const PullRequestPanel = lazyCode(() =>
   import("../pull-request/PullRequestPanel.js").then((module) => ({
     default: module.PullRequestPanel,
   })),
 );
-const SearchPanel = lazy(() =>
+const SearchPanel = lazyCode(() =>
   import("../search/SearchPanel.js").then((module) => ({ default: module.SearchPanel })),
 );
-const SourceControl = lazy(() =>
+const SourceControl = lazyCode(() =>
   import("../source-control/SourceControl.js").then((module) => ({
     default: module.SourceControl,
   })),
@@ -82,16 +83,16 @@ export function viewPanel(
       return {
         layout: "full",
         panel: (
-          <Suspense fallback={<ViewLoading />}>
+          <CodeBoundary fallback={<ViewLoading />}>
             <LogsPanel ctx={ctx} />
-          </Suspense>
+          </CodeBoundary>
         ),
       };
     case "source":
       return {
         layout: "split",
         panel: unavailable("Source Control", ctx.capabilities?.sourceControl) ?? (
-          <Suspense fallback={<ViewLoading />}>
+          <CodeBoundary fallback={<ViewLoading />}>
             <SourceControl
               key={ctx.target.targetKey}
               ctx={ctx}
@@ -109,25 +110,25 @@ export function viewPanel(
               onOpen={ctx.open}
               onSelectWorkspace={ctx.onSelectWorkspace}
             />
-          </Suspense>
+          </CodeBoundary>
         ),
       };
     case "explorer":
       return {
         layout: "split",
         panel: unavailable("the Explorer", ctx.capabilities?.files) ?? (
-          <Suspense fallback={<ViewLoading />}>
+          <CodeBoundary fallback={<ViewLoading />}>
             <Explorer key={ctx.target.targetKey} ctx={ctx} />
-          </Suspense>
+          </CodeBoundary>
         ),
       };
     case "search":
       return {
         layout: "split",
         panel: unavailable("Search", ctx.capabilities?.search) ?? (
-          <Suspense fallback={<ViewLoading />}>
+          <CodeBoundary fallback={<ViewLoading />}>
             <SearchPanel key={ctx.target.targetKey} ctx={ctx} />
-          </Suspense>
+          </CodeBoundary>
         ),
       };
     case "pr":
@@ -135,9 +136,9 @@ export function viewPanel(
         layout: "split",
         panel: unavailable("Pull Request", ctx.capabilities?.sourceControl) ?? (
           <DashboardOnly feature="Pull requests">
-            <Suspense fallback={<ViewLoading />}>
+            <CodeBoundary fallback={<ViewLoading />}>
               <PullRequestPanel key={ctx.target.targetKey} ctx={ctx} />
-            </Suspense>
+            </CodeBoundary>
           </DashboardOnly>
         ),
       };

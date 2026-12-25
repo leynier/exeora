@@ -1,11 +1,12 @@
 import { IconButton } from "@exeora/design/react";
 import { useQueryClient } from "@tanstack/react-query";
 import { BookOpenText, Code, FileDiff, MessageSquarePlus, RotateCcw, Save } from "lucide-react";
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { errorText } from "../../api.js";
 import { registerSave } from "../../hooks/saveRegistry.js";
 import { type Target, useFileContent, workspaceKeys } from "../../queries-workspace.js";
 import { useCommentCompose } from "../comments/annotations.js";
+import { CodeBoundary, lazyCode } from "../lazyCode.js";
 import { useToast } from "../toast.js";
 import { EmptyState, ErrorBanner, Skeleton } from "../ui.js";
 import { bufferStore } from "../workspace/bufferStore.js";
@@ -16,8 +17,8 @@ import { fileKind } from "./explorerModel.js";
 // CodeMirror and its language catalogue are only needed after opening a text
 // file. Keep them out of the Workspace route's first chunk so browsing the
 // explorer does not pay for an editor the user may never open.
-const Editor = lazy(() => import("./Editor.js").then((module) => ({ default: module.Editor })));
-const MarkdownPreview = lazy(() =>
+const Editor = lazyCode(() => import("./Editor.js").then((module) => ({ default: module.Editor })));
+const MarkdownPreview = lazyCode(() =>
   import("./MarkdownPreview.js").then((module) => ({ default: module.MarkdownPreview })),
 );
 
@@ -263,11 +264,11 @@ function TextFile({
         </div>
       ) : null}
       {preview ? (
-        <Suspense fallback={<FileLoading />}>
+        <CodeBoundary fallback={<FileLoading />}>
           <MarkdownPreview source={text} />
-        </Suspense>
+        </CodeBoundary>
       ) : (
-        <Suspense fallback={<FileLoading />}>
+        <CodeBoundary fallback={<FileLoading />}>
           <Editor
             path={path}
             content={dirty ? text : content}
@@ -277,7 +278,7 @@ function TextFile({
             onSave={() => void save()}
             onSelection={setSelection}
           />
-        </Suspense>
+        </CodeBoundary>
       )}
     </div>
   );

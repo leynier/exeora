@@ -1,7 +1,8 @@
-import { lazy, type ReactNode, Suspense } from "react";
+import type { ReactNode } from "react";
 import { Navigate, Outlet, Route, Routes, useLocation } from "react-router";
 import { useAuth } from "./authContext.js";
 import { EnsureAnnotations } from "./components/comments/annotations.js";
+import { CodeBoundary, lazyCode } from "./components/lazyCode.js";
 import { TerminalsProvider } from "./components/Terminals.js";
 import { AppShell } from "./layouts/AppShell.js";
 import { Activity } from "./pages/Activity.js";
@@ -16,10 +17,10 @@ import { Projects } from "./pages/Projects.js";
 import { Settings } from "./pages/Settings.js";
 import { useMe } from "./queries.js";
 
-const Workspace = lazy(() =>
+const Workspace = lazyCode(() =>
   import("./pages/Workspace.js").then((module) => ({ default: module.Workspace })),
 );
-const WorkspaceRedirect = lazy(() =>
+const WorkspaceRedirect = lazyCode(() =>
   import("./pages/Workspace.js").then((module) => ({ default: module.WorkspaceRedirect })),
 );
 
@@ -59,17 +60,17 @@ export function DashboardRoutes() {
         <Route
           path="workspace"
           element={
-            <Suspense fallback={null}>
+            <CodeBoundary fallback={null}>
               <Workspace />
-            </Suspense>
+            </CodeBoundary>
           }
         />
         <Route
           path="projects/:projectId/workspace"
           element={
-            <Suspense fallback={null}>
+            <CodeBoundary fallback={null}>
               <WorkspaceRedirect />
-            </Suspense>
+            </CodeBoundary>
           }
         />
         <Route path="clients" element={<Clients />} />
