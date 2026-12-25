@@ -56,8 +56,25 @@ type AuditEnv = Pick<Env, "DB"> & {
   AUDIT_SCHEMA_VERSION?: string;
 };
 
-const DELIVERY_BATCH = 25;
+/**
+ * Rows per `send`. An event is a few hundred bytes, but a registered client
+ * name may fill a 64 KiB request: 50 of those still fit in the 5 MB a stream
+ * takes at once, and 50 ids fit in the 100 parameters of a D1 statement.
+ */
+const DELIVERY_BATCH = 50;
 const LEASE_MS = 60_000;
+/** Refusals after which a row is suspected of being the reason for them. */
+const SUSPECT_ATTEMPTS = 5;
+/**
+ * What one sweep may spend. The time keeps it clear of the next one, five
+ * minutes later. The count keeps its three operations per batch well below the
+ * 10,000 an invocation may make, which it shares with the rest of the cron.
+ */
+const SWEEP_MS = 2 * 60_000;
+const SWEEP_BATCHES = 1_000;
+/** Acknowledged rows removed per statement, and statements per sweep. */
+const PURGE_BATCH = 1_000;
+const PURGE_BATCHES = 100;
 const STALE_STARTED_MS = AUDIT_INCOMPLETE_AFTER_MS;
 const ACCEPTED_GRACE_MS = 24 * 60 * 60_000;
 
@@ -140,70 +157,144 @@ export async function finishAudit(
     .run();
 
   // Keep the low-latency path the old direct Pipeline write provided. Failure
-  // is safe now: the row remains ready for the scheduled retry.
-  await flushAuditOutbox(env).catch((error) => {
+  // is safe now: the row remains ready for the scheduled retry. Only this
+  // call's own row: the backlog of an outage belongs to the sweep.
+  try {
+    await deliver(env, await claim(env, OWN_ROW, handle.id));
+  } catch (error) {
     console.error("audit outbox flush failed", error);
-  });
+  }
+}
+
+/** Rows whose outcome is known, that are due, and that nobody else holds. */
+const DELIVERABLE = `status IS NOT NULL
+          AND accepted_at IS NULL
+          AND next_attempt_at <= ?3
+          AND (lease_until IS NULL OR lease_until <= ?3)`;
+
+/** The one row whose id is `?4`. */
+const OWN_ROW = `id = ?4 AND ${DELIVERABLE}`;
+
+/**
+ * The `?4` rows due for longest, in the order of `audit_outbox_delivery`, so
+ * that a claim reads what it takes and not the backlog. A refused row moves
+ * behind everything already due; equal times fall back to order of insertion.
+ */
+const DUE_LONGEST = `rowid IN (
+       SELECT rowid FROM audit_outbox
+        WHERE ${DELIVERABLE}
+        ORDER BY next_attempt_at, rowid
+        LIMIT ?4
+     )`;
+
+interface Claim {
+  schemaVersion: 1 | 2;
+  token: string;
+  rows: OutboxRow[];
+}
+
+/** Claims and delivers one batch of the backlog. */
+export async function flushAuditOutbox(env: AuditEnv): Promise<number> {
+  return deliver(env, await claim(env, DUE_LONGEST, DELIVERY_BATCH));
 }
 
 /**
- * Claims and delivers one batch. Pipeline delivery is at-least-once: a crash
- * after `send` but before the D1 acknowledgement can retry the same stable id,
- * and warehouse reads deduplicate that id.
+ * Delivers the backlog, one batch after another, until none is due or the
+ * budget of the sweep is spent.
+ *
+ * The first refusal ends it by throwing: the stream is down, or is again. The
+ * stream does not say when it is one row it refuses, and rows refused together
+ * come back together. So when a sweep starts on rows refused often, its batches
+ * start at one row and double. Every round then at least halves the company of
+ * a bad row, until it is alone and holds up nobody.
  */
-export async function flushAuditOutbox(env: AuditEnv): Promise<number> {
+async function drainAuditOutbox(env: AuditEnv): Promise<number> {
+  const deadline = Date.now() + SWEEP_MS;
+  let delivered = 0;
+  let size = DELIVERY_BATCH;
+
+  for (let batch = 0; batch < SWEEP_BATCHES && Date.now() < deadline; batch += 1) {
+    let next = await claim(env, DUE_LONGEST, size);
+    // `attempts` already counts this claim.
+    if (batch === 0 && next.rows.some((row) => row.attempts > SUSPECT_ATTEMPTS)) {
+      next = await keepFirst(env, next);
+      size = 1;
+    }
+    delivered += await deliver(env, next);
+    if (next.rows.length < size) break;
+    size = Math.min(DELIVERY_BATCH, size * 2);
+  }
+  return delivered;
+}
+
+/** Leases the rows `which` selects through `?4`, and counts the attempt. */
+async function claim(env: AuditEnv, which: string, selector: string | number): Promise<Claim> {
+  // First, so that a wrong configuration leaves every row as it is.
   const schemaVersion = auditSchemaVersion(env);
   const now = Date.now();
-  const leaseToken = newId("lsh");
-  const claimed = await env.DB.prepare(
+  const token = newId("lsh");
+  const { results } = await env.DB.prepare(
     `UPDATE audit_outbox
        SET lease_token = ?1,
            lease_until = ?2,
            attempts = attempts + 1
-     WHERE id IN (
-       SELECT id FROM audit_outbox
-        WHERE status IS NOT NULL
-          AND accepted_at IS NULL
-          AND next_attempt_at <= ?3
-          AND (lease_until IS NULL OR lease_until <= ?3)
-        ORDER BY ready_at, id
-        LIMIT ?4
-     )
+     WHERE ${which}
      RETURNING id, user_id, project_id, workspace_id, workspace_slug, tool, status, duration_ms, error_code,
                client_id, client_name, endpoint, created_at, attempts`,
   )
-    .bind(leaseToken, now + LEASE_MS, now, DELIVERY_BATCH)
+    .bind(token, now + LEASE_MS, now, selector)
     .all<OutboxRow>();
+  return { schemaVersion, token, rows: results };
+}
 
-  if (claimed.results.length === 0) return 0;
+/** Hands back all but one row of a claim, as if they had not been claimed. */
+async function keepFirst(env: AuditEnv, claimed: Claim): Promise<Claim> {
+  const rest = { ...claimed, rows: claimed.rows.slice(1) };
+  if (rest.rows.length > 0) await settle(env, rest, "attempts = attempts - 1");
+  return { ...claimed, rows: claimed.rows.slice(0, 1) };
+}
 
-  const events = claimed.results.map((row) => eventFromOutbox(row, schemaVersion));
+/**
+ * Ends the lease of a claim. By id, because nothing indexes the token. The
+ * token still decides: a row whose lease expired and was taken over is no
+ * longer ours to settle.
+ */
+async function settle(
+  env: AuditEnv,
+  { token, rows }: Claim,
+  outcome: string,
+  ...values: (string | number)[]
+): Promise<void> {
+  await env.DB.prepare(
+    `UPDATE audit_outbox
+        SET ${outcome}, lease_token = NULL, lease_until = NULL
+      WHERE id IN (${rows.map(() => "?").join(", ")}) AND lease_token = ?`,
+  )
+    .bind(...values, ...rows.map((row) => row.id), token)
+    .run();
+}
+
+/**
+ * Pipeline delivery is at-least-once: a crash after `send` but before the D1
+ * acknowledgement can retry the same stable id, and warehouse reads
+ * deduplicate that id.
+ */
+async function deliver(env: AuditEnv, claimed: Claim): Promise<number> {
+  if (claimed.rows.length === 0) return 0;
+
+  const events = claimed.rows.map((row) => eventFromOutbox(row, claimed.schemaVersion));
   try {
     if (!env.AUDIT_STREAM) throw new Error("AUDIT_STREAM is not configured");
     await env.AUDIT_STREAM.send(events);
     for (const event of events) observePipeline(event.id, "accepted");
 
-    await env.DB.prepare(
-      `UPDATE audit_outbox
-          SET accepted_at = ?1, lease_token = NULL, lease_until = NULL, last_error = NULL
-        WHERE lease_token = ?2`,
-    )
-      .bind(Date.now(), leaseToken)
-      .run();
+    await settle(env, claimed, "accepted_at = ?, last_error = NULL", Date.now());
     return events.length;
   } catch (error) {
     for (const event of events) observePipeline(event.id, "failed");
-    const attempts = Math.max(...claimed.results.map((row) => row.attempts));
-    await env.DB.prepare(
-      `UPDATE audit_outbox
-          SET next_attempt_at = ?1,
-              lease_token = NULL,
-              lease_until = NULL,
-              last_error = ?2
-        WHERE lease_token = ?3`,
-    )
-      .bind(Date.now() + retryDelay(attempts), describe(error), leaseToken)
-      .run();
+    const attempts = Math.max(...claimed.rows.map((row) => row.attempts));
+    const retryAt = Date.now() + retryDelay(attempts);
+    await settle(env, claimed, "next_attempt_at = ?, last_error = ?", retryAt, describe(error));
     throw error;
   }
 }
@@ -224,14 +315,25 @@ export async function reconcileAuditOutbox(env: AuditEnv): Promise<number> {
     .bind(now, now - STALE_STARTED_MS)
     .run();
 
-  const delivered = await flushAuditOutbox(env);
-
-  await env.DB.prepare(
-    "DELETE FROM audit_outbox WHERE accepted_at IS NOT NULL AND accepted_at < ?1",
-  )
-    .bind(now - ACCEPTED_GRACE_MS)
-    .run();
+  const delivered = await drainAuditOutbox(env);
+  await purgeAccepted(env, now - ACCEPTED_GRACE_MS);
   return delivered;
+}
+
+/** In pieces: a drained backlog also reaches the end of its grace all at once. */
+async function purgeAccepted(env: AuditEnv, before: number): Promise<void> {
+  for (let batch = 0; batch < PURGE_BATCHES; batch += 1) {
+    const { meta } = await env.DB.prepare(
+      `DELETE FROM audit_outbox WHERE rowid IN (
+         SELECT rowid FROM audit_outbox
+          WHERE accepted_at IS NOT NULL AND accepted_at < ?1
+          LIMIT ${PURGE_BATCH}
+       )`,
+    )
+      .bind(before)
+      .run();
+    if (meta.changes < PURGE_BATCH) return;
+  }
 }
 
 export function auditEvent(
