@@ -345,14 +345,18 @@ pub fn adopt_registration(entry: &mut WorkspaceEntry, stored: &crate::api::Works
     }
 }
 
+/// Disconnects a workspace and leaves its files alone. `leaving` runs once no
+/// new call can be sent to it.
 pub async fn detach(
     config: &mut ConfigStore,
     api: &ApiClient,
     mut entry: WorkspaceEntry,
+    leaving: impl Future<Output = ()>,
 ) -> Result<WorkspaceOutcome> {
     entry.sync_state = WorkspaceSyncState::Disabled;
     config.upsert_workspace(entry.clone());
     config.save()?;
+    leaving.await;
     let outcome = match api.remove_workspace(&entry.project_id, &entry.id).await {
         Ok(_) => {
             config.remove_workspace(&entry.id);
