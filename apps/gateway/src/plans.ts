@@ -29,24 +29,18 @@ export interface PlanLimits {
   retentionDays: number;
 }
 
-export interface PlanDefinition extends PlanLimits {
-  id: PlanId;
-}
-
 /**
  * Free keeps one day of detailed Activity; durable daily usage totals outlive
  * that window. Device and project caps remain unchanged.
  */
-export const PLANS: Record<PlanId, PlanDefinition> = {
+export const PLANS: Record<PlanId, PlanLimits> = {
   free: {
-    id: "free",
     maxDevices: 10,
     maxProjects: 25,
     maxCloudMachines: 2,
     retentionDays: 1,
   },
   pro: {
-    id: "pro",
     maxDevices: null,
     maxProjects: null,
     maxCloudMachines: 10,
@@ -60,9 +54,7 @@ export function isPlanId(value: unknown): value is PlanId {
 
 /** Resolve a plan id that arrived from the database or a default. */
 export function limitsFor(plan: PlanId | string | null | undefined): PlanLimits {
-  const id: PlanId = isPlanId(plan) ? plan : "free";
-  const { maxDevices, maxProjects, maxCloudMachines, retentionDays } = PLANS[id];
-  return { maxDevices, maxProjects, maxCloudMachines, retentionDays };
+  return PLANS[isPlanId(plan) ? plan : "free"];
 }
 
 /** Every distinct retention window, for archive maintenance to walk. */
