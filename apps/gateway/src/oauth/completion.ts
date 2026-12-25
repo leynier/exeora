@@ -2,6 +2,7 @@ import { and, eq } from "drizzle-orm";
 import { type AccountChoice, rememberAccountAuthorization } from "../account-access.js";
 import { rememberAuthorization } from "../clients.js";
 import { db, schema } from "../db/client.js";
+import { dropEarlierGrants } from "./earlier-grants.js";
 import { rememberExtensionConsent } from "./extension.js";
 import { grantedScopes } from "./scopes.js";
 import { authScopeFromResource, refusedResource } from "./target.js";
@@ -26,6 +27,15 @@ export async function complete(
   const projectId =
     scope?.kind === "project" ? await ownedProjectId(env, scope.projectId, userId) : null;
   const projectIds = scope?.kind === "account" ? (account?.projectIds ?? []) : null;
+
+  if (
+    (projectId || projectIds) &&
+    !(await dropEarlierGrants(env, { userId, clientId: authRequest.clientId, projectId }))
+  ) {
+    throw new Error(
+      "The earlier sign-in of this application could not be removed, so nothing was approved. Start again from the application.",
+    );
+  }
 
   if (projectId) {
     await rememberAuthorization(env, {
