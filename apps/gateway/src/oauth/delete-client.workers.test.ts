@@ -16,6 +16,8 @@ import { deleteOAuthClient } from "./delete-client.js";
 
 const DOOMED = "doomed_client";
 const REDIRECT = "https://client.example/callback";
+/** A thousand grants take a second here and several on a busy CI machine. */
+const SLOW_KV = { timeout: 30_000 };
 const nowhere = { fetch: () => new Response() };
 
 type Get = (...args: [never, never]) => Promise<unknown>;
@@ -146,7 +148,7 @@ const ofDoomed = (left: string[], ...users: string[]) =>
 
 beforeEach(async () => {
   await write((await keys()).map((key) => [key, null]));
-});
+}, SLOW_KV.timeout);
 
 describe("deleting an OAuth client", () => {
   it("ends the grants and tokens the provider really issued, for every user", async () => {
@@ -198,7 +200,7 @@ describe("deleting an OAuth client", () => {
     expect(ops).not.toContain("get");
   });
 
-  it("covers several pages with a handful of operations", async () => {
+  it("covers several pages with a handful of operations", SLOW_KV, async () => {
     const { left, failed, ops, before } = await compare(
       gateway(1_203, [0, 100, 999, 1_000, 1_202]),
     );
@@ -247,7 +249,7 @@ describe("deleting an OAuth client", () => {
     expect(left).toContain("grant:u00002:g");
   });
 
-  it("reads one by one what is too large to read in bulk", async () => {
+  it("reads one by one what is too large to read in bulk", SLOW_KV, async () => {
     const entries = gateway(3, [0, 2]);
     // Under KV's 25 MiB for one value, over it for the batch they share.
     const padding = "x".repeat(13 * 1024 * 1024);
@@ -303,7 +305,7 @@ describe("deleting an OAuth client", () => {
     },
   );
 
-  it("finishes within a budget of operations the provider alone runs out of", async () => {
+  it("finishes within a budget of operations the provider alone runs out of", SLOW_KV, async () => {
     const entries = gateway(1_050, [1_049]);
     const before = await outcome(byProvider, entries, undefined, 1_000);
     expect(before.failed).toBe(true);
