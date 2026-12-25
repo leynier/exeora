@@ -42,6 +42,12 @@ export function CommandPolicyCard({ project }: { project: Project }) {
 
   const [draft, setDraft] = useState<CommandPolicy>(project.policy);
   const [saving, setSaving] = useState(false);
+  // The two lists as they were typed. Drawn from the draft instead, a space or a
+  // new line at the end of one would be gone before the next key.
+  const [typed, setTyped] = useState({
+    allow: project.policy.allow.join("\n"),
+    deny: project.policy.deny.join("\n"),
+  });
 
   // Compared as JSON because the shape is a handful of flat fields and this is
   // the only place that needs to know whether anything moved.
@@ -56,6 +62,11 @@ export function CommandPolicyCard({ project }: { project: Project }) {
    */
   const setToolsRestricted = (restricted: boolean) =>
     setDraft({ ...draft, tools: restricted ? [...TOOL_NAMES] : null });
+
+  const typeList = (list: "allow" | "deny", text: string) => {
+    setTyped({ ...typed, [list]: text });
+    setDraft({ ...draft, [list]: splitCommands(text) });
+  };
 
   const toggleTool = (tool: ToolName, on: boolean) => {
     const current = draft.tools ?? [...TOOL_NAMES];
@@ -116,10 +127,8 @@ export function CommandPolicyCard({ project }: { project: Project }) {
               </span>
               <textarea
                 rows={5}
-                value={draft.allow.join("\n")}
-                onChange={(event) =>
-                  setDraft({ ...draft, allow: splitCommands(event.target.value) })
-                }
+                value={typed.allow}
+                onChange={(event) => typeList("allow", event.target.value)}
                 placeholder={"npm\ngit *\ncargo build *"}
                 className="border-border bg-bg text-foreground mt-2 w-full rounded-lg border px-3 py-2 font-mono"
               />
@@ -139,10 +148,8 @@ export function CommandPolicyCard({ project }: { project: Project }) {
               </span>
               <textarea
                 rows={3}
-                value={draft.deny.join("\n")}
-                onChange={(event) =>
-                  setDraft({ ...draft, deny: splitCommands(event.target.value) })
-                }
+                value={typed.deny}
+                onChange={(event) => typeList("deny", event.target.value)}
                 placeholder={"sudo\nrm *\nshutdown"}
                 className="border-border bg-bg text-foreground mt-2 w-full rounded-lg border px-3 py-2 font-mono"
               />
