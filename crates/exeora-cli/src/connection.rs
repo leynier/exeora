@@ -35,7 +35,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, MutexGuard, mpsc};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{
     connect_async_with_config,
@@ -75,6 +75,26 @@ struct Lifecycle {
 }
 
 impl Lifecycle {
+    /// Waits for the turn of a call. The wait is as long as another call's
+    /// git, and a call nobody waits for any more must not start after it. The
+    /// gateway cancels a call it gave up on, but that message can be lost, so
+    /// the deadline the call came with counts as well.
+    async fn turn_of(
+        &self,
+        cancel: &CancellationToken,
+        expires_at: Option<u64>,
+    ) -> Result<MutexGuard<'_, ()>, ExeoraError> {
+        let turn = self.turn.lock().await;
+        not_cancelled(cancel)?;
+        if expires_at.is_some_and(|expires| now_ms() > expires) {
+            return Err(ExeoraError::new(
+                ErrorCode::ToolTimeout,
+                "The call expired before it started.",
+            ));
+        }
+        Ok(turn)
+    }
+
     /// Keeps calls that wait for their turn from starting, and waits until
     /// the config tells of what the current one did.
     async fn settle(&self, in_flight: &InFlight) {
@@ -1055,6 +1075,7 @@ async fn spawn_tool_call(
                 workspace_id.as_deref(),
                 tool,
                 arguments,
+                expires_at,
                 cancel,
                 stop_root(&in_flight, &engine, &workspace, &mcp, &root),
             )
@@ -1271,12 +1292,13 @@ async fn execute_workspace_tool(
     workspace_id: Option<&str>,
     tool: ToolName,
     arguments: Value,
+    expires_at: Option<u64>,
     cancel: CancellationToken,
     stop_checkout: impl Future<Output = ()>,
 ) -> Result<Value, ExeoraError> {
     engine.validate(tool, &arguments)?;
     not_cancelled(&cancel)?;
-    let _turn = lifecycle.turn.lock().await;
+    let _turn = lifecycle.turn_of(&cancel, expires_at).await?;
     let mut config = ConfigStore::load_from(config_path.to_path_buf()).map_err(|error| {
         ExeoraError::new(
             ErrorCode::InternalError,
@@ -1325,7 +1347,6 @@ async fn execute_workspace_tool(
                 path: None,
                 source: Some(source_root.to_path_buf()),
             };
-            not_cancelled(&cancel)?;
             let unrecorded = lifecycle.unrecorded.token();
             let known = config.clone();
             let entry = workspaces::apart(move || workspaces::create(&known, &project, input))
@@ -1362,7 +1383,6 @@ async fn execute_workspace_tool(
             }
             let name = optional_string_argument(record, "name")?;
             let slug = optional_string_argument(record, "slug")?;
-            not_cancelled(&cancel)?;
             let unrecorded = lifecycle.unrecorded.token();
             let known = config.clone();
             let entry = workspaces::apart(move || {
@@ -1388,8 +1408,15 @@ async fn execute_workspace_tool(
         }
         ToolName::DetachWorkspace => {
             let entry = active_workspace(&config, &project.id, workspace_id)?;
-            not_cancelled(&cancel)?;
-            let outcome = workspaces::detach(&mut config, api, entry)
+            // Calls were still taken while this one waited for its turn. The
+            // directory can also be served as a project of its own, whose
+            // work goes on.
+            let leaving = async {
+                if !served_roots(config_path).contains(source_root) {
+                    stop_checkout.await;
+                }
+            };
+            let outcome = workspaces::detach(&mut config, api, entry, leaving)
                 .await
                 .map_err(workspace_internal_error)?;
             Ok(json!({
@@ -1399,7 +1426,6 @@ async fn execute_workspace_tool(
         }
         ToolName::RemoveWorkspace => {
             let entry = active_workspace(&config, &project.id, workspace_id)?;
-            not_cancelled(&cancel)?;
             let unrecorded = lifecycle.unrecorded.token();
             let removed = workspaces::remove_checkout(
                 &mut config,
@@ -1434,8 +1460,6 @@ async fn execute_workspace_tool(
     }
 }
 
-/// Asked again once a call has its turn. The wait is as long as another
-/// call's git, and a call nobody waits for any more must not start then.
 fn not_cancelled(cancel: &CancellationToken) -> Result<(), ExeoraError> {
     if cancel.is_cancelled() {
         return Err(ExeoraError::new(
@@ -1730,6 +1754,7 @@ async fn spawn_workspace_call(
         },
     );
     let create_workspace = action.get("action").and_then(Value::as_str) == Some("workspace_create");
+    let expires_at = message.get("expiresAt").and_then(Value::as_u64);
     tokio::spawn(async move {
         let result = if create_workspace {
             create_and_connect_workspace(
@@ -1740,6 +1765,7 @@ async fn spawn_workspace_call(
                 &target.root,
                 action,
                 workspace.as_ref(),
+                expires_at,
                 cancel,
             )
             .await
@@ -1861,6 +1887,7 @@ async fn create_and_connect_workspace(
     source_root: &Path,
     action: Value,
     workspace: &WorkspaceEngine,
+    expires_at: Option<u64>,
     cancel: CancellationToken,
 ) -> Result<Value, ExeoraError> {
     let branch = action
@@ -1870,7 +1897,7 @@ async fn create_and_connect_workspace(
         .ok_or_else(|| {
             ExeoraError::new(ErrorCode::InvalidArguments, "A branch name is required.")
         })?;
-    let _turn = lifecycle.turn.lock().await;
+    let _turn = lifecycle.turn_of(&cancel, expires_at).await?;
     let mut config = ConfigStore::load_from(config_path.to_path_buf()).map_err(|_| {
         ExeoraError::new(
             ErrorCode::InternalError,
@@ -1883,7 +1910,6 @@ async fn create_and_connect_workspace(
             "This machine does not serve that project. Run `exeora project add` there.",
         )
     })?;
-    not_cancelled(&cancel)?;
     let unrecorded = lifecycle.unrecorded.token();
     let input = crate::workspaces::CreateWorkspace {
         branch: branch.to_owned(),
@@ -3157,6 +3183,7 @@ done
             None,
             ToolName::ListGitWorkspaces,
             json!({ "where": "laptop" }),
+            None,
             CancellationToken::new(),
             async {},
         )
@@ -3174,6 +3201,7 @@ done
             None,
             ToolName::CreateWorkspace,
             json!({ "branch": "feature", "where": "laptop" }),
+            None,
             CancellationToken::new(),
             async {},
         )
@@ -3207,6 +3235,8 @@ done
         mcp: Arc<McpManager>,
         lifecycle: Lifecycle,
         in_flight: InFlight,
+        /// The deadline of the calls sent from now on.
+        expires_at: Option<u64>,
         outgoing: mpsc::UnboundedSender<Value>,
         results: mpsc::UnboundedReceiver<Value>,
     }
@@ -3289,6 +3319,7 @@ done
                 mcp: Arc::new(McpManager::load(&config_path, &[])),
                 lifecycle: Lifecycle::default(),
                 in_flight: Arc::new(Mutex::new(HashMap::new())),
+                expires_at: None,
                 outgoing,
                 results,
                 config_path,
@@ -3316,6 +3347,7 @@ done
                     "workspaceId": workspace_id,
                     "tool": tool,
                     "arguments": arguments,
+                    "expiresAt": self.expires_at,
                 }),
                 self.config_path.clone(),
                 self.api.clone(),
@@ -3339,6 +3371,7 @@ done
                     "requestId": id,
                     "projectId": "prj_1",
                     "action": action,
+                    "expiresAt": self.expires_at,
                 }),
                 self.config_path.clone(),
                 self.chatgpt.clone(),
@@ -3366,6 +3399,30 @@ done
 
         fn let_git_go_on(&self) {
             fs::write(self.directory.path().join("go"), "").unwrap();
+        }
+
+        /// Makes git wait again, after it was let go on.
+        fn hold_git(&self) {
+            for name in ["go", "waiting"] {
+                fs::remove_file(self.directory.path().join(name)).unwrap();
+            }
+        }
+
+        /// Connects a workspace for each branch and answers with their ids.
+        async fn connected(&mut self, branches: &[&str]) -> Vec<String> {
+            self.let_git_go_on();
+            for branch in branches {
+                let branch = json!({ "branch": branch });
+                self.tool("req_connect", "prj_1", "create_workspace", branch)
+                    .await;
+                let (created, _) = self.answer().await;
+                assert_eq!(created["result"]["ok"], true, "{created}");
+            }
+            self.hold_git();
+            self.workspaces()
+                .into_iter()
+                .map(|entry| entry.id)
+                .collect()
         }
 
         /// The next answer, and whether git was still waiting when it came.
@@ -3441,18 +3498,9 @@ done
     #[tokio::test]
     async fn a_workspace_being_removed_takes_no_calls_and_keeps_nothing_running() {
         let mut machine = SlowGit::new().await;
-        machine.let_git_go_on();
-        let branch = json!({ "branch": "old" });
-        machine
-            .tool("req_create", "prj_1", "create_workspace", branch)
-            .await;
-        machine.answer().await;
-        let id = machine.workspaces()[0].id.clone();
+        let id = machine.connected(&["old"]).await.remove(0);
 
         // What `git status` asks for changed files is the script that waits.
-        for name in ["go", "waiting"] {
-            fs::remove_file(machine.directory.path().join(name)).unwrap();
-        }
         let script = machine.directory.path().join("wait.sh");
         git(
             &machine.directory.path().join("repository"),
@@ -3530,6 +3578,188 @@ done
             assert_eq!(machine.checkouts(), ["first"]);
             assert_eq!(machine.workspaces().len(), 1);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_call_that_expires_while_it_waits_for_its_turn_never_starts() {
+        let mut machine = SlowGit::new().await;
+        let ids = machine.connected(&["kept", "stays"]).await;
+        let loose = machine.directory.path().join("loose");
+        git(
+            &machine.directory.path().join("repository"),
+            &[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "loose",
+                &loose.display().to_string(),
+            ],
+        );
+        let branch = json!({ "branch": "first" });
+        machine
+            .tool("req_first", "prj_1", "create_workspace", branch)
+            .await;
+        machine.until_git_waits().await;
+
+        let expires = crate::protocol::now_ms() + 1_500;
+        machine.expires_at = Some(expires);
+        let action = json!({ "action": "workspace_create", "branch": "second" });
+        machine.dashboard("req_dashboard", action).await;
+        for (id, workspace, tool, arguments) in [
+            (
+                "req_create",
+                None,
+                "create_workspace",
+                json!({ "branch": "third" }),
+            ),
+            (
+                "req_attach",
+                None,
+                "attach_workspace",
+                json!({ "path": loose }),
+            ),
+            ("req_list", None, "list_git_workspaces", json!({})),
+            ("req_detach", Some(&ids[0]), "detach_workspace", json!({})),
+            ("req_remove", Some(&ids[1]), "remove_workspace", json!({})),
+        ] {
+            let workspace = workspace.map(String::as_str);
+            machine
+                .tool_in(id, "prj_1", workspace, tool, arguments)
+                .await;
+        }
+        // One that still has time, and one from a gateway that sets none.
+        machine.expires_at = Some(expires + 600_000);
+        let branch = json!({ "branch": "later" });
+        machine
+            .tool("req_later", "prj_1", "create_workspace", branch)
+            .await;
+        machine.expires_at = None;
+        let sleep = json!({ "command": "sleep 60" });
+        machine
+            .tool_in("req_start", "prj_1", Some(&ids[0]), "start_command", sleep)
+            .await;
+        let (started, _) = machine.answer().await;
+        assert_eq!(started["requestId"], "req_start");
+        assert_eq!(started["result"]["ok"], true, "{started}");
+
+        // No cancel comes: the deadline is all that says nobody waits.
+        while crate::protocol::now_ms() <= expires {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        machine.let_git_go_on();
+        let (first, _) = machine.answer().await;
+        assert_eq!(first["requestId"], "req_first");
+        assert_eq!(first["result"]["ok"], true, "{first}");
+        for id in [
+            "req_dashboard",
+            "req_create",
+            "req_attach",
+            "req_list",
+            "req_detach",
+            "req_remove",
+        ] {
+            let (late, _) = machine.answer().await;
+            assert_eq!(late["requestId"], id);
+            assert_eq!(
+                late["result"]["error"],
+                json!({ "code": "TOOL_TIMEOUT", "message": "The call expired before it started." }),
+                "{late}"
+            );
+        }
+        let (later, _) = machine.answer().await;
+        assert_eq!(later["requestId"], "req_later");
+        assert_eq!(later["result"]["ok"], true, "{later}");
+
+        assert_eq!(machine.checkouts(), ["first", "kept", "later", "stays"]);
+        let workspaces = machine.workspaces();
+        assert_eq!(workspaces.len(), 4);
+        assert!(
+            workspaces
+                .iter()
+                .all(|entry| entry.sync_state == WorkspaceSyncState::Active)
+        );
+        // The detach that did not happen stops nothing.
+        assert_eq!(machine.engine.running_processes().await, 1);
+        machine.engine.kill_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_detached_workspace_keeps_nothing_running() {
+        let mut machine = SlowGit::new().await;
+        let ids = machine.connected(&["old", "shared"]).await;
+        // A directory can be a workspace and a project of its own.
+        let shared = machine.workspaces()[1].root.clone();
+        let mut config = ConfigStore::load_from(machine.config_path.clone()).unwrap();
+        config.upsert_project(ProjectEntry::directory(
+            "prj_3".to_owned(),
+            "shared".to_owned(),
+            "shared".to_owned(),
+            shared,
+        ));
+        config.save().unwrap();
+        let branch = json!({ "branch": "slow" });
+        machine
+            .tool("req_slow", "prj_1", "create_workspace", branch)
+            .await;
+        machine.until_git_waits().await;
+        for (id, workspace) in [("req_old", &ids[0]), ("req_shared", &ids[1])] {
+            machine
+                .tool_in(id, "prj_1", Some(workspace), "detach_workspace", json!({}))
+                .await;
+        }
+
+        // Started while the detaches wait for their turn.
+        let sleep = json!({ "command": "sleep 60" });
+        for (id, project, workspace) in [
+            ("req_start", "prj_1", Some(ids[0].as_str())),
+            ("req_other", "prj_2", None),
+            ("req_same_place", "prj_3", None),
+        ] {
+            machine
+                .tool_in(id, project, workspace, "start_command", sleep.clone())
+                .await;
+            let (started, waiting) = machine.answer().await;
+            assert_eq!(started["requestId"], id);
+            assert_eq!(started["result"]["ok"], true, "{started}");
+            assert!(waiting, "the command waited for git");
+        }
+        machine
+            .tool_in("req_run", "prj_1", Some(&ids[0]), "run_command", sleep)
+            .await;
+        assert_eq!(machine.engine.running_processes().await, 3);
+
+        machine.let_git_go_on();
+        let mut answers = HashMap::new();
+        for _ in 0..4 {
+            let (answer, _) = machine.answer().await;
+            let id = answer["requestId"].as_str().unwrap().to_owned();
+            answers.insert(id, answer["result"].clone());
+        }
+        assert_eq!(answers["req_slow"]["ok"], true, "{answers:?}");
+        for id in ["req_old", "req_shared"] {
+            assert_eq!(answers[id]["value"]["outcome"], "detached", "{answers:?}");
+        }
+        assert_eq!(
+            answers["req_run"]["error"]["code"], "CANCELLED",
+            "{answers:?}"
+        );
+        // What the two other projects started goes on.
+        assert_eq!(machine.engine.running_processes().await, 2);
+        let echo = json!({ "command": "echo" });
+        machine
+            .tool_in("req_after", "prj_1", Some(&ids[0]), "run_command", echo)
+            .await;
+        let (after, _) = machine.answer().await;
+        assert_eq!(
+            after["result"]["error"]["code"], "WORKSPACE_UNAVAILABLE",
+            "{after}"
+        );
+        machine.engine.kill_all().await;
     }
 
     #[cfg(unix)]

@@ -606,8 +606,8 @@ async fn workspace_command(
             roots,
         } => list_workspaces(config, api, project.as_deref(), all, roots, json_output).await,
         WorkspaceCommand::Detach { selector } => {
-            let outcome =
-                workspaces::detach(config, api, find_workspace(config, &selector, None)?).await?;
+            let entry = find_workspace(config, &selector, None)?;
+            let outcome = workspaces::detach(config, api, entry, async {}).await?;
             if json_output {
                 emit(json!({
                     "workspace": outcome.entry,
