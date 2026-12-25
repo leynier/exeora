@@ -97,7 +97,15 @@ clients.delete("/api/clients/:id/permanently", async (c) => {
     // Still revoked: it may have been authorized again in the meantime.
     .where(and(eq(schema.projectClients.id, client.id), isNotNull(schema.projectClients.revokedAt)))
     .run();
-  if (deleted.meta.changes === 0) return c.json({ error: "not_revoked" }, 409);
+  if (deleted.meta.changes === 0) {
+    const kept = await db(c.env)
+      .select({ id: schema.projectClients.id })
+      .from(schema.projectClients)
+      .where(eq(schema.projectClients.id, client.id))
+      .get();
+    // Gone already: the same request was sent twice, and the other one did it.
+    return kept ? c.json({ error: "not_revoked" }, 409) : c.json({ ok: true });
+  }
 
   await forgetOAuthClient(c.env, client.clientId);
 
