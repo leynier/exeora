@@ -1,11 +1,10 @@
 import { createExecutionContext, env } from "cloudflare:test";
-import { decodeRelayMessage, encodeMessage, PROTOCOL_VERSION } from "@exeora/protocol";
 import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
+import { attachMachine } from "../ai/fixtures.js";
 import { db, schema } from "../db/client.js";
 import worker from "../index.js";
 import { api } from "./index.js";
-import { relayName } from "./ops.js";
 
 const OWNER = "usr_workspace_owner";
 const OTHER = "usr_workspace_other";
@@ -182,31 +181,9 @@ describe("workspace ownership and availability", () => {
       .run();
 
     // A CLI connected to the workspace's relay, and nothing on the project's.
-    const response = await env.DEVICE_RELAY.getByName(relayName(OWNER, CLOUD_DEVICE)).fetch(
-      new Request(`https://relay/connect?deviceId=${CLOUD_DEVICE}`, {
-        headers: { Upgrade: "websocket" },
-      }),
-    );
-    const socket = response.webSocket;
-    if (!socket) throw new Error("the relay did not return a socket");
-    socket.accept();
-    const acknowledged = new Promise<void>((resolve) => {
-      socket.addEventListener("message", (event: MessageEvent) => {
-        if (decodeRelayMessage(String(event.data))?.type === "hello.ack") resolve();
-      });
+    const machine = await attachMachine(OWNER, CLOUD_DEVICE, PROJECT, () => {
+      throw new Error("nothing is asked of it");
     });
-    socket.send(
-      encodeMessage({
-        type: "hello",
-        protocolVersion: PROTOCOL_VERSION,
-        deviceId: CLOUD_DEVICE,
-        cliVersion: "0.1.0",
-        platform: "linux",
-        projects: [{ id: PROJECT, slug: "workspace" }],
-        capabilities: { prompt: false, tools: ["read_file"], workspaceRouting: true },
-      }),
-    );
-    await acknowledged;
 
     const cloud = await call(`/api/projects/${PROJECT}/workspace/capabilities?workspace=cloud`);
     expect(cloud.status).toBe(200);
@@ -215,6 +192,6 @@ describe("workspace ownership and availability", () => {
     const root = await call(`/api/projects/${PROJECT}/workspace/capabilities`);
     expect(await root.json()).toMatchObject({ online: false });
 
-    socket.close(1000, "done");
+    machine.close();
   });
 });

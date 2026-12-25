@@ -65,6 +65,15 @@ const row = () =>
     .where(eq(schema.projectClients.projectId, "prj_u"))
     .get();
 
+const authorizeClaude = () =>
+  rememberAuthorization(env, {
+    userId: USER,
+    projectId: "prj_u",
+    clientId: CLIENT,
+    clientName: "Claude",
+    clientUri: undefined,
+  });
+
 describe("resolving where a call goes", () => {
   beforeEach(seed);
 
@@ -85,13 +94,7 @@ describe("resolving where a call goes", () => {
   });
 
   it("reports a revoked client, so the call can be refused", async () => {
-    await rememberAuthorization(env, {
-      userId: USER,
-      projectId: "prj_u",
-      clientId: CLIENT,
-      clientName: "Claude",
-      clientUri: undefined,
-    });
+    await authorizeClaude();
     await db(env)
       .update(schema.projectClients)
       .set({ revokedAt: new Date() })
@@ -108,13 +111,7 @@ describe("resolving where a call goes", () => {
   });
 
   it("does not hold one client's revocation against another", async () => {
-    await rememberAuthorization(env, {
-      userId: USER,
-      projectId: "prj_u",
-      clientId: CLIENT,
-      clientName: "Claude",
-      clientUri: undefined,
-    });
+    await authorizeClaude();
     await db(env)
       .update(schema.projectClients)
       .set({ revokedAt: new Date() })
@@ -180,38 +177,20 @@ describe("remembering a client", () => {
   });
 
   it("clears a revocation when the client is authorized again", async () => {
-    await rememberAuthorization(env, {
-      userId: USER,
-      projectId: "prj_u",
-      clientId: CLIENT,
-      clientName: "Claude",
-      clientUri: undefined,
-    });
+    await authorizeClaude();
     await db(env)
       .update(schema.projectClients)
       .set({ revokedAt: new Date() })
       .where(eq(schema.projectClients.clientId, CLIENT))
       .run();
 
-    await rememberAuthorization(env, {
-      userId: USER,
-      projectId: "prj_u",
-      clientId: CLIENT,
-      clientName: "Claude",
-      clientUri: undefined,
-    });
+    await authorizeClaude();
 
     expect((await row())?.revokedAt).toBeNull();
   });
 
   it("fills in what the client calls itself over MCP", async () => {
-    await rememberAuthorization(env, {
-      userId: USER,
-      projectId: "prj_u",
-      clientId: CLIENT,
-      clientName: "Claude",
-      clientUri: undefined,
-    });
+    await authorizeClaude();
 
     await rememberMcpClient(
       env,
@@ -227,13 +206,7 @@ describe("remembering a client", () => {
    * version it already told us, or the display flickers between two answers.
    */
   it("does not erase what it already knew", async () => {
-    await rememberAuthorization(env, {
-      userId: USER,
-      projectId: "prj_u",
-      clientId: CLIENT,
-      clientName: "Claude",
-      clientUri: undefined,
-    });
+    await authorizeClaude();
     await rememberMcpClient(
       env,
       { userId: USER, projectId: "prj_u", clientId: CLIENT },
@@ -248,13 +221,7 @@ describe("remembering a client", () => {
   });
 
   it("does not rewrite a fresh last-used timestamp", async () => {
-    await rememberAuthorization(env, {
-      userId: USER,
-      projectId: "prj_u",
-      clientId: CLIENT,
-      clientName: "Claude",
-      clientUri: undefined,
-    });
+    await authorizeClaude();
     const recent = new Date(Date.now() - 1_000);
     await db(env)
       .update(schema.projectClients)
@@ -268,13 +235,7 @@ describe("remembering a client", () => {
   });
 
   it("learns changed MCP identity even inside the debounce window", async () => {
-    await rememberAuthorization(env, {
-      userId: USER,
-      projectId: "prj_u",
-      clientId: CLIENT,
-      clientName: "Claude",
-      clientUri: undefined,
-    });
+    await authorizeClaude();
     const recent = new Date(Date.now() - 1_000);
     await db(env)
       .update(schema.projectClients)

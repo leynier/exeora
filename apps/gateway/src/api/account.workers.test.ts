@@ -1,8 +1,8 @@
-import { createExecutionContext, env } from "cloudflare:test";
+import { env } from "cloudflare:test";
 import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
 import { db, schema } from "../db/client.js";
-import { api } from "./index.js";
+import { call as request } from "./clients-fixtures.js";
 
 /**
  * Deleting an account.
@@ -76,20 +76,8 @@ function provider(grants: Array<{ id: string; clientId: string; userId: string }
   return { recorded, bindings };
 }
 
-function call(
-  path: string,
-  options: { method?: string; userId?: string; bindings?: Record<string, unknown> } = {},
-) {
-  const request = new Request(`https://exeora.dev${path}`, { method: options.method ?? "GET" });
-  const ctx = createExecutionContext();
-  // What the OAuth provider attaches once it has validated the bearer token.
-  (ctx as { props?: { userId: string; scopes: string[] } }).props = {
-    userId: options.userId ?? USER,
-    scopes: ["dashboard:manage"],
-  };
-
-  return api.fetch(request, { ...env, ...options.bindings } as typeof env, ctx);
-}
+const call = (path: string, options: Parameters<typeof request>[1] = {}) =>
+  request(path, { userId: USER, ...options });
 
 /** Everything one account can own, plus a neighbour who owns the same shapes. */
 async function seed() {

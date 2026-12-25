@@ -1,4 +1,4 @@
-import { createExecutionContext, env } from "cloudflare:test";
+import { env } from "cloudflare:test";
 import {
   decodeRelayMessage,
   encodeMessage,
@@ -7,7 +7,6 @@ import {
 } from "@exeora/protocol";
 import { eq } from "drizzle-orm";
 import { vi } from "vitest";
-import { api } from "../api/index.js";
 import { relayName } from "../api/ops.js";
 import { db, schema } from "../db/client.js";
 
@@ -86,30 +85,7 @@ export function jwt(claims: Record<string, unknown>): string {
   return `${part({ alg: "none" })}.${part(claims)}.signature`;
 }
 
-/** A request to the API as the OAuth provider would hand it over. */
-export function call(
-  path: string,
-  options: { method?: string; body?: unknown; userId: string; env: TestEnv },
-) {
-  const context = createExecutionContext();
-  (context as { props?: Record<string, unknown> }).props = {
-    userId: options.userId,
-    scopes: ["dashboard:manage"],
-  };
-  return api.fetch(
-    new Request(`https://exeora.dev${path}`, {
-      method: options.method ?? (options.body === undefined ? "GET" : "POST"),
-      ...(options.body === undefined
-        ? {}
-        : {
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify(options.body),
-          }),
-    }),
-    options.env,
-    context,
-  );
-}
+export { call } from "../github/fixtures.js";
 
 /** A fresh account, with its previous incarnation and everything hanging off it gone. */
 export async function seedUser(userId: string): Promise<void> {
@@ -122,7 +98,7 @@ export async function seedUser(userId: string): Promise<void> {
 }
 
 /**
- * A CLI on the machine, announcing Source Control v2 and answering every
+ * A CLI on the machine, announcing Source Control v2 by default and answering every
  * workspace call with what `respond` says. Resolves once the relay has
  * acknowledged it, so a route called next finds the machine online.
  */
@@ -131,6 +107,7 @@ export async function attachMachine(
   deviceId: string,
   projectId: string,
   respond: (action: unknown) => WorkspaceValue,
+  features: string[] = ["source-control-v1", "source-control-v2"],
 ) {
   const response = await env.DEVICE_RELAY.getByName(relayName(userId, deviceId)).fetch(
     new Request(`https://relay/connect?deviceId=${deviceId}`, {
@@ -169,7 +146,7 @@ export async function attachMachine(
       capabilities: {
         prompt: false,
         tools: ["read_file"],
-        features: ["source-control-v1", "source-control-v2"],
+        features,
         workspaceRouting: true,
       },
     }),

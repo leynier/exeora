@@ -1,75 +1,22 @@
-import { createExecutionContext, env } from "cloudflare:test";
-import { decodeRelayMessage, encodeMessage, PROTOCOL_VERSION } from "@exeora/protocol";
+import { env } from "cloudflare:test";
+import type { WorkspaceValue } from "@exeora/protocol";
 import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
+import { attachMachine } from "../ai/fixtures.js";
 import { db, schema } from "../db/client.js";
-import { api } from "./index.js";
-import { relayName } from "./ops.js";
+import { call as request } from "./clients-fixtures.js";
 
 const OWNER = "usr_reads_owner";
 const OTHER = "usr_reads_other";
 const DEVICE = "dev_reads";
 const PROJECT = "prj_reads";
 
-function call(path: string, body: unknown, userId = OWNER) {
-  const context = createExecutionContext();
-  (context as { props?: { userId: string; scopes: string[] } }).props = {
-    userId,
-    scopes: ["dashboard:manage"],
-  };
-  return api.fetch(
-    new Request(`https://exeora.dev${path}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }),
-    env,
-    context,
-  );
-}
+const call = (path: string, body: unknown, userId = OWNER) =>
+  request(path, { userId, method: "POST", body });
 
 /** A CLI on the project's relay that answers every workspace call with `value`. */
-async function connectExecutor(features: string[], value: (action: unknown) => unknown) {
-  const response = await env.DEVICE_RELAY.getByName(relayName(OWNER, DEVICE)).fetch(
-    new Request(`https://relay/connect?deviceId=${DEVICE}`, {
-      headers: { Upgrade: "websocket" },
-    }),
-  );
-  const socket = response.webSocket;
-  if (!socket) throw new Error("the relay did not return a socket");
-  socket.accept();
-  const seen: unknown[] = [];
-  const acknowledged = new Promise<void>((resolve) => {
-    socket.addEventListener("message", (event: MessageEvent) => {
-      const message = decodeRelayMessage(String(event.data));
-      if (message?.type === "hello.ack") resolve();
-      if (message?.type === "workspace.call") {
-        seen.push(message.action);
-        socket.send(
-          JSON.stringify({
-            type: "workspace.result",
-            requestId: message.requestId,
-            durationMs: 1,
-            result: { ok: true, value: value(message.action) },
-          }),
-        );
-      }
-    });
-  });
-  socket.send(
-    encodeMessage({
-      type: "hello",
-      protocolVersion: PROTOCOL_VERSION,
-      deviceId: DEVICE,
-      cliVersion: "0.20.0",
-      platform: "linux",
-      projects: [{ id: PROJECT, slug: "reads" }],
-      capabilities: { prompt: false, tools: ["read_file"], features, workspaceRouting: true },
-    }),
-  );
-  await acknowledged;
-  return { socket, seen };
-}
+const connectExecutor = (features: string[], value: (action: unknown) => unknown) =>
+  attachMachine(OWNER, DEVICE, PROJECT, value as (action: unknown) => WorkspaceValue, features);
 
 beforeEach(async () => {
   const database = db(env);
@@ -154,16 +101,9 @@ describe("workspace reads", () => {
 
   it("reports each tab's feature in the capabilities", async () => {
     const executor = await connectExecutor(["source-control-v1", "terminal-v1"], () => null);
-    const context = createExecutionContext();
-    (context as { props?: { userId: string; scopes: string[] } }).props = {
+    const response = await request(`/api/projects/${PROJECT}/workspace/capabilities`, {
       userId: OWNER,
-      scopes: ["dashboard:manage"],
-    };
-    const response = await api.fetch(
-      new Request(`https://exeora.dev/api/projects/${PROJECT}/workspace/capabilities`),
-      env,
-      context,
-    );
+    });
     expect(await response.json()).toEqual({
       online: true,
       sourceControl: true,

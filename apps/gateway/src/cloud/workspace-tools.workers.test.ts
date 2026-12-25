@@ -1,15 +1,9 @@
 import { env } from "cloudflare:test";
-import {
-  decodeRelayMessage,
-  ExeoraError,
-  encodeMessage,
-  PROTOCOL_VERSION,
-  type WorkspaceUnpublished,
-} from "@exeora/protocol";
+import { ExeoraError, type WorkspaceUnpublished } from "@exeora/protocol";
 import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
 import { advertisedTools } from "../advertised.js";
-import { relayName } from "../api/ops.js";
+import { attachMachine } from "../ai/fixtures.js";
 import { db, schema } from "../db/client.js";
 import { answerCloudWorkspaceTool, listWorkspacesWithCloud } from "./workspace-tools.js";
 
@@ -73,50 +67,8 @@ beforeEach(async () => {
 });
 
 /** A CLI on the workspace's machine that answers the gateway's one question. */
-async function machineAnswering(deviceId: string, answer: WorkspaceUnpublished) {
-  const response = await env.DEVICE_RELAY.getByName(relayName(USER, deviceId)).fetch(
-    new Request(`https://relay/connect?deviceId=${deviceId}`, {
-      headers: { Upgrade: "websocket" },
-    }),
-  );
-  const socket = response.webSocket;
-  if (!socket) throw new Error("the relay did not return a socket");
-  socket.accept();
-  const acknowledged = new Promise<void>((resolve) => {
-    socket.addEventListener("message", (event: MessageEvent) => {
-      const message = decodeRelayMessage(String(event.data));
-      if (message?.type === "hello.ack") resolve();
-      if (message?.type === "workspace.call") {
-        socket.send(
-          encodeMessage({
-            type: "workspace.result",
-            requestId: message.requestId,
-            durationMs: 1,
-            result: { ok: true, value: answer },
-          }),
-        );
-      }
-    });
-  });
-  socket.send(
-    encodeMessage({
-      type: "hello",
-      protocolVersion: PROTOCOL_VERSION,
-      deviceId,
-      cliVersion: "0.17.0",
-      platform: "linux",
-      projects: [{ id: PROJECT, slug: "tools" }],
-      capabilities: {
-        prompt: false,
-        tools: ["read_file"],
-        features: ["cloud-v1", "source-control-v1"],
-        workspaceRouting: true,
-      },
-    }),
-  );
-  await acknowledged;
-  return socket;
-}
+const machineAnswering = (deviceId: string, answer: WorkspaceUnpublished) =>
+  attachMachine(USER, deviceId, PROJECT, () => answer, ["cloud-v1", "source-control-v1"]);
 
 /**
  * Says what became of a machine until the call waiting on it has heard.
@@ -344,7 +296,7 @@ describe("workspace tools on a cloud project", () => {
       code: "TOOL_FAILED",
       message: expect.stringContaining("v-local was never pushed"),
     });
-    keeping.close(1000, "done");
+    keeping.close();
 
     const clean = await machineAnswering(workspace.deviceId, {
       kind: "unpublished",
@@ -352,7 +304,7 @@ describe("workspace tools on a cloud project", () => {
       reasons: [],
     });
     await expect(remove()).resolves.toMatchObject({ outcome: "removed" });
-    clean.close(1000, "done");
+    clean.close();
   });
 
   it("refuses to remove a workspace it cannot check, unless forced", {
