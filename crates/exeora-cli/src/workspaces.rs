@@ -119,7 +119,7 @@ pub fn create(
     project: &ProjectEntry,
     input: CreateWorkspace,
 ) -> Result<WorkspaceEntry> {
-    let branch_slug = slugify(&input.branch);
+    let branch_slug = slugify(&input.branch, "workspace");
     let slug = input.slug.unwrap_or(branch_slug);
     validate_slug(&slug)?;
     ensure_unique(config, project, &slug, None)?;
@@ -203,7 +203,7 @@ pub fn attach(
                 .and_then(|value| value.to_str())
                 .unwrap_or("workspace")
         });
-    let slug = slug.unwrap_or_else(|| slugify(fallback));
+    let slug = slug.unwrap_or_else(|| slugify(fallback, "workspace"));
     validate_slug(&slug)?;
     ensure_unique(config, project, &slug, None)?;
     entry_for_path(
@@ -579,7 +579,9 @@ fn validate_slug(slug: &str) -> Result<()> {
     Ok(())
 }
 
-fn slugify(value: &str) -> String {
+/// Lowercase letters, digits and single hyphens, at most 60 characters, or
+/// `fallback` when nothing of the value is left.
+pub(crate) fn slugify(value: &str, fallback: &str) -> String {
     let mut result = String::new();
     let mut hyphen = false;
     for character in value.chars().flat_map(char::to_lowercase) {
@@ -598,7 +600,7 @@ fn slugify(value: &str) -> String {
         result.pop();
     }
     if result.is_empty() {
-        "workspace".to_owned()
+        fallback.to_owned()
     } else {
         result
     }
@@ -672,15 +674,19 @@ mod tests {
     };
     use crate::{
         config::{ConfigStore, ProjectEntry, WorkspaceSyncState},
-        testing::Gateway,
+        testing::{Gateway, git},
     };
     use serde_json::json;
-    use std::{fs, process::Command};
+    use std::fs;
     use tempfile::tempdir;
 
     #[test]
     fn creates_safe_slugs_from_branch_names() {
-        assert_eq!(slugify("feature/Workspaces!"), "feature-workspaces");
+        assert_eq!(
+            slugify("feature/Workspaces!", "workspace"),
+            "feature-workspaces"
+        );
+        assert_eq!(slugify("///", "project"), "project");
     }
 
     #[test]
@@ -975,15 +981,5 @@ mod tests {
         adopt_registration(&mut entry, &stored("fix-login-desktop", "Fix login"));
         assert_eq!(entry.slug, "fix-login-desktop");
         assert_eq!(entry.name, "Fix login");
-    }
-
-    fn git(cwd: &std::path::Path, args: &[&str]) {
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(cwd)
-            .args(args)
-            .status()
-            .expect("git");
-        assert!(status.success(), "git {}", args.join(" "));
     }
 }

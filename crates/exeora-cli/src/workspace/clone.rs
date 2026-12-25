@@ -1082,7 +1082,7 @@ mod tests {
         Attempt, CLONE_TIMEOUT, CloneContext, Cloner, Credential, LocationReport, Plan, Reporter,
         Repository, explain, helper_command, keep_helper, validate_project_id, without_secrets,
     };
-    use crate::{config::ConfigStore, error::ErrorCode};
+    use crate::{config::ConfigStore, error::ErrorCode, testing::git};
     use serde_json::json;
     use std::{
         fs,
@@ -1093,21 +1093,6 @@ mod tests {
     };
     use tempfile::{TempDir, tempdir};
     use tokio_util::sync::CancellationToken;
-
-    fn git(cwd: &Path, args: &[&str]) {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(cwd)
-            .args(args)
-            .output()
-            .expect("git");
-        assert!(
-            output.status.success(),
-            "git {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
 
     /// A folder as an address git can clone from, on any platform.
     fn file_address(path: &Path) -> String {

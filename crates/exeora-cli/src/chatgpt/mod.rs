@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     sync::{Arc, OnceLock, Weak},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
@@ -823,18 +823,10 @@ fn parse_scopes(value: &str) -> Result<Vec<String>> {
     Ok(scopes)
 }
 
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .try_into()
-        .unwrap_or(u64::MAX)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::now_ms;
     use axum::{
         Router,
         extract::State,
@@ -1107,7 +1099,7 @@ mod tests {
                 client_id: existing.client_id.clone(),
                 active_revision: old_revision,
                 logout_revision: service.store.logout_revision().unwrap(),
-                expires_at: now_millis() + 60_000,
+                expires_at: now_ms() + 60_000,
             });
         }
         let callback_task = tokio::spawn(std::future::pending::<()>());
@@ -1160,7 +1152,7 @@ mod tests {
                 client_id: account.client_id.clone(),
                 active_revision: revision,
                 logout_revision: service.store.logout_revision().unwrap(),
-                expires_at: now_millis() + 60_000,
+                expires_at: now_ms() + 60_000,
             });
         }
 
@@ -1169,7 +1161,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status["state"], "pending");
-        assert!(status["pending"]["expiresAt"].as_u64().unwrap() > now_millis());
+        assert!(status["pending"]["expiresAt"].as_u64().unwrap() > now_ms());
         assert!(
             service
                 .store

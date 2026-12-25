@@ -2494,7 +2494,7 @@ pub(crate) fn emit(value: Value) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(())
 }
-fn platform() -> &'static str {
+pub(crate) fn platform() -> &'static str {
     if cfg!(target_os = "windows") {
         "win32"
     } else if cfg!(target_os = "macos") {
@@ -2561,14 +2561,13 @@ mod tests {
     use crate::{
         api::{MachineView, ProjectView, ToolCallView},
         config::{ConfigStore, ProjectEntry, WorkspaceEntry, WorkspaceSyncState},
-        testing::{Gateway, listed_location, listed_project},
+        testing::{Gateway, git, listed_location, listed_project},
     };
     use clap::Parser;
     use serde_json::{Value, json};
     use std::{
         fs,
         path::{Path, PathBuf},
-        process::Command,
     };
     use tempfile::tempdir;
 
@@ -2829,16 +2828,6 @@ mod tests {
             Some("https://github.com/acme/shared.git")
         );
         assert_eq!(next[0].default_branch.as_deref(), Some("main"));
-    }
-
-    fn git(cwd: &Path, args: &[&str]) {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(cwd)
-            .args(args)
-            .output()
-            .expect("git");
-        assert!(output.status.success(), "git {}", args.join(" "));
     }
 
     #[tokio::test]

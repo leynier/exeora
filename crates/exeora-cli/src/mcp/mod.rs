@@ -202,23 +202,11 @@ impl McpManager {
         // A project that moved keeps its id. Only the sessions of the
         // directory it left are ended, which `kill_root` did when the root
         // went; the ones that have no directory go here.
-        let ended = {
-            let mut clients = self.clients.lock().await;
-            let keys = clients
-                .keys()
-                .filter(|key| {
-                    changes.removed.contains(&key.project_id)
-                        && (key.root.is_none() || !changes.added.contains(&key.project_id))
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            keys.into_iter()
-                .filter_map(|key| clients.remove(&key))
-                .collect::<Vec<_>>()
-        };
-        for client in ended {
-            client.cancellation_token().cancel();
-        }
+        self.end_sessions(|key| {
+            changes.removed.contains(&key.project_id)
+                && (key.root.is_none() || !changes.added.contains(&key.project_id))
+        })
+        .await;
         changes
     }
 
@@ -388,18 +376,23 @@ impl McpManager {
     /// Stops the stdio servers started in a workspace that is going away.
     pub async fn kill_root(&self, root: &Path) {
         let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        let removed = {
+        self.end_sessions(|key| key.root.as_deref() == Some(root.as_path()))
+            .await;
+    }
+
+    async fn end_sessions(&self, ends: impl Fn(&ClientKey) -> bool) {
+        let ended = {
             let mut clients = self.clients.lock().await;
             let keys = clients
                 .keys()
-                .filter(|key| key.root.as_deref() == Some(root.as_path()))
+                .filter(|key| ends(key))
                 .cloned()
                 .collect::<Vec<_>>();
             keys.into_iter()
                 .filter_map(|key| clients.remove(&key))
                 .collect::<Vec<_>>()
         };
-        for client in removed {
+        for client in ended {
             client.cancellation_token().cancel();
         }
     }

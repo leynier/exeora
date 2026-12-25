@@ -1612,25 +1612,14 @@ mod tests {
         api::{LocationView, ProjectView},
         cloud::commands::joined_project,
         config::{ConfigStore, ProjectEntry},
-        testing::{Gateway, listed_location, listed_project},
+        testing::{Gateway, git, listed_location, listed_project},
     };
     use serde_json::json;
     use std::{
         fs,
         path::{Path, PathBuf},
-        process::Command,
     };
     use tempfile::tempdir;
-
-    fn git(cwd: &Path, args: &[&str]) {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(cwd)
-            .args(args)
-            .output()
-            .expect("git");
-        assert!(output.status.success(), "git {}", args.join(" "));
-    }
 
     /// A checkout of `github.com/Acme/API` with nothing in it, which is all a
     /// command needs to see to know which repository it is.
