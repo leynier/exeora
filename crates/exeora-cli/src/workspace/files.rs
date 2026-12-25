@@ -3,7 +3,10 @@
 //! path goes through the project's own confinement, and the version control
 //! directories are refused outright.
 
-use super::git::{GitWorkspace, invalid, required_string};
+use super::{
+    git::{GitWorkspace, invalid, required_string},
+    ignored::ignored_paths,
+};
 use crate::{
     error::{ErrorCode, ExeoraError},
     tools::path::{relative_string, resolve_in_project},
@@ -13,7 +16,6 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
     ffi::OsStr,
     fs,
     io::{Read, Write},
@@ -149,7 +151,7 @@ async fn tree(
         .iter()
         .map(|entry| join(&located.relative, &entry.name))
         .collect::<Vec<_>>();
-    let ignored = ignored_paths(git, root, &paths, cancel).await?;
+    let ignored = ignored_paths(git, root, &located.relative, &paths, cancel).await?;
     let entries = entries
         .iter()
         .zip(paths)
@@ -213,37 +215,6 @@ fn list_directory(absolute: &Path) -> Result<(Vec<Entry>, bool), ExeoraError> {
     let truncated = entries.len() > MAX_TREE_ENTRIES;
     entries.truncate(MAX_TREE_ENTRIES);
     Ok((entries, truncated))
-}
-
-/// Which of the paths `.gitignore` covers. None outside a repository.
-async fn ignored_paths(
-    git: &GitWorkspace,
-    root: &Path,
-    paths: &[String],
-    cancel: &CancellationToken,
-) -> Result<HashSet<String>, ExeoraError> {
-    if paths.is_empty() {
-        return Ok(HashSet::new());
-    }
-    let input = paths.join("\0");
-    let output = git
-        .run(
-            root,
-            &["check-ignore", "-z", "--stdin"],
-            Some(input.as_bytes()),
-            cancel,
-        )
-        .await?;
-    // 1 is "none of them"; anything else that is not success is not a repository.
-    if !output.success {
-        return Ok(HashSet::new());
-    }
-    Ok(output
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|path| !path.is_empty())
-        .map(|path| String::from_utf8_lossy(path).into_owned())
-        .collect())
 }
 
 fn join(directory: &str, name: &str) -> String {
