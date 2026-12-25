@@ -32,6 +32,10 @@ use unicode_normalization::UnicodeNormalization;
 
 const ALWAYS_SKIP: [&str; 5] = [".git", "node_modules", ".wrangler", "dist", ".astro"];
 
+/// How many entries a filtered listing or a search looks at before it stops
+/// and says it was truncated.
+const MAX_WALK_ENTRIES: usize = 50_000;
+
 #[derive(Deserialize)]
 struct ReadArgs {
     path: String,
@@ -115,9 +119,13 @@ pub async fn list_files(root: &Path, args: Value) -> Result<Value, ExeoraError> 
         let args: ListArgs = parse(args)?;
         let resolved = resolve_path(&root, args.path.as_deref().unwrap_or("."), Access::Read)?;
         let glob = compile_glob(args.glob.as_deref())?;
+        // Without a glob every entry counts, so there is no need to walk past the
+        // first one that does not fit. With one, the matches may come later.
+        let limit = if glob.is_some() { MAX_WALK_ENTRIES } else { MAX_LIST_ENTRIES + 1 };
+        let walked = walk(&resolved.root, &resolved.relative, args.recursive.unwrap_or(false), limit)?;
         let mut seen = 0usize;
         let mut output = Vec::new();
-        for entry in walk(&resolved.root, &resolved.relative, args.recursive.unwrap_or(false), MAX_LIST_ENTRIES + 1)? {
+        for entry in walked.entries {
             if glob.as_ref().is_some_and(|glob| !glob.is_match(&entry.relative)) { continue; }
             seen += 1;
             if output.len() >= MAX_LIST_ENTRIES { continue; }
@@ -129,7 +137,7 @@ pub async fn list_files(root: &Path, args: Value) -> Result<Value, ExeoraError> 
                 && let Ok(metadata) = fs::metadata(&entry.absolute) { value["size"] = json!(metadata.len()); }
             output.push(value);
         }
-        Ok(json!({ "path": resolved.display(), "entries": output, "truncated": seen > MAX_LIST_ENTRIES }))
+        Ok(json!({ "path": resolved.display(), "entries": output, "truncated": walked.incomplete || seen > MAX_LIST_ENTRIES }))
     }).await.map_err(join_error)?
 }
 
@@ -151,8 +159,9 @@ pub async fn grep(root: &Path, args: Value) -> Result<Value, ExeoraError> {
         let matcher = RegressMatcher::new(&args.pattern, args.case_insensitive.unwrap_or(false))?;
         let glob = compile_glob(args.glob.as_deref())?;
         let limit = args.max_results.unwrap_or(MAX_GREP_MATCHES);
+        let walked = walk(&resolved.root, &resolved.relative, true, MAX_WALK_ENTRIES)?;
         let mut rows = Vec::new();
-        let mut truncated = false;
+        let mut truncated = walked.incomplete;
         // One searcher for the whole walk: it owns the line buffer, and a repo
         // is thousands of files to build and throw one away for.
         let mut searcher = SearcherBuilder::new()
@@ -160,7 +169,7 @@ pub async fn grep(root: &Path, args: Value) -> Result<Value, ExeoraError> {
             .bom_sniffing(false)
             .binary_detection(BinaryDetection::quit(b'\0'))
             .build();
-        for entry in walk(&resolved.root, &resolved.relative, true, 50_000)? {
+        for entry in walked.entries {
             if entry.directory
                 || entry.symlink
                 || glob
@@ -452,24 +461,28 @@ struct WalkEntry {
     symlink: bool,
 }
 
-fn walk(
-    root: &Path,
-    start: &Path,
-    recursive: bool,
-    limit: usize,
-) -> Result<Vec<WalkEntry>, ExeoraError> {
+struct Walked {
+    entries: Vec<WalkEntry>,
+    /// The limit was reached with something still to look at.
+    incomplete: bool,
+}
+
+fn walk(root: &Path, start: &Path, recursive: bool, limit: usize) -> Result<Walked, ExeoraError> {
     let start_path = root.join(start);
     if start_path.is_file() {
         let relative = start_path.strip_prefix(root).unwrap_or(start).to_path_buf();
         let symlink = fs::symlink_metadata(&start_path)
             .map(|meta| meta.file_type().is_symlink())
             .unwrap_or(false);
-        return Ok(vec![WalkEntry {
-            absolute: start_path,
-            relative,
-            directory: false,
-            symlink,
-        }]);
+        return Ok(Walked {
+            entries: vec![WalkEntry {
+                absolute: start_path,
+                relative,
+                directory: false,
+                symlink,
+            }],
+            incomplete: false,
+        });
     }
     let ignores = load_ignore(root);
     let mut queue = VecDeque::from([start_path]);
@@ -479,9 +492,6 @@ fn walk(
             continue;
         };
         for result in entries {
-            if output.len() >= limit {
-                return Ok(output);
-            }
             let Ok(entry) = result else {
                 continue;
             };
@@ -504,6 +514,12 @@ fn walk(
             {
                 continue;
             }
+            if output.len() >= limit {
+                return Ok(Walked {
+                    entries: output,
+                    incomplete: true,
+                });
+            }
             output.push(WalkEntry {
                 absolute: absolute.clone(),
                 relative,
@@ -521,7 +537,10 @@ fn walk(
             }
         }
     }
-    Ok(output)
+    Ok(Walked {
+        entries: output,
+        incomplete: false,
+    })
 }
 
 fn load_ignore(root: &Path) -> Gitignore {

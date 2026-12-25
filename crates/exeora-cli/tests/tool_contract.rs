@@ -220,3 +220,36 @@ async fn apply_patch_refuses_an_escape_before_writing() {
         "safe\n"
     );
 }
+
+#[tokio::test]
+async fn a_filtered_listing_is_not_cut_short_by_files_the_glob_skips() {
+    let root = TempDir::new().unwrap();
+    let engine = ToolEngine::new().unwrap();
+    for index in 0..1_100 {
+        std::fs::write(root.path().join(format!("{index}.txt")), "").unwrap();
+    }
+    std::fs::create_dir_all(root.path().join("src/deep")).unwrap();
+    for index in 0..5 {
+        std::fs::write(root.path().join(format!("src/deep/{index}.rs")), "").unwrap();
+    }
+
+    let filtered = call(
+        &engine,
+        &root,
+        ToolName::ListFiles,
+        json!({"recursive": true, "glob": "**/*.rs"}),
+    )
+    .await;
+    assert_eq!(filtered["entries"].as_array().unwrap().len(), 5);
+    assert_eq!(filtered["truncated"], false);
+
+    let everything = call(
+        &engine,
+        &root,
+        ToolName::ListFiles,
+        json!({"recursive": true}),
+    )
+    .await;
+    assert_eq!(everything["entries"].as_array().unwrap().len(), 1_000);
+    assert_eq!(everything["truncated"], true);
+}
