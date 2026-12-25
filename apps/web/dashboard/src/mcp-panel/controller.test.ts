@@ -205,19 +205,6 @@ describe("PanelController", () => {
   );
 
   describe("a deadline or a stop", () => {
-    /** A gateway that answers whenever told to, signal or not. */
-    function slow() {
-      let release: () => void = () => {};
-      const gate = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      const call = vi.fn<CallTool>(async () => {
-        await gate;
-        return selected({ tab: "logs" });
-      });
-      return { call, release };
-    }
-
     it("never applies an answer that comes after the deadline", async () => {
       const { call, release } = slow();
       const controller = following(call, 20);
@@ -294,21 +281,8 @@ describe("PanelController", () => {
   });
 
   describe("when the person leaves the Workspace", () => {
-    /** A resolver that answers the first call only once released. */
-    function held() {
-      let release: () => void = () => {};
-      const gate = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      const call = vi.fn<CallTool>(async () => {
-        await gate;
-        return selected({ tab: "logs" });
-      });
-      return { call, release };
-    }
-
     it("describes nothing as shown, and lands no move still being checked", async () => {
-      const { call, release } = held();
+      const { call, release } = slow();
       const controller = following(call, 20);
       const pending = controller.navigate({ tab: "logs" });
       await vi.waitFor(() => expect(call).toHaveBeenCalled());
@@ -320,7 +294,7 @@ describe("PanelController", () => {
     });
 
     it("lands none either when it goes from one screen without it to another", async () => {
-      const { call, release } = held();
+      const { call, release } = slow();
       const controller = following(call, 20);
       controller.forget();
       // From Projects, the model asks; the person goes on to Settings.
@@ -466,3 +440,16 @@ describe("PanelController", () => {
     });
   });
 });
+
+/** A gateway that answers whenever told to, signal or not. */
+function slow() {
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const call = vi.fn<CallTool>(async () => {
+    await gate;
+    return selected({ tab: "logs" });
+  });
+  return { call, release };
+}

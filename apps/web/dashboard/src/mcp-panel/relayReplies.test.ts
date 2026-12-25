@@ -1,25 +1,7 @@
 import { RelayResponse } from "@exeora/protocol/panel-relay";
 import { describe, expect, it, vi } from "vitest";
-import type { PanelState } from "./controller.js";
 import { bounded, pairedTickets, RelayUnavailable, toolTickets } from "./relay.js";
-
-const PANEL = "11111111-1111-4111-8111-111111111111";
-const OTHER = "22222222-2222-4222-8222-222222222222";
-const GEN = "33333333-3333-4333-8333-333333333333";
-const REQ = "55555555-5555-4555-8555-555555555555";
-
-const STATE: PanelState = {
-  projectId: "p1",
-  workspace: null,
-  tab: "explorer",
-  path: "src/a.ts",
-  diff: null,
-  openPaths: ["src/a.ts"],
-  dirtyPaths: [],
-  search: null,
-  pendingConfirmation: null,
-  lastConfirmation: null,
-};
+import { GEN, OTHER, PANEL, REQ, STATE } from "./relay-fixtures.js";
 
 describe("bounded", () => {
   it("passes a reply within the gateway's limits as it is", () => {

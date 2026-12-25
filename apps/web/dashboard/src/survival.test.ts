@@ -13,23 +13,7 @@ import {
   removalSentence,
   standingLocations,
 } from "./survival.js";
-
-const location = (patch: Partial<ProjectLocation>): ProjectLocation => ({
-  id: "loc_laptop",
-  kind: "local",
-  deviceId: "dev_laptop",
-  name: "laptop",
-  slug: "laptop",
-  localPath: "/work/widgets",
-  status: "ready",
-  error: null,
-  errorCode: null,
-  default: true,
-  online: true,
-  state: "online",
-  createdAt: 1,
-  ...patch,
-});
+import { location } from "./test-fixtures.js";
 
 const laptop = location({});
 const desktop = location({

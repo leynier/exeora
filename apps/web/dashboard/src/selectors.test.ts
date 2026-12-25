@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Project, ProjectLocation, Workspace } from "./api-types.js";
+import type { Project } from "./api-types.js";
 import {
   callPlace,
   callPlaceLabel,
@@ -13,25 +13,9 @@ import {
   rootSelectorOf,
   workspacesAt,
 } from "./selectors.js";
+import { location, workspace } from "./test-fixtures.js";
 
-const location = (patch: Partial<ProjectLocation>): ProjectLocation => ({
-  id: "loc_laptop",
-  kind: "local",
-  deviceId: "dev_laptop",
-  name: "Laptop",
-  slug: "laptop",
-  localPath: "/work/widgets",
-  status: "ready",
-  error: null,
-  errorCode: null,
-  default: true,
-  online: true,
-  state: "online",
-  createdAt: 1,
-  ...patch,
-});
-
-const laptop = location({});
+const laptop = location({ name: "Laptop" });
 const desktop = location({
   id: "loc_desktop",
   deviceId: "dev_desktop",
@@ -57,22 +41,6 @@ const project = {
   cloud: null,
   locations: [laptop, desktop, cloud],
 } as unknown as Project;
-
-const workspace = (patch: Partial<Workspace>): Workspace => ({
-  id: "wsp_login",
-  projectId: "prj_widgets",
-  slug: "fix-login",
-  name: "fix/login",
-  branch: "fix/login",
-  localPath: "/work/widgets/.worktrees/fix-login",
-  managed: true,
-  deviceId: "dev_laptop",
-  cloud: false,
-  machine: "Laptop",
-  createdAt: 1,
-  updatedAt: 1,
-  ...patch,
-});
 
 const onDesktop = workspace({
   id: "wsp_hotfix",
@@ -201,7 +169,7 @@ describe("workspacesAt", () => {
 });
 
 describe("callPlace", () => {
-  const workspaces = [workspace({}), onCloud];
+  const workspaces = [workspace({ machine: "Laptop" }), onCloud];
 
   it("names the root by the default branch and the location by its name", () => {
     expect(callPlace("main@desktop", project, workspaces)).toEqual({

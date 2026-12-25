@@ -11,11 +11,12 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { MemoryRouter, Navigate, Route, Routes, useLocation } from "react-router";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { type Annotations, AnnotationsProvider } from "../components/comments/annotations.js";
 import { GlobalTerminals, TerminalsProvider } from "../components/Terminals.js";
 import { ToastProvider } from "../components/toast.js";
 import { WorkspaceSurfaceProvider } from "../components/workspace/surface.js";
+import { ElsewhereInDashboard } from "../panel/ElsewhereInDashboard.js";
 import { AgentControl } from "./AgentControl.js";
 import type { ContextWriter } from "./comments/contextWriter.js";
 import { Follow, LeaveDialog, useWorkspaceContext } from "./control.js";
@@ -261,19 +262,6 @@ function Header({
       </div>
     </header>
   );
-}
-
-/** Opens the dashboard where a link pointed, then comes back. */
-function ElsewhereInDashboard({ open }: { open: (path: string) => void }) {
-  const location = useLocation();
-  const target = `${location.pathname}${location.search}`;
-  const opened = useRef<string | null>(null);
-  useEffect(() => {
-    if (opened.current === target) return;
-    opened.current = target;
-    open(target);
-  }, [target, open]);
-  return <Navigate to="/workspace" replace />;
 }
 
 function InlineCard({ title, detail, open }: { title: string; detail?: string; open: () => void }) {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ApiError, type Project, type ProjectLocation, type User } from "./api.js";
+import { ApiError, type Project, type User } from "./api.js";
 import type { Machine } from "./api-projects.js";
 import {
   cloudBlocker,
@@ -8,6 +8,7 @@ import {
   noPlacement,
   placement,
 } from "./placement.js";
+import { location } from "./test-fixtures.js";
 
 const user = (patch: { cloudEnabled?: boolean; used?: number; max?: number | null } = {}) =>
   ({
@@ -15,23 +16,6 @@ const user = (patch: { cloudEnabled?: boolean; used?: number; max?: number | nul
     limits: { maxCloudMachines: patch.max === undefined ? 10 : patch.max },
     usage: { cloudMachines: patch.used ?? 3 },
   }) as unknown as User;
-
-const location = (patch: Partial<ProjectLocation>): ProjectLocation => ({
-  id: "loc_laptop",
-  kind: "local",
-  deviceId: "dev_laptop",
-  name: "laptop",
-  slug: "laptop",
-  localPath: "/work/widgets",
-  status: "ready",
-  error: null,
-  errorCode: null,
-  default: true,
-  online: true,
-  state: "online",
-  createdAt: 1,
-  ...patch,
-});
 
 const cloud = location({ id: "loc_cloud", kind: "cloud", name: "Exeora Cloud", default: false });
 

@@ -2,7 +2,7 @@ import type { AccountClient, Project } from "./api.js";
 import type { Machine } from "./api-projects.js";
 import { troubledHooks } from "./cloudHooks.js";
 import { clientLabel } from "./format.js";
-import { instanceLabel, instancesOf } from "./projectModel.js";
+import { instanceLabel, instancesOf, isOlderCli } from "./projectModel.js";
 import { livesNowhere } from "./survival.js";
 
 /**
@@ -25,21 +25,7 @@ export interface AttentionItem {
 
 /** Whether a release is older than another, by its three numbers. Unreadable versions are not. */
 export function olderThan(version: string | null | undefined, latest: string): boolean {
-  const parse = (value: string) =>
-    value
-      .split("-")[0]
-      ?.split(".")
-      .map((part) => Number.parseInt(part, 10)) ?? [];
-  const have = parse(version ?? "");
-  const want = parse(latest);
-  if (have.length !== 3 || want.length !== 3) return false;
-  if ([...have, ...want].some((part) => Number.isNaN(part))) return false;
-  for (let index = 0; index < 3; index += 1) {
-    const a = have[index] ?? 0;
-    const b = want[index] ?? 0;
-    if (a !== b) return a < b;
-  }
-  return false;
+  return /^\d+\.\d+\.\d+(?:[-+]|$)/.test(version ?? "") && isOlderCli(version, latest);
 }
 
 export function attentionItems(input: {
