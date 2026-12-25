@@ -1171,67 +1171,9 @@ mod tests {
 
     #[tokio::test]
     async fn returning_callback_without_client_id_exchanges_the_saved_id_and_exact_pkce_fields() {
-        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
-        let request_log = requests.clone();
-        let app = Router::new()
-            .route(
-                "/discovery",
-                get(|| async {
-                    (
-                        StatusCode::OK,
-                        [(CONTENT_TYPE, "application/json")],
-                        Body::from(
-                            json!({
-                                "issuer": "https://auth.openai.com",
-                                "jwks_uri": "https://auth.openai.com/.well-known/jwks.json",
-                                "id_token_signing_alg_values_supported": ["RS256"]
-                            })
-                            .to_string(),
-                        ),
-                    )
-                        .into_response()
-                }),
-            )
-            .route(
-                "/token",
-                post(move |request: Request| {
-                    let request_log = request_log.clone();
-                    async move {
-                        let bytes = to_bytes(request.into_body(), MAX_OAUTH_BYTES)
-                            .await
-                            .unwrap();
-                        request_log
-                            .lock()
-                            .unwrap()
-                            .push(String::from_utf8(bytes.to_vec()).unwrap());
-                        (
-                            StatusCode::OK,
-                            [(CONTENT_TYPE, "application/json")],
-                            Body::from(
-                                json!({
-                                    "access_token": "access",
-                                    "token_type": "Bearer",
-                                    "expires_in": 3600,
-                                    "id_token": "malformed"
-                                })
-                                .to_string(),
-                            ),
-                        )
-                            .into_response()
-                    }
-                }),
-            );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
+        let mock = OAuthMock::start().await;
         let dir = tempdir().unwrap();
-        let service = ChatgptService::new_test(
-            &dir.path().join("config.json"),
-            &format!("http://{address}"),
-        );
+        let service = ChatgptService::new_test(&dir.path().join("config.json"), &mock.base);
         service
             .activate_account(&account("oaiapp_saved", "subject"))
             .await
@@ -1257,7 +1199,7 @@ mod tests {
         .await;
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         wait_for_pending_to_clear(&service).await;
-        let body = requests.lock().unwrap().first().cloned().unwrap();
+        let body = mock.requests.lock().unwrap().first().cloned().unwrap();
         let fields = url::form_urlencoded::parse(body.as_bytes())
             .map(|(key, value)| (key.into_owned(), value.into_owned()))
             .collect::<HashMap<_, _>>();
@@ -1271,8 +1213,7 @@ mod tests {
             service.last_error.lock().await.as_deref(),
             Some("invalid_id_token")
         );
-        server.abort();
-        let _ = server.await;
+        mock.stop().await;
     }
 
     #[tokio::test]

@@ -819,6 +819,30 @@ mod tests {
         let _ = stream.write_all(&response.body).await;
     }
 
+    async fn generate_hello(service: &Arc<ChatgptService>) -> Value {
+        generate(
+            service,
+            &json!({"action":"chatgpt_generate","instructions":"","input":"hello"}),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// One generation with the first access token, and one token refresh.
+    #[track_caller]
+    fn assert_one_attempt(requests: &[CapturedRequest]) {
+        let to = |path: &str| {
+            requests
+                .iter()
+                .filter(|request| request.path.ends_with(path))
+                .collect::<Vec<_>>()
+        };
+        let responses = to("/v1/responses");
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].authorization.as_deref(), Some("Bearer access"));
+        assert_eq!(to("/token").len(), 1);
+    }
+
     async fn test_service(base: &str) -> (TempDir, Arc<ChatgptService>) {
         let directory = tempdir().unwrap();
         let service = ChatgptService::new_test(&directory.path().join("config.json"), base);
@@ -927,21 +951,13 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_and_eof_are_distinct() {
+    fn an_incomplete_response_is_a_failure_of_its_own() {
         let result = event(r#"{"type":"response.incomplete"}"#);
         let EventResult::Failure(incomplete) = result else {
             panic!("expected incomplete");
         };
         assert_eq!(incomplete.reason, "incomplete");
         assert_eq!(incomplete.code.as_deref(), Some("response_incomplete"));
-        let eof = failure(
-            "interrupted",
-            Some("stream_eof"),
-            None,
-            Some(StatusCode::OK),
-            None,
-        );
-        assert_eq!(eof["reason"], "interrupted");
     }
 
     #[test]
@@ -1162,12 +1178,7 @@ mod tests {
         ])
         .await;
         let (_directory, service) = test_service(&base).await;
-        let result = generate(
-            &service,
-            &json!({"action":"chatgpt_generate","instructions":"","input":"hello"}),
-        )
-        .await
-        .unwrap();
+        let result = generate_hello(&service).await;
         assert_eq!(result["outcome"], "completed");
         let requests = captured.lock().await.clone();
         let model_requests = requests
@@ -1313,12 +1324,7 @@ mod tests {
         account.expires_at = Some(0);
         service.store.save(&account).unwrap();
 
-        let result = generate(
-            &service,
-            &json!({"action":"chatgpt_generate","instructions":"","input":"hello"}),
-        )
-        .await
-        .unwrap();
+        let result = generate_hello(&service).await;
         assert_eq!(result["outcome"], "failed");
         assert_eq!(result["reason"], "temporarily_unavailable");
         assert_eq!(result["code"], "refresh_unavailable");
@@ -1343,12 +1349,7 @@ mod tests {
         )])
         .await;
         let (_directory, service) = test_service(&base).await;
-        let result = generate(
-            &service,
-            &json!({"action":"chatgpt_generate","instructions":"","input":"hello"}),
-        )
-        .await
-        .unwrap();
+        let result = generate_hello(&service).await;
         assert_eq!(result["outcome"], "failed");
         assert_eq!(result["reason"], "usage_limit");
         assert_eq!(result["code"], "subscription_sharing_usage_limit_exceeded");
@@ -1371,12 +1372,7 @@ mod tests {
         }])
         .await;
         let (_directory, service) = test_service(&base).await;
-        let result = generate(
-            &service,
-            &json!({"action":"chatgpt_generate","instructions":"","input":"hello"}),
-        )
-        .await
-        .unwrap();
+        let result = generate_hello(&service).await;
         assert_eq!(result["outcome"], "failed");
         assert_eq!(result["reason"], "usage_limit");
         assert_eq!(result["httpStatus"], 429);
@@ -1396,12 +1392,7 @@ mod tests {
         }])
         .await;
         let (_directory, service) = test_service(&base).await;
-        let result = generate(
-            &service,
-            &json!({"action":"chatgpt_generate","instructions":"","input":"hello"}),
-        )
-        .await
-        .unwrap();
+        let result = generate_hello(&service).await;
         assert_eq!(result["outcome"], "failed");
         assert_eq!(result["reason"], "failed");
         assert_eq!(result["code"], "invalid_model_catalog");
@@ -1432,12 +1423,7 @@ mod tests {
         ])
         .await;
         let (_directory, service) = test_service(&base).await;
-        let result = generate(
-            &service,
-            &json!({"action":"chatgpt_generate","instructions":"","input":"hello"}),
-        )
-        .await
-        .unwrap();
+        let result = generate_hello(&service).await;
         assert_eq!(result["outcome"], "completed");
         assert_eq!(result["text"], "retried");
         let requests = captured.lock().await.clone();
@@ -1470,34 +1456,13 @@ mod tests {
         ])
         .await;
         let (_directory, service) = test_service(&base).await;
-        let result = generate(
-            &service,
-            &json!({"action":"chatgpt_generate","instructions":"","input":"hello"}),
-        )
-        .await
-        .unwrap();
+        let result = generate_hello(&service).await;
         assert_eq!(result["outcome"], "failed");
         assert_eq!(result["reason"], "temporarily_unavailable");
         assert_eq!(result["code"], "refresh_unavailable");
         assert_eq!(result["httpStatus"], 401);
         assert_eq!(result["requestId"], "req_response_expired");
-        let requests = captured.lock().await.clone();
-        let response_requests = requests
-            .iter()
-            .filter(|request| request.path.ends_with("/v1/responses"))
-            .collect::<Vec<_>>();
-        assert_eq!(response_requests.len(), 1);
-        assert_eq!(
-            response_requests[0].authorization.as_deref(),
-            Some("Bearer access")
-        );
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|request| request.path.ends_with("/token"))
-                .count(),
-            1
-        );
+        assert_one_attempt(&captured.lock().await);
         let saved = service.store.load_active().unwrap().unwrap();
         assert_eq!(saved.state(), "ready");
         assert_eq!(saved.access_token.as_deref(), Some("access"));
@@ -1526,32 +1491,11 @@ mod tests {
         .await;
         let (_directory, service) = test_service(&base).await;
 
-        let result = generate(
-            &service,
-            &json!({"action":"chatgpt_generate","instructions":"","input":"hello"}),
-        )
-        .await
-        .unwrap();
+        let result = generate_hello(&service).await;
         assert_eq!(result["outcome"], "failed");
         assert_eq!(result["reason"], "temporarily_unavailable");
         assert_eq!(result["code"], "refresh_unavailable");
-        let requests = captured.lock().await.clone();
-        let response_requests = requests
-            .iter()
-            .filter(|request| request.path.ends_with("/v1/responses"))
-            .collect::<Vec<_>>();
-        assert_eq!(response_requests.len(), 1);
-        assert_eq!(
-            response_requests[0].authorization.as_deref(),
-            Some("Bearer access")
-        );
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|request| request.path.ends_with("/token"))
-                .count(),
-            1
-        );
+        assert_one_attempt(&captured.lock().await);
         let saved = service.store.load_active().unwrap().unwrap();
         assert_eq!(saved.state(), "ready");
         assert_eq!(saved.access_token.as_deref(), Some("access"));
@@ -1579,33 +1523,12 @@ mod tests {
         ])
         .await;
         let (_directory, service) = test_service(&base).await;
-        let result = generate(
-            &service,
-            &json!({"action":"chatgpt_generate","instructions":"","input":"hello"}),
-        )
-        .await
-        .unwrap();
+        let result = generate_hello(&service).await;
         assert_eq!(result["outcome"], "failed");
         assert_eq!(result["reason"], "reconnect");
         assert_eq!(result["code"], "subscription_sharing_invalid_user");
         assert_eq!(result["httpStatus"], 401);
-        let requests = captured.lock().await.clone();
-        let response_requests = requests
-            .iter()
-            .filter(|request| request.path.ends_with("/v1/responses"))
-            .collect::<Vec<_>>();
-        assert_eq!(response_requests.len(), 1);
-        assert_eq!(
-            response_requests[0].authorization.as_deref(),
-            Some("Bearer access")
-        );
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|request| request.path.ends_with("/token"))
-                .count(),
-            1
-        );
+        assert_one_attempt(&captured.lock().await);
         let saved = service.store.load_active().unwrap().unwrap();
         assert_eq!(saved.state(), "reconnect");
         assert_eq!(saved.client_id, "issued_client");
@@ -1635,33 +1558,12 @@ mod tests {
         ])
         .await;
         let (_directory, service) = test_service(&base).await;
-        let result = generate(
-            &service,
-            &json!({"action":"chatgpt_generate","instructions":"","input":"hello"}),
-        )
-        .await
-        .unwrap();
+        let result = generate_hello(&service).await;
         assert_eq!(result["outcome"], "failed");
         assert_eq!(result["reason"], "reconnect");
         assert_eq!(result["code"], "invalid_client");
         assert_eq!(result["httpStatus"], 401);
-        let requests = captured.lock().await.clone();
-        let response_requests = requests
-            .iter()
-            .filter(|request| request.path.ends_with("/v1/responses"))
-            .collect::<Vec<_>>();
-        assert_eq!(response_requests.len(), 1);
-        assert_eq!(
-            response_requests[0].authorization.as_deref(),
-            Some("Bearer access")
-        );
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|request| request.path.ends_with("/token"))
-                .count(),
-            1
-        );
+        assert_one_attempt(&captured.lock().await);
         let saved = service.store.load_active().unwrap().unwrap();
         assert_eq!(saved.state(), "client_invalid");
         assert_eq!(saved.client_id, "issued_client");
@@ -1691,32 +1593,11 @@ mod tests {
         ])
         .await;
         let (_directory, service) = test_service(&base).await;
-        let result = generate(
-            &service,
-            &json!({"action":"chatgpt_generate","instructions":"","input":"hello"}),
-        )
-        .await
-        .unwrap();
+        let result = generate_hello(&service).await;
         assert_eq!(result["outcome"], "failed");
         assert_eq!(result["reason"], "plan_disabled");
         assert_eq!(result["code"], "chatpass_v2_scope_not_authorized");
-        let requests = captured.lock().await.clone();
-        let response_requests = requests
-            .iter()
-            .filter(|request| request.path.ends_with("/v1/responses"))
-            .collect::<Vec<_>>();
-        assert_eq!(response_requests.len(), 1);
-        assert_eq!(
-            response_requests[0].authorization.as_deref(),
-            Some("Bearer access")
-        );
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|request| request.path.ends_with("/token"))
-                .count(),
-            1
-        );
+        assert_one_attempt(&captured.lock().await);
         let saved = service.store.load_active().unwrap().unwrap();
         assert_eq!(saved.state(), "plan_disabled");
         assert_eq!(saved.access_token.as_deref(), Some("scope-access"));
@@ -1735,12 +1616,7 @@ mod tests {
         }])
         .await;
         let (_directory, service) = test_service(&base).await;
-        let result = generate(
-            &service,
-            &json!({"action":"chatgpt_generate","instructions":"","input":"hello"}),
-        )
-        .await
-        .unwrap();
+        let result = generate_hello(&service).await;
         assert_eq!(result["outcome"], "failed");
         assert_eq!(result["reason"], "route_not_supported");
         assert_eq!(result["param"], "endpoint");
@@ -1756,12 +1632,7 @@ mod tests {
         )])
         .await;
         let (_directory, service) = test_service(&base).await;
-        let result = generate(
-            &service,
-            &json!({"action":"chatgpt_generate","instructions":"","input":"hello"}),
-        )
-        .await
-        .unwrap();
+        let result = generate_hello(&service).await;
         assert_eq!(result["outcome"], "failed");
         assert_eq!(result["reason"], "interrupted");
         assert_eq!(result["code"], "stream_eof");
@@ -1777,12 +1648,7 @@ mod tests {
         );
         let (base, _captured, server) = mock_server(vec![response(body.into_bytes())]).await;
         let (_directory, service) = test_service(&base).await;
-        let result = generate(
-            &service,
-            &json!({"action":"chatgpt_generate","instructions":"","input":"hello"}),
-        )
-        .await
-        .unwrap();
+        let result = generate_hello(&service).await;
         assert_eq!(result["outcome"], "failed");
         assert_eq!(result["reason"], "failed");
         assert_eq!(result["code"], "output_too_large");
