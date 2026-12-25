@@ -2,6 +2,7 @@ import { createExecutionContext, env } from "cloudflare:test";
 import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
 import { db, schema } from "../db/client.js";
+import { provider } from "./clients-fixtures.js";
 import { api } from "./index.js";
 
 /**
@@ -18,7 +19,10 @@ const USER = "usr_admin_subject";
 const USER_EMAIL = "subject@example.com";
 const OTHER = "usr_admin_other";
 
-function call(path: string, options: { method?: string; userId?: string } = {}) {
+function call(
+  path: string,
+  options: { method?: string; userId?: string; bindings?: Record<string, unknown> } = {},
+) {
   const request = new Request(`https://exeora.dev${path}`, { method: options.method ?? "GET" });
   const ctx = createExecutionContext();
   (ctx as { props?: { userId: string; scopes: string[] } }).props = {
@@ -26,7 +30,7 @@ function call(path: string, options: { method?: string; userId?: string } = {}) 
     scopes: ["dashboard:manage"],
   };
 
-  return api.fetch(request, env, ctx);
+  return api.fetch(request, { ...env, ...options.bindings } as typeof env, ctx);
 }
 
 /** Today as a UTC day, which is how `usage_daily` is keyed. */
@@ -278,6 +282,7 @@ describe("admin actions", () => {
   it("revokes another user's client", async () => {
     const response = await call(`/api/admin/users/${USER}/clients/pcl_subject`, {
       method: "DELETE",
+      bindings: provider([]).bindings,
     });
     expect(response.status).toBe(200);
 
@@ -288,6 +293,19 @@ describe("admin actions", () => {
       .get();
 
     expect(client?.revokedAt).toBeInstanceOf(Date);
+  });
+
+  it("says when another user's client could not be fully revoked", async () => {
+    const { bindings } = provider([]);
+    bindings.OAUTH_PROVIDER.listUserGrants = () => Promise.reject(new Error("unavailable"));
+
+    const response = await call(`/api/admin/users/${USER}/clients/pcl_subject`, {
+      method: "DELETE",
+      bindings,
+    });
+
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ error: "revoke_incomplete" });
   });
 
   it("deletes another user and cascades their rows", async () => {
