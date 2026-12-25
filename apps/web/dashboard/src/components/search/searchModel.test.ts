@@ -1,13 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { SearchFile } from "../../api-types-workspace.js";
-import {
-  allBranches,
-  blockedByEdits,
-  searchList,
-  searchTree,
-  splitPreview,
-  summary,
-} from "./searchModel.js";
+import { branchIds } from "../../useOpenBranches.js";
+import { blockedByEdits, searchList, searchTree, splitPreview, summary } from "./searchModel.js";
 
 const file = (path: string, matches = 1): SearchFile => ({
   path,
@@ -28,7 +22,7 @@ describe("searchTree", () => {
     expect(tree.map((n) => n.id)).toEqual(["dir:src", "file:b.ts"]);
     expect(tree[0]?.data).toMatchObject({ kind: "dir", count: 2 });
     expect(tree[0]?.children?.[0]?.children).toHaveLength(2);
-    expect(allBranches(tree)).toEqual(["dir:src", "file:src/a.ts", "file:b.ts"]);
+    expect(branchIds(tree)).toEqual(["dir:src", "file:src/a.ts", "file:b.ts"]);
     expect(searchList([file("src/a.ts")]).map((n) => n.id)).toEqual(["file:src/a.ts"]);
   });
 });

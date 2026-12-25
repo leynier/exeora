@@ -499,14 +499,4 @@ exeora config unset workspace-root</pre>
   <p>
     <code>EXEORA_GATEWAY_URL</code> points the CLI at a different gateway for one shell, without overwriting the stored value it outranks. For anything longer lived, including a self-hosted deployment you use every day, <code>exeora gateway use</code> is the one that sticks.
   </p>
-
-  <h2>The one thing it asks for</h2>
-
-  <p>
-    On the third interactive run, if the GitHub CLI is installed and signed in, Exeora asks once whether to star the repository, and does it with <code>gh</code> if you say yes. It checks first whether you already starred it, in which case it never asks. Say no and it goes quiet for a long while, asks a second and last time, then never again.
-  </p>
-
-  <p>
-    The question needs a real terminal, so it never appears under <code>--json</code>, in CI, in a script, or on a machine without <code>gh</code>. <code>EXEORA_NO_STAR_PROMPT=1</code> turns it off outright. Left unanswered for thirty seconds it takes the default, which is yes, and prints the one command that undoes it.
-  </p>
 </Doc>

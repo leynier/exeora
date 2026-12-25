@@ -7,11 +7,11 @@
  */
 
 export { BottomBar, type BottomBarItem } from "./BottomBar.js";
-export { ContextMenu, type ContextMenuHandle, useContextMenu } from "./ContextMenu.js";
+export { ContextMenu, useContextMenu } from "./ContextMenu.js";
 export { FileIcon } from "./FileIcon.js";
 export { IconButton, type IconButtonProps } from "./IconButton.js";
 export { MenuPanel } from "./MenuPanel.js";
-export { isMenuAction, type MenuAction, type MenuEntry, menuStep } from "./menu.js";
+export { type MenuEntry, menuStep } from "./menu.js";
 export { type Align, type Placement, placeAnchored, placeAtPoint, type Side } from "./position.js";
 export { ResizeHandle } from "./ResizeHandle.js";
 export { SplitButton } from "./SplitButton.js";

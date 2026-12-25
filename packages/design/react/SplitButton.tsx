@@ -19,7 +19,6 @@ export function SplitButton({
   busy = false,
   entries,
   menuLabel,
-  variant = "primary",
   className = "",
 }: {
   label: string;
@@ -29,7 +28,6 @@ export function SplitButton({
   entries: readonly MenuEntry[];
   /** Names the chevron: "More commit actions". */
   menuLabel: string;
-  variant?: "primary" | "plain";
   className?: string;
 }) {
   const panelId = useId();
@@ -75,10 +73,7 @@ export function SplitButton({
     };
   }, [open, place]);
 
-  const tone =
-    variant === "primary"
-      ? "bg-accent text-on-accent hover:bg-foreground border-transparent"
-      : "border-border text-foreground-muted hover:bg-surface-variant hover:text-foreground";
+  const tone = "bg-accent text-on-accent hover:bg-foreground border-transparent";
 
   return (
     <div className={`inline-flex min-w-0 items-stretch ${className}`}>
@@ -99,9 +94,7 @@ export function SplitButton({
         aria-expanded={open}
         aria-label={menuLabel}
         disabled={disabled || entries.length === 0}
-        className={`duration-fast inline-flex w-8 shrink-0 items-center justify-center rounded-r-lg border transition-colors disabled:pointer-events-none disabled:opacity-50 ${tone} ${
-          variant === "primary" ? "border-l-on-accent/20" : ""
-        }`}
+        className={`duration-fast inline-flex w-8 shrink-0 items-center justify-center rounded-r-lg border transition-colors disabled:pointer-events-none disabled:opacity-50 ${tone} border-l-on-accent/20`}
         onKeyDown={(event) => {
           if (open || event.key !== "ArrowDown") return;
           event.preventDefault();

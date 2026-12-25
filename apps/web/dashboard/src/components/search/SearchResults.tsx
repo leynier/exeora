@@ -4,15 +4,10 @@ import { useMemo, useState } from "react";
 import type { SearchResult } from "../../api-types-workspace.js";
 import { requestLine } from "../../hooks/editorTargets.js";
 import type { SearchInput } from "../../queries-workspace.js";
+import { useOpenBranches } from "../../useOpenBranches.js";
 import { EmptyState } from "../ui.js";
 import type { WorkspaceContext } from "../workspace/context.js";
-import {
-  allBranches,
-  type SearchNode,
-  searchList,
-  searchTree,
-  splitPreview,
-} from "./searchModel.js";
+import { type SearchNode, searchList, searchTree, splitPreview } from "./searchModel.js";
 import { useReplace } from "./useReplace.js";
 
 /**
@@ -40,11 +35,7 @@ export function SearchResults({
     () => (result ? (tree ? searchTree(result.files) : searchList(result.files)) : []),
     [result, tree],
   );
-  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
-  const expanded = useMemo(
-    () => new Set(allBranches(roots).filter((id) => !collapsed.has(id))),
-    [roots, collapsed],
-  );
+  const { expanded, onToggle } = useOpenBranches(roots);
   const replace = useReplace(ctx, input, { replacement: replacement ?? "", preserveCase });
 
   if (!result) {
@@ -71,14 +62,7 @@ export function SearchResults({
         roots={roots}
         expanded={expanded}
         indent={10}
-        onToggle={(id, open) =>
-          setCollapsed((current) => {
-            const next = new Set(current);
-            if (open) next.delete(id);
-            else next.add(id);
-            return next;
-          })
-        }
+        onToggle={onToggle}
         onSelect={(node) => openMatch(node.data, false)}
         onActivate={(node) => openMatch(node.data, true)}
         renderRow={(row) => {

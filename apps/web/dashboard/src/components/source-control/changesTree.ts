@@ -57,21 +57,6 @@ export function changesTree(files: readonly GitFileState[]): TreeNode<ChangeNode
   return build(root, "");
 }
 
-/** Every directory id in the tree, to start with all of them open. */
-export function allDirectories(nodes: readonly TreeNode<ChangeNode>[]): string[] {
-  const out: string[] = [];
-  const walk = (items: readonly TreeNode<ChangeNode>[]) => {
-    for (const node of items) {
-      if (node.data.kind === "dir") {
-        out.push(node.id);
-        if (node.children) walk(node.children);
-      }
-    }
-  };
-  walk(nodes);
-  return out;
-}
-
 function compare(a: string, b: string): number {
   return a.localeCompare(b, undefined, { sensitivity: "base" });
 }

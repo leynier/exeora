@@ -1,4 +1,5 @@
 import { request } from "./api.js";
+import { json } from "./api-ai.js";
 
 /** Pull requests, restated from the gateway's `src/github/pull-requests/` routes. */
 
@@ -100,12 +101,6 @@ export interface CreatePullRequestInput {
   draft?: boolean;
   push?: boolean;
 }
-
-const json = (body: unknown, method: string): RequestInit => ({
-  method,
-  headers: { "Content-Type": "application/json" },
-  body: JSON.stringify(body),
-});
 
 function target(workspace: string | undefined, extra: Record<string, string> = {}): string {
   const query = new URLSearchParams(extra);

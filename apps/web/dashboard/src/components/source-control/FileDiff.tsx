@@ -4,6 +4,8 @@ import type { GitStatus, WorkspaceAction } from "../../api.js";
 import type { DiffArea } from "../../api-types-workspace.js";
 import { type Target, useCommitDiff, useDiffAll, useFileDiff } from "../../queries-workspace.js";
 import { fileStatusClass, fileStatusCode } from "../WorkspaceFileGroup.js";
+import type { Confirmation } from "../workspace/useWorkspaceActions.js";
+import { confirmLoss } from "./confirmations.js";
 import { DiffView } from "./DiffView.js";
 
 /** The diff of one changed file, with what can be done to it above. */
@@ -22,12 +24,7 @@ export function WorkingFileDiff({
   status: GitStatus | undefined;
   pending: boolean;
   onRun: (action: WorkspaceAction) => void;
-  onConfirm: (confirm: {
-    action: WorkspaceAction;
-    title: string;
-    body: string;
-    label: string;
-  }) => void;
+  onConfirm: (confirm: Confirmation) => void;
 }) {
   const file = status?.files.find((item) => item.path === path);
   const diff = useFileDiff(target, path, area, Boolean(status?.repository));
@@ -55,14 +52,7 @@ export function WorkingFileDiff({
               size="sm"
               variant="danger"
               disabled={pending}
-              onClick={() =>
-                onConfirm({
-                  action: { action: "delete_untracked", paths: [path] },
-                  title: "Delete untracked file?",
-                  body: `${path} will be permanently deleted from the machine that holds this workspace.`,
-                  label: "Delete file",
-                })
-              }
+              onClick={() => onConfirm(confirmLoss(path, true))}
             />
           ) : area === "working" ? (
             <IconButton
@@ -71,14 +61,7 @@ export function WorkingFileDiff({
               size="sm"
               variant="danger"
               disabled={pending}
-              onClick={() =>
-                onConfirm({
-                  action: { action: "discard", paths: [path] },
-                  title: "Discard local changes?",
-                  body: `Uncommitted changes in ${path} cannot be recovered by Exeora.`,
-                  label: "Discard changes",
-                })
-              }
+              onClick={() => onConfirm(confirmLoss(path, false))}
             />
           ) : null}
           {area === "working" ? (

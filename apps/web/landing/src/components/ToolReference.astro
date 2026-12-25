@@ -1,0 +1,60 @@
+---
+import type { toolFields } from "@exeora/protocol";
+
+/** One tool of the reference: its heading, what it does and its arguments. */
+interface Props {
+  tool: {
+    name: string;
+    title: string;
+    description: string;
+    readOnly: boolean;
+    fields: ReturnType<typeof toolFields>;
+  };
+  /** Shown after the title, for a tool that is not everywhere. */
+  note?: string | undefined;
+}
+
+const { tool, note } = Astro.props;
+---
+
+<section>
+  <h2 id={tool.name}>
+    <code>{tool.name}</code>
+  </h2>
+
+  <p>
+    <strong>{tool.title}</strong>
+    {tool.readOnly && <span class="text-foreground-faint"> · read only</span>}
+    {note && <span class="text-foreground-faint"> · {note}</span>}
+  </p>
+
+  <p>{tool.description}</p>
+
+  {tool.fields.length > 0 && (
+    <div class="overflow-x-auto">
+      <table>
+        <thead>
+          <tr>
+            <th>Argument</th>
+            <th>Type</th>
+            <th>What it means</th>
+          </tr>
+        </thead>
+        <tbody>
+          {tool.fields.map((field) => (
+            <tr>
+              <td>
+                <code>{field.name}</code>
+                {!field.required && <span class="text-foreground-faint"> optional</span>}
+              </td>
+              <td>
+                <code>{field.type}</code>
+              </td>
+              <td>{field.description}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  )}
+</section>

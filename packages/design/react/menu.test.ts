@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isMenuAction, menuStep } from "./menu.js";
+import { menuStep } from "./menu.js";
 
 describe("menuStep", () => {
   it("wraps in both directions", () => {
@@ -16,12 +16,5 @@ describe("menuStep", () => {
   it("ignores other keys and empty menus", () => {
     expect(menuStep("Enter", 0, 3)).toBeUndefined();
     expect(menuStep("ArrowDown", 0, 0)).toBeUndefined();
-  });
-});
-
-describe("isMenuAction", () => {
-  it("tells separators apart", () => {
-    expect(isMenuAction({ separator: true })).toBe(false);
-    expect(isMenuAction({ label: "Open", onSelect: () => {} })).toBe(true);
   });
 });

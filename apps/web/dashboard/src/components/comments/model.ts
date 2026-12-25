@@ -180,7 +180,3 @@ function longestFence(snippet: string): string {
   const longest = runs.reduce((max, run) => Math.max(max, run.length), 2);
   return "`".repeat(longest + 1);
 }
-
-export function newId(): string {
-  return crypto.randomUUID();
-}

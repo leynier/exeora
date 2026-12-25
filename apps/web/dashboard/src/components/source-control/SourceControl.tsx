@@ -17,6 +17,7 @@ import type { LocationRoot } from "../../workspacePaths.js";
 import { AddWorkspaceDialog } from "../AddWorkspaceDialog.js";
 import { CommitAssist } from "../ai/CommitAssist.js";
 import { ShipDialog } from "../ship/ShipDialog.js";
+import { pushAction } from "../ship/shipPlan.js";
 import { EmptyState, ErrorBanner, Skeleton } from "../ui.js";
 import type { WorkspaceSelection } from "../WorkspaceFileGroup.js";
 import type { WorkspaceContext } from "../workspace/context.js";
@@ -137,10 +138,7 @@ export function SourceControl({
     const result = await run([{ action: "commit", message: commitMessage }, ...then]);
     if (result) setCommitMessage("");
   };
-  const publish = (): WorkspaceAction =>
-    status.upstream || !status.remotes[0]
-      ? { action: "push" }
-      : { action: "push", remote: status.remotes[0], setUpstream: true };
+  const publish = () => pushAction(status);
   const sync = (): WorkspaceAction[] =>
     v2 ? [{ action: "sync" }] : [{ action: "pull" }, { action: "push" }];
 

@@ -3,19 +3,17 @@ import { Copy, FileDiff, Minus, Plus, Trash, Undo2 } from "lucide-react";
 import { useMemo, useState } from "react";
 import type { GitFileState, WorkspaceAction } from "../../api.js";
 import type { DiffArea } from "../../api-types-workspace.js";
+import { useOpenBranches } from "../../useOpenBranches.js";
 import { fileStatusClass, fileStatusCode, type WorkspaceSelection } from "../WorkspaceFileGroup.js";
-import { allDirectories, type ChangeNode, changesTree } from "./changesTree.js";
+import type { Confirmation } from "../workspace/useWorkspaceActions.js";
+import { type ChangeNode, changesTree } from "./changesTree.js";
+import { confirmLoss } from "./confirmations.js";
 
 export type ChangeActions = {
   pending: boolean;
   onOpen: (selection: WorkspaceSelection, pin?: boolean) => void;
   onRun: (actions: WorkspaceAction | WorkspaceAction[]) => void;
-  onConfirm: (confirm: {
-    action: WorkspaceAction;
-    title: string;
-    body: string;
-    label: string;
-  }) => void;
+  onConfirm: (confirm: Confirmation) => void;
 };
 
 /**
@@ -142,27 +140,14 @@ function ChangesTree({
   actions: ChangeActions;
 }) {
   const roots = useMemo(() => changesTree(files), [files]);
-  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
-  // Folders start open; the set remembers what was closed, so a folder that
-  // appears with the next status is open too.
-  const expanded = useMemo(
-    () => new Set(allDirectories(roots).filter((id) => !collapsed.has(id))),
-    [roots, collapsed],
-  );
+  const { expanded, onToggle } = useOpenBranches(roots);
   return (
     <TreeView
       label={`${area === "staged" ? "Staged" : "Changed"} files`}
       roots={roots}
       expanded={expanded}
       selectedId={selected?.area === area && selected ? `file:${selected.path}` : null}
-      onToggle={(id, open) =>
-        setCollapsed((current) => {
-          const next = new Set(current);
-          if (open) next.delete(id);
-          else next.add(id);
-          return next;
-        })
-      }
+      onToggle={onToggle}
       onActivate={(node) => {
         if (node.data.kind === "file") actions.onOpen({ path: node.data.path, area }, true);
       }}
@@ -237,25 +222,13 @@ function fileEntries(file: GitFileState, area: DiffArea, actions: ChangeActions)
             label: "Delete file",
             icon: Trash,
             danger: true,
-            onSelect: () =>
-              actions.onConfirm({
-                action: { action: "delete_untracked", paths: [path] },
-                title: "Delete untracked file?",
-                body: `${path} will be permanently deleted from the machine that holds this workspace.`,
-                label: "Delete file",
-              }),
+            onSelect: () => actions.onConfirm(confirmLoss(path, true)),
           }
         : {
             label: "Discard changes",
             icon: Undo2,
             danger: true,
-            onSelect: () =>
-              actions.onConfirm({
-                action: { action: "discard", paths: [path] },
-                title: "Discard local changes?",
-                body: `Uncommitted changes in ${path} cannot be recovered by Exeora.`,
-                label: "Discard changes",
-              }),
+            onSelect: () => actions.onConfirm(confirmLoss(path, false)),
           },
     );
   }

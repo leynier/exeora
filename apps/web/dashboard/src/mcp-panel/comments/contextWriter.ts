@@ -170,13 +170,7 @@ export class ContextWriter {
       text: formatBatch(drafts),
       _meta: { [TITLE_KEY]: title, [BATCH_KEY]: id },
     };
-    await this.enqueue(() =>
-      this.writeAndSettle(
-        [...this.attached.filter((item) => batchId(item) !== id), block],
-        block,
-        false,
-      ),
-    );
+    await this.enqueue(() => this.writeAndSettle([...this.attached, block], block, false));
     return { id, title, text: block.text ?? "" };
   }
 
