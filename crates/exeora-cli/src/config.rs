@@ -130,7 +130,7 @@ impl Default for ConfigData {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ConfigStore {
     path: PathBuf,
     data: ConfigData,

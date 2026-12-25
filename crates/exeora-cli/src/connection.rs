@@ -41,7 +41,7 @@ use tokio_tungstenite::{
     connect_async_with_config,
     tungstenite::{Error as WebSocketError, Message, client::IntoClientRequest, http::HeaderValue},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use url::Url;
 
 pub struct ActiveCall {
@@ -61,7 +61,29 @@ struct ResolvedTarget {
 }
 
 pub type InFlight = Arc<Mutex<HashMap<String, ActiveCall>>>;
-type LifecycleLock = Arc<Mutex<()>>;
+
+/// The order workspaces are made and unmade in.
+#[derive(Clone, Default)]
+struct Lifecycle {
+    /// Held by the one call that changes the workspaces of this machine, from
+    /// before it looks at them until the gateway has been told.
+    turn: Arc<Mutex<()>>,
+    /// Checkouts being made or taken away that the config does not tell of
+    /// yet. Git cannot be stopped half way, so the process waits for these
+    /// before it ends: a checkout nobody wrote down is one nobody finds.
+    unrecorded: TaskTracker,
+}
+
+impl Lifecycle {
+    /// Keeps calls that wait for their turn from starting, and waits until
+    /// the config tells of what the current one did.
+    async fn settle(&self, in_flight: &InFlight) {
+        cancel_all(in_flight).await;
+        self.unrecorded.close();
+        self.unrecorded.wait().await;
+    }
+}
+
 /// The frames of terminals whose opening waits at the gate, by session, in
 /// the order they came.
 type HeldTerminals = Arc<StdMutex<HashMap<String, Vec<Value>>>>;
@@ -243,7 +265,7 @@ pub async fn connect_forever(
             }
         });
     }
-    let lifecycle_lock = Arc::new(Mutex::new(()));
+    let lifecycle = Lifecycle::default();
     let config_path = config.path().to_path_buf();
     let chatgpt = ChatgptService::new(&config_path, mode.is_local())?;
     let gateway = config.gateway_url();
@@ -281,7 +303,7 @@ pub async fn connect_forever(
             engine.clone(),
             workspace.clone(),
             mcp.clone(),
-            lifecycle_lock.clone(),
+            lifecycle.clone(),
             stop.clone(),
             json_output,
             &mode,
@@ -311,7 +333,10 @@ pub async fn connect_forever(
         }
         match outcome {
             Ok(ConnectOutcome::Stopped) => break,
-            Ok(ConnectOutcome::Rejected(reason)) if mode.is_local() => return Err(anyhow!(reason)),
+            Ok(ConnectOutcome::Rejected(reason)) if mode.is_local() => {
+                lifecycle.settle(&in_flight).await;
+                return Err(anyhow!(reason));
+            }
             Ok(ConnectOutcome::Rejected(reason)) => {
                 // A machine has nobody to read an exit, and the runtime would
                 // only start it again at once. Wait, then ask again: the
@@ -365,6 +390,7 @@ pub async fn connect_forever(
     engine.kill_all().await;
     workspace.kill_all().await;
     mcp.shutdown().await;
+    lifecycle.settle(&in_flight).await;
     if let Some(runtime) = mode.cloud() {
         runtime.hooks.stop().await;
     }
@@ -577,7 +603,7 @@ async fn connect_once(
     engine: Arc<ToolEngine>,
     workspace: Arc<WorkspaceEngine>,
     mcp: Arc<McpManager>,
-    lifecycle_lock: LifecycleLock,
+    lifecycle: Lifecycle,
     stop: CancellationToken,
     json_output: bool,
     mode: &ConnectMode,
@@ -791,13 +817,13 @@ async fn connect_once(
                                 }
                             }
                             Some("tool.call") => {
-                                spawn_tool_call(message, config_path.clone(), api.clone(), engine.clone(), workspace.clone(), mcp.clone(), lifecycle_lock.clone(), in_flight.clone(), out_tx.clone(), json_output, !mode.is_local(), gate.clone()).await;
+                                spawn_tool_call(message, config_path.clone(), api.clone(), engine.clone(), workspace.clone(), mcp.clone(), lifecycle.clone(), in_flight.clone(), out_tx.clone(), json_output, !mode.is_local(), gate.clone()).await;
                             }
                             Some("mcp.call") => {
                                 spawn_mcp_call(message, config_path.clone(), mcp.clone(), in_flight.clone(), out_tx.clone(), json_output, gate.clone()).await;
                             }
                             Some("workspace.call") => {
-                                spawn_workspace_call(message, config_path.clone(), chatgpt.clone(), api.clone(), workspace.clone(), lifecycle_lock.clone(), in_flight.clone(), out_tx.clone(), json_output, !mode.is_local()).await;
+                                spawn_workspace_call(message, config_path.clone(), chatgpt.clone(), api.clone(), workspace.clone(), lifecycle.clone(), in_flight.clone(), out_tx.clone(), json_output, !mode.is_local()).await;
                             }
                             Some("terminal.open") | Some("terminal.input") | Some("terminal.resize") | Some("terminal.close") => {
                                 route_terminal_message(message, config_path.clone(), workspace.clone(), terminal_tx.clone(), gate.clone(), held_terminals.clone(), connection.clone()).await;
@@ -873,7 +899,7 @@ async fn spawn_tool_call(
     engine: Arc<ToolEngine>,
     workspace: Arc<WorkspaceEngine>,
     mcp: Arc<McpManager>,
-    lifecycle_lock: LifecycleLock,
+    lifecycle: Lifecycle,
     in_flight: InFlight,
     outgoing: mpsc::UnboundedSender<Value>,
     json_output: bool,
@@ -972,10 +998,7 @@ async fn spawn_tool_call(
         // holds only after this answer, and a command still writing would
         // make that answer stale before it was acted on.
         if matches!(tool, ToolName::DetachWorkspace | ToolName::RemoveWorkspace) {
-            cancel_root(&in_flight, &root).await;
-            engine.kill_root(&root).await;
-            workspace.kill_root(&root).await;
-            mcp.kill_root(&root).await;
+            stop_root(&in_flight, &engine, &workspace, &mcp, &root).await;
         }
         let _ = outgoing.send(result_frame(
             &request_id,
@@ -986,10 +1009,7 @@ async fn spawn_tool_call(
     }
 
     if matches!(tool, ToolName::DetachWorkspace | ToolName::RemoveWorkspace) {
-        cancel_root(&in_flight, &root).await;
-        engine.kill_root(&root).await;
-        workspace.kill_root(&root).await;
-        mcp.kill_root(&root).await;
+        stop_root(&in_flight, &engine, &workspace, &mcp, &root).await;
     }
 
     let cancel = CancellationToken::new();
@@ -1029,13 +1049,14 @@ async fn spawn_tool_call(
                 &config_path,
                 &api,
                 &engine,
-                &lifecycle_lock,
+                &lifecycle,
                 &project,
                 &root,
                 workspace_id.as_deref(),
                 tool,
                 arguments,
                 cancel,
+                stop_root(&in_flight, &engine, &workspace, &mcp, &root),
             )
             .await
         } else {
@@ -1244,22 +1265,18 @@ async fn execute_workspace_tool(
     config_path: &Path,
     api: &ApiClient,
     engine: &ToolEngine,
-    lifecycle_lock: &LifecycleLock,
+    lifecycle: &Lifecycle,
     project: &ProjectEntry,
     source_root: &Path,
     workspace_id: Option<&str>,
     tool: ToolName,
     arguments: Value,
     cancel: CancellationToken,
+    stop_checkout: impl Future<Output = ()>,
 ) -> Result<Value, ExeoraError> {
     engine.validate(tool, &arguments)?;
-    if cancel.is_cancelled() {
-        return Err(ExeoraError::new(
-            ErrorCode::Cancelled,
-            "The call was cancelled before it started.",
-        ));
-    }
-    let _guard = lifecycle_lock.lock().await;
+    not_cancelled(&cancel)?;
+    let _turn = lifecycle.turn.lock().await;
     let mut config = ConfigStore::load_from(config_path.to_path_buf()).map_err(|error| {
         ExeoraError::new(
             ErrorCode::InternalError,
@@ -1281,7 +1298,9 @@ async fn execute_workspace_tool(
 
     match tool {
         ToolName::ListGitWorkspaces => {
-            let workspaces = workspaces::discover(&config, &project).map_err(workspace_error)?;
+            let workspaces = workspaces::apart(move || workspaces::discover(&config, &project))
+                .await
+                .map_err(workspace_error)?;
             Ok(json!({ "workspaces": workspaces }))
         }
         ToolName::CreateWorkspace => {
@@ -1297,21 +1316,24 @@ async fn execute_workspace_tool(
                     "from cannot be used with reuseExistingBranch.",
                 ));
             }
-            let entry = workspaces::create(
-                &config,
-                &project,
-                CreateWorkspace {
-                    branch,
-                    from,
-                    reuse_existing_branch,
-                    name: optional_string_argument(record, "name")?,
-                    slug: optional_string_argument(record, "slug")?,
-                    path: None,
-                    source: Some(source_root.to_path_buf()),
-                },
-            )
-            .map_err(workspace_error)?;
-            let outcome = workspaces::persist(&mut config, api, entry)
+            let input = CreateWorkspace {
+                branch,
+                from,
+                reuse_existing_branch,
+                name: optional_string_argument(record, "name")?,
+                slug: optional_string_argument(record, "slug")?,
+                path: None,
+                source: Some(source_root.to_path_buf()),
+            };
+            not_cancelled(&cancel)?;
+            let unrecorded = lifecycle.unrecorded.token();
+            let known = config.clone();
+            let entry = workspaces::apart(move || workspaces::create(&known, &project, input))
+                .await
+                .map_err(workspace_error)?;
+            workspaces::record(&mut config, &entry).map_err(workspace_internal_error)?;
+            drop(unrecorded);
+            let outcome = workspaces::register(&mut config, api, entry)
                 .await
                 .map_err(workspace_internal_error)?;
             Ok(json!({
@@ -1322,35 +1344,41 @@ async fn execute_workspace_tool(
         ToolName::AttachWorkspace => {
             let path = optional_string_argument(record, "path")?;
             let branch = optional_string_argument(record, "branch")?;
-            let path = match (path, branch) {
-                (Some(path), None) => {
-                    let path = PathBuf::from(path);
-                    if !path.is_absolute() {
-                        return Err(ExeoraError::new(
-                            ErrorCode::InvalidArguments,
-                            "path must be absolute.",
-                        ));
-                    }
-                    path
+            let path = path.map(PathBuf::from);
+            match (&path, &branch) {
+                (Some(path), None) if !path.is_absolute() => {
+                    return Err(ExeoraError::new(
+                        ErrorCode::InvalidArguments,
+                        "path must be absolute.",
+                    ));
                 }
-                (None, Some(branch)) => workspaces::path_for_branch(&config, &project, &branch)
-                    .map_err(workspace_error)?,
+                (Some(_), None) | (None, Some(_)) => {}
                 _ => {
                     return Err(ExeoraError::new(
                         ErrorCode::InvalidArguments,
                         "Pass exactly one of path or branch.",
                     ));
                 }
-            };
-            let entry = workspaces::attach(
-                &config,
-                &project,
-                &path,
-                optional_string_argument(record, "name")?,
-                optional_string_argument(record, "slug")?,
-            )
+            }
+            let name = optional_string_argument(record, "name")?;
+            let slug = optional_string_argument(record, "slug")?;
+            not_cancelled(&cancel)?;
+            let unrecorded = lifecycle.unrecorded.token();
+            let known = config.clone();
+            let entry = workspaces::apart(move || {
+                let path = match path {
+                    Some(path) => path,
+                    None => {
+                        workspaces::path_for_branch(&known, &project, &branch.unwrap_or_default())?
+                    }
+                };
+                workspaces::attach(&known, &project, &path, name, slug)
+            })
+            .await
             .map_err(workspace_error)?;
-            let outcome = workspaces::persist(&mut config, api, entry)
+            workspaces::record(&mut config, &entry).map_err(workspace_internal_error)?;
+            drop(unrecorded);
+            let outcome = workspaces::register(&mut config, api, entry)
                 .await
                 .map_err(workspace_internal_error)?;
             Ok(json!({
@@ -1360,6 +1388,7 @@ async fn execute_workspace_tool(
         }
         ToolName::DetachWorkspace => {
             let entry = active_workspace(&config, &project.id, workspace_id)?;
+            not_cancelled(&cancel)?;
             let outcome = workspaces::detach(&mut config, api, entry)
                 .await
                 .map_err(workspace_internal_error)?;
@@ -1370,9 +1399,10 @@ async fn execute_workspace_tool(
         }
         ToolName::RemoveWorkspace => {
             let entry = active_workspace(&config, &project.id, workspace_id)?;
-            let outcome = workspaces::remove(
+            not_cancelled(&cancel)?;
+            let unrecorded = lifecycle.unrecorded.token();
+            let removed = workspaces::remove_checkout(
                 &mut config,
-                api,
                 &project,
                 entry,
                 record
@@ -1383,9 +1413,14 @@ async fn execute_workspace_tool(
                     .get("deleteBranch")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                stop_checkout,
             )
             .await
             .map_err(workspace_error)?;
+            drop(unrecorded);
+            let outcome = workspaces::unregister(&mut config, api, &project, removed)
+                .await
+                .map_err(workspace_error)?;
             Ok(json!({
                 "workspace": PublicWorkspace::from(&outcome.entry),
                 "outcome": outcome.outcome,
@@ -1397,6 +1432,18 @@ async fn execute_workspace_tool(
             "The workspace tool dispatcher received a different tool.",
         )),
     }
+}
+
+/// Asked again once a call has its turn. The wait is as long as another
+/// call's git, and a call nobody waits for any more must not start then.
+fn not_cancelled(cancel: &CancellationToken) -> Result<(), ExeoraError> {
+    if cancel.is_cancelled() {
+        return Err(ExeoraError::new(
+            ErrorCode::Cancelled,
+            "The call was cancelled before it started.",
+        ));
+    }
+    Ok(())
 }
 
 fn active_workspace(
@@ -1466,6 +1513,20 @@ fn workspace_error(error: anyhow::Error) -> ExeoraError {
 
 fn workspace_internal_error(error: anyhow::Error) -> ExeoraError {
     ExeoraError::new(ErrorCode::InternalError, error.to_string())
+}
+
+/// Ends everything that runs in a checkout.
+async fn stop_root(
+    in_flight: &InFlight,
+    engine: &ToolEngine,
+    workspace: &WorkspaceEngine,
+    mcp: &McpManager,
+    root: &Path,
+) {
+    cancel_root(in_flight, root).await;
+    engine.kill_root(root).await;
+    workspace.kill_root(root).await;
+    mcp.kill_root(root).await;
 }
 
 async fn cancel_root(in_flight: &InFlight, root: &Path) {
@@ -1556,7 +1617,7 @@ async fn spawn_workspace_call(
     chatgpt: Arc<ChatgptService>,
     api: crate::api::ApiClient,
     workspace: Arc<WorkspaceEngine>,
-    lifecycle_lock: LifecycleLock,
+    lifecycle: Lifecycle,
     in_flight: InFlight,
     outgoing: mpsc::UnboundedSender<Value>,
     json_output: bool,
@@ -1633,7 +1694,7 @@ async fn spawn_workspace_call(
             started,
             config_path,
             api,
-            lifecycle_lock,
+            lifecycle,
             in_flight,
             outgoing,
             json_output,
@@ -1671,8 +1732,8 @@ async fn spawn_workspace_call(
     let create_workspace = action.get("action").and_then(Value::as_str) == Some("workspace_create");
     tokio::spawn(async move {
         let result = if create_workspace {
-            let _guard = lifecycle_lock.lock().await;
             create_and_connect_workspace(
+                &lifecycle,
                 &config_path,
                 &api,
                 &target.project.id,
@@ -1739,7 +1800,7 @@ async fn spawn_project_prepare(
     started: u64,
     config_path: PathBuf,
     api: ApiClient,
-    lifecycle_lock: LifecycleLock,
+    lifecycle: Lifecycle,
     in_flight: InFlight,
     outgoing: mpsc::UnboundedSender<Value>,
     json_output: bool,
@@ -1766,7 +1827,7 @@ async fn spawn_project_prepare(
             &config_path,
             &api,
             &project_id,
-            Some(lifecycle_lock),
+            Some(lifecycle.turn),
         ) {
             Ok(context) => prepare_project(context, &project_id, repository, cancel)
                 .await
@@ -1791,7 +1852,9 @@ async fn spawn_project_prepare(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn create_and_connect_workspace(
+    lifecycle: &Lifecycle,
     config_path: &std::path::Path,
     api: &crate::api::ApiClient,
     project_id: &str,
@@ -1807,6 +1870,7 @@ async fn create_and_connect_workspace(
         .ok_or_else(|| {
             ExeoraError::new(ErrorCode::InvalidArguments, "A branch name is required.")
         })?;
+    let _turn = lifecycle.turn.lock().await;
     let mut config = ConfigStore::load_from(config_path.to_path_buf()).map_err(|_| {
         ExeoraError::new(
             ErrorCode::InternalError,
@@ -1819,40 +1883,44 @@ async fn create_and_connect_workspace(
             "This machine does not serve that project. Run `exeora project add` there.",
         )
     })?;
-    let entry = crate::workspaces::create(
-        &config,
-        &project,
-        crate::workspaces::CreateWorkspace {
-            branch: branch.to_owned(),
-            from: action
-                .get("from")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            reuse_existing_branch: action
-                .get("reuseExistingBranch")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            name: action
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            slug: action
-                .get("slug")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            path: None,
-            source: Some(source_root.to_path_buf()),
-        },
-    )
-    .map_err(|error| ExeoraError::new(ErrorCode::InvalidArguments, error.to_string()))?;
-    let outcome = crate::workspaces::persist(&mut config, api, entry)
+    not_cancelled(&cancel)?;
+    let unrecorded = lifecycle.unrecorded.token();
+    let input = crate::workspaces::CreateWorkspace {
+        branch: branch.to_owned(),
+        from: action
+            .get("from")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        reuse_existing_branch: action
+            .get("reuseExistingBranch")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        name: action
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        slug: action
+            .get("slug")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        path: None,
+        source: Some(source_root.to_path_buf()),
+    };
+    let known = config.clone();
+    let entry = workspaces::apart(move || workspaces::create(&known, &project, input))
         .await
-        .map_err(|error| {
-            ExeoraError::new(
-                ErrorCode::InternalError,
-                format!("Could not save the created workspace: {error}"),
-            )
-        })?;
+        .map_err(|error| ExeoraError::new(ErrorCode::InvalidArguments, error.to_string()))?;
+    let unsaved = |error: anyhow::Error| {
+        ExeoraError::new(
+            ErrorCode::InternalError,
+            format!("Could not save the created workspace: {error}"),
+        )
+    };
+    workspaces::record(&mut config, &entry).map_err(unsaved)?;
+    drop(unrecorded);
+    let outcome = workspaces::register(&mut config, api, entry)
+        .await
+        .map_err(unsaved)?;
     let entry = outcome.entry;
     let status = workspace
         .execute(source_root, json!({ "action": "status" }), cancel)
@@ -2279,7 +2347,7 @@ fn is_outdated(current: &str, latest: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        HeldTerminals, MAX_SOCKET_MESSAGE_BYTES, announced_features, announced_projects,
+        HeldTerminals, Lifecycle, MAX_SOCKET_MESSAGE_BYTES, announced_features, announced_projects,
         awake_event, execute_workspace_tool, handshake_rejection, is_work_frame,
         reconcile_projects, relay_websocket_config, resolve_target, result_frame,
         route_terminal_message, spawn_workspace_call, validate_gateway_url, waits_for_scripts,
@@ -2325,7 +2393,7 @@ mod tests {
             chatgpt,
             gateway.api().await,
             Arc::new(WorkspaceEngine::new()),
-            Arc::new(Mutex::new(())),
+            Lifecycle::default(),
             Arc::new(Mutex::new(HashMap::new())),
             outgoing,
             true,
@@ -2629,7 +2697,7 @@ done
                 Arc::new(ToolEngine::new().unwrap()),
                 Arc::new(WorkspaceEngine::new()),
                 Arc::new(McpManager::load(&self.config_path, &[])),
-                Arc::new(Mutex::new(())),
+                Lifecycle::default(),
                 Arc::new(Mutex::new(HashMap::new())),
                 self.outgoing.clone(),
                 true,
@@ -2735,7 +2803,7 @@ done
             Arc::new(ToolEngine::new().unwrap()),
             Arc::new(WorkspaceEngine::new()),
             Arc::new(McpManager::load(&served.config_path, &[])),
-            Arc::new(Mutex::new(())),
+            Lifecycle::default(),
             in_flight.clone(),
             served.outgoing.clone(),
             true,
@@ -3016,7 +3084,7 @@ done
             chatgpt,
             gateway.api().await,
             Arc::new(WorkspaceEngine::new()),
-            Arc::new(Mutex::new(())),
+            Lifecycle::default(),
             Arc::new(Mutex::new(HashMap::new())),
             outgoing,
             true,
@@ -3077,19 +3145,20 @@ done
         .await;
         let api = gateway.api().await;
         let engine = ToolEngine::new().unwrap();
-        let lock = Arc::new(Mutex::new(()));
+        let lifecycle = Lifecycle::default();
 
         let listed = execute_workspace_tool(
             &config_path,
             &api,
             &engine,
-            &lock,
+            &lifecycle,
             &project,
             &project.root,
             None,
             ToolName::ListGitWorkspaces,
             json!({ "where": "laptop" }),
             CancellationToken::new(),
+            async {},
         )
         .await
         .unwrap();
@@ -3099,13 +3168,14 @@ done
             &config_path,
             &api,
             &engine,
-            &lock,
+            &lifecycle,
             &project,
             &project.root,
             None,
             ToolName::CreateWorkspace,
             json!({ "branch": "feature", "where": "laptop" }),
             CancellationToken::new(),
+            async {},
         )
         .await
         .unwrap();
@@ -3121,6 +3191,406 @@ done
         let resolved =
             resolve_target(&config_path, "prj_1", Some(id), Some("feature-laptop")).unwrap();
         assert!(resolved.root.join("tracked.txt").is_file());
+    }
+
+    /// A machine whose git stops half way until the test lets it go on, with
+    /// what the calls of one process share.
+    #[cfg(unix)]
+    struct SlowGit {
+        directory: tempfile::TempDir,
+        config_path: std::path::PathBuf,
+        gateway: Gateway,
+        api: crate::api::ApiClient,
+        chatgpt: Arc<crate::chatgpt::ChatgptService>,
+        engine: Arc<ToolEngine>,
+        workspace: Arc<WorkspaceEngine>,
+        mcp: Arc<McpManager>,
+        lifecycle: Lifecycle,
+        in_flight: InFlight,
+        outgoing: mpsc::UnboundedSender<Value>,
+        results: mpsc::UnboundedReceiver<Value>,
+    }
+
+    #[cfg(unix)]
+    impl SlowGit {
+        async fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+
+            let directory = tempdir().unwrap();
+            let repository = directory.path().join("repository");
+            fs::create_dir(&repository).unwrap();
+            git(&repository, &["init", "--quiet"]);
+            git(&repository, &["config", "user.email", "test@example.com"]);
+            git(&repository, &["config", "user.name", "Exeora Test"]);
+            git(&repository, &["config", "core.hooksPath", ".git/hooks"]);
+            fs::write(repository.join("tracked.txt"), "main\n").unwrap();
+            git(&repository, &["add", "tracked.txt"]);
+            git(&repository, &["commit", "--quiet", "-m", "initial"]);
+            // Gives up after a while, so a thread that waits for git instead
+            // of letting it go on fails the test rather than hanging it.
+            let wait = directory.path().join("wait.sh");
+            let at = directory.path().display();
+            fs::write(
+                &wait,
+                format!(
+                    "#!/bin/sh\ntouch '{at}/waiting'\nfor _ in $(seq 100); do\n  [ -e '{at}/go' ] && exit 0\n  sleep 0.05\ndone\ntouch '{at}/gave-up'\n"
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&wait, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::create_dir_all(repository.join(".git/hooks")).unwrap();
+            std::os::unix::fs::symlink(&wait, repository.join(".git/hooks/post-checkout")).unwrap();
+            let other = directory.path().join("other");
+            fs::create_dir(&other).unwrap();
+            fs::write(other.join("notes.txt"), "hello\n").unwrap();
+
+            let config_path = directory.path().join("config.json");
+            let mut config = ConfigStore::load_from(config_path.clone()).unwrap();
+            config.data_mut().workspace_root = Some(directory.path().join("workspaces"));
+            for (id, slug, root) in [
+                ("prj_1", "repository", &repository),
+                ("prj_2", "other", &other),
+            ] {
+                config.upsert_project(ProjectEntry::directory(
+                    id.to_owned(),
+                    slug.to_owned(),
+                    slug.to_owned(),
+                    fs::canonicalize(root).unwrap(),
+                ));
+            }
+            config.save().unwrap();
+            let gateway = Gateway::start(|method, path, body| {
+                if method == "DELETE" {
+                    return (200, json!({ "removed": true }));
+                }
+                (
+                    200,
+                    json!({
+                        "id": path.rsplit('/').next().unwrap_or_default(),
+                        "projectId": "prj_1",
+                        "slug": body["slug"],
+                        "name": body["name"],
+                        "branch": body["branch"],
+                        "localPath": body["localPath"],
+                        "managed": true,
+                        "createdAt": 1,
+                        "updatedAt": 1,
+                    }),
+                )
+            })
+            .await;
+            let (outgoing, results) = mpsc::unbounded_channel();
+            Self {
+                api: gateway.api().await,
+                gateway,
+                chatgpt: crate::chatgpt::ChatgptService::new(&config_path, true).unwrap(),
+                engine: Arc::new(ToolEngine::new().unwrap()),
+                workspace: Arc::new(WorkspaceEngine::new()),
+                mcp: Arc::new(McpManager::load(&config_path, &[])),
+                lifecycle: Lifecycle::default(),
+                in_flight: Arc::new(Mutex::new(HashMap::new())),
+                outgoing,
+                results,
+                config_path,
+                directory,
+            }
+        }
+
+        async fn tool(&self, id: &str, project: &str, tool: &str, arguments: Value) {
+            self.tool_in(id, project, None, tool, arguments).await;
+        }
+
+        async fn tool_in(
+            &self,
+            id: &str,
+            project: &str,
+            workspace_id: Option<&str>,
+            tool: &str,
+            arguments: Value,
+        ) {
+            spawn_tool_call(
+                json!({
+                    "type": "tool.call",
+                    "requestId": id,
+                    "projectId": project,
+                    "workspaceId": workspace_id,
+                    "tool": tool,
+                    "arguments": arguments,
+                }),
+                self.config_path.clone(),
+                self.api.clone(),
+                self.engine.clone(),
+                self.workspace.clone(),
+                self.mcp.clone(),
+                self.lifecycle.clone(),
+                self.in_flight.clone(),
+                self.outgoing.clone(),
+                true,
+                false,
+                None,
+            )
+            .await;
+        }
+
+        async fn dashboard(&self, id: &str, action: Value) {
+            spawn_workspace_call(
+                json!({
+                    "type": "workspace.call",
+                    "requestId": id,
+                    "projectId": "prj_1",
+                    "action": action,
+                }),
+                self.config_path.clone(),
+                self.chatgpt.clone(),
+                self.api.clone(),
+                self.workspace.clone(),
+                self.lifecycle.clone(),
+                self.in_flight.clone(),
+                self.outgoing.clone(),
+                true,
+                false,
+            )
+            .await;
+        }
+
+        async fn until_git_waits(&self) {
+            let waiting = self.directory.path().join("waiting");
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while !waiting.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("git reaches the script");
+        }
+
+        fn let_git_go_on(&self) {
+            fs::write(self.directory.path().join("go"), "").unwrap();
+        }
+
+        /// The next answer, and whether git was still waiting when it came.
+        async fn answer(&mut self) -> (Value, bool) {
+            let answer = tokio::time::timeout(Duration::from_secs(20), self.results.recv())
+                .await
+                .expect("an answer in time")
+                .expect("an answer");
+            let at = self.directory.path();
+            let waiting = at.join("waiting").exists()
+                && !at.join("go").exists()
+                && !at.join("gave-up").exists();
+            (answer, waiting)
+        }
+
+        fn workspaces(&self) -> Vec<WorkspaceEntry> {
+            ConfigStore::load_from(self.config_path.clone())
+                .unwrap()
+                .data()
+                .workspaces
+                .clone()
+        }
+
+        fn checkouts(&self) -> Vec<String> {
+            let Ok(entries) = fs::read_dir(self.directory.path().join("workspaces/repository"))
+            else {
+                return Vec::new();
+            };
+            let mut names: Vec<_> = entries
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn other_calls_are_answered_while_a_workspace_is_being_made() {
+        for dashboard in [false, true] {
+            let mut machine = SlowGit::new().await;
+            if dashboard {
+                let action = json!({ "action": "workspace_create", "branch": "slow" });
+                machine.dashboard("req_create", action).await;
+            } else {
+                let branch = json!({ "branch": "slow" });
+                machine
+                    .tool("req_create", "prj_1", "create_workspace", branch)
+                    .await;
+            }
+            machine.until_git_waits().await;
+
+            let path = json!({ "path": "notes.txt" });
+            machine.tool("req_read", "prj_2", "read_file", path).await;
+            let (read, waiting) = machine.answer().await;
+            assert_eq!(read["requestId"], "req_read");
+            assert_eq!(read["result"]["ok"], true, "{read}");
+            assert!(waiting, "the read waited for git");
+
+            machine.let_git_go_on();
+            let (created, _) = machine.answer().await;
+            assert_eq!(created["requestId"], "req_create");
+            assert_eq!(created["result"]["ok"], true, "{created}");
+            assert_eq!(created["result"]["value"]["workspace"]["slug"], "slow");
+            assert_eq!(
+                machine.workspaces()[0].sync_state,
+                WorkspaceSyncState::Active
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_workspace_being_removed_takes_no_calls_and_keeps_nothing_running() {
+        let mut machine = SlowGit::new().await;
+        machine.let_git_go_on();
+        let branch = json!({ "branch": "old" });
+        machine
+            .tool("req_create", "prj_1", "create_workspace", branch)
+            .await;
+        machine.answer().await;
+        let id = machine.workspaces()[0].id.clone();
+
+        // What `git status` asks for changed files is the script that waits.
+        for name in ["go", "waiting"] {
+            fs::remove_file(machine.directory.path().join(name)).unwrap();
+        }
+        let script = machine.directory.path().join("wait.sh");
+        git(
+            &machine.directory.path().join("repository"),
+            &["config", "core.fsmonitor", &script.display().to_string()],
+        );
+        let force = json!({ "force": true });
+        machine
+            .tool_in("req_remove", "prj_1", Some(&id), "remove_workspace", force)
+            .await;
+        machine.until_git_waits().await;
+
+        // Started after the removal stopped what ran there, before the config
+        // says that the workspace is on its way out.
+        let sleep = json!({ "command": "sleep 60" });
+        machine
+            .tool_in("req_start", "prj_1", Some(&id), "start_command", sleep)
+            .await;
+        let (started, waiting) = machine.answer().await;
+        assert_eq!(started["requestId"], "req_start");
+        assert_eq!(started["result"]["ok"], true, "{started}");
+        assert!(waiting, "the command waited for git");
+
+        machine.let_git_go_on();
+        let (removed, _) = machine.answer().await;
+        assert_eq!(removed["requestId"], "req_remove");
+        assert_eq!(
+            removed["result"]["value"]["outcome"], "removed",
+            "{removed}"
+        );
+        assert!(machine.workspaces().is_empty());
+        assert!(machine.checkouts().is_empty());
+        assert_eq!(machine.gateway.received().len(), 2);
+        let process = started["result"]["value"]["processId"].clone();
+        let output = json!({ "processId": process });
+        machine
+            .tool("req_output", "prj_1", "get_command_output", output)
+            .await;
+        let (output, _) = machine.answer().await;
+        assert_eq!(output["result"]["ok"], false, "{output}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_call_cancelled_while_it_waits_for_its_turn_never_starts() {
+        for dashboard in [false, true] {
+            let mut machine = SlowGit::new().await;
+            let branch = json!({ "branch": "first" });
+            machine
+                .tool("req_first", "prj_1", "create_workspace", branch)
+                .await;
+            machine.until_git_waits().await;
+            if dashboard {
+                let action = json!({ "action": "workspace_create", "branch": "second" });
+                machine.dashboard("req_second", action).await;
+            } else {
+                let branch = json!({ "branch": "second" });
+                machine
+                    .tool("req_second", "prj_1", "create_workspace", branch)
+                    .await;
+            }
+            // Long enough for it to be in the queue.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            for call in machine.in_flight.lock().await.values() {
+                call.cancel.cancel();
+            }
+
+            machine.let_git_go_on();
+            // The one that had started ends the way it would have.
+            let (first, _) = machine.answer().await;
+            assert_eq!(first["requestId"], "req_first");
+            assert_eq!(first["result"]["ok"], true, "{first}");
+            let (second, _) = machine.answer().await;
+            assert_eq!(second["requestId"], "req_second");
+            assert_eq!(second["result"]["error"]["code"], "CANCELLED", "{second}");
+            assert_eq!(machine.checkouts(), ["first"]);
+            assert_eq!(machine.workspaces().len(), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_second_workspace_for_the_same_branch_waits_and_is_refused() {
+        let mut machine = SlowGit::new().await;
+        let branch = json!({ "branch": "same" });
+        machine
+            .tool("req_first", "prj_1", "create_workspace", branch.clone())
+            .await;
+        machine.until_git_waits().await;
+        // A connection that ends forgets its calls; the next one asks again.
+        super::cancel_all(&machine.in_flight).await;
+        machine
+            .tool("req_again", "prj_1", "create_workspace", branch)
+            .await;
+        machine.let_git_go_on();
+
+        let (first, _) = machine.answer().await;
+        assert_eq!(first["requestId"], "req_first");
+        assert_eq!(first["result"]["ok"], true, "{first}");
+        let (again, _) = machine.answer().await;
+        assert_eq!(
+            again["result"]["error"]["message"],
+            "Workspace same is already connected to repository."
+        );
+        assert_eq!(machine.checkouts(), ["same"]);
+        assert_eq!(machine.workspaces().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_process_does_not_end_before_a_checkout_is_written_down() {
+        let machine = SlowGit::new().await;
+        for branch in ["first", "second"] {
+            machine
+                .tool(
+                    branch,
+                    "prj_1",
+                    "create_workspace",
+                    json!({ "branch": branch }),
+                )
+                .await;
+            machine.until_git_waits().await;
+        }
+
+        let settled = machine.lifecycle.settle(&machine.in_flight);
+        tokio::pin!(settled);
+        tokio::time::timeout(Duration::from_millis(200), &mut settled)
+            .await
+            .expect_err("git is still at work");
+        assert!(machine.workspaces().is_empty());
+
+        machine.let_git_go_on();
+        tokio::time::timeout(Duration::from_secs(20), settled)
+            .await
+            .expect("settled");
+        // Written down, and the one behind it was never started.
+        assert_eq!(machine.workspaces().len(), 1);
+        assert_eq!(machine.workspaces()[0].slug, "first");
+        assert_eq!(machine.checkouts(), ["first"]);
     }
 
     #[test]

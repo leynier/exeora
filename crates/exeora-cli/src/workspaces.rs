@@ -114,6 +114,20 @@ pub fn resolve_project(config: &ConfigStore, selector: Option<&str>) -> Result<P
     })
 }
 
+/// Waits for git on a thread of its own, for a caller whose thread has other
+/// calls to answer meanwhile: a checkout takes as long as the repository is
+/// large, and as long as its hooks want.
+///
+/// Work that has started cannot be stopped, only waited for. Whoever gives up
+/// on it has to keep others from starting until it is over.
+pub async fn apart<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .context("Could not wait for git")?
+}
+
 pub fn create(
     config: &ConfigStore,
     project: &ProjectEntry,
@@ -258,10 +272,24 @@ pub fn path_for_branch(
 pub async fn persist(
     config: &mut ConfigStore,
     api: &ApiClient,
+    entry: WorkspaceEntry,
+) -> Result<WorkspaceOutcome> {
+    record(config, &entry)?;
+    register(config, api, entry).await
+}
+
+/// Writes down a workspace the gateway has not heard of yet.
+pub fn record(config: &mut ConfigStore, entry: &WorkspaceEntry) -> Result<()> {
+    config.upsert_workspace(entry.clone());
+    config.save()
+}
+
+/// Tells the gateway about a workspace that is written down.
+pub async fn register(
+    config: &mut ConfigStore,
+    api: &ApiClient,
     mut entry: WorkspaceEntry,
 ) -> Result<WorkspaceOutcome> {
-    config.upsert_workspace(entry.clone());
-    config.save()?;
     let device_id = config.data().device_id.clone();
     let mut problem = None;
     let outcome = match api
@@ -349,11 +377,34 @@ pub async fn remove(
     config: &mut ConfigStore,
     api: &ApiClient,
     project: &ProjectEntry,
-    mut entry: WorkspaceEntry,
+    entry: WorkspaceEntry,
     force: bool,
     delete_branch_after: bool,
 ) -> Result<RemoveOutcome> {
-    if is_dirty(&entry)? && !force {
+    let removed =
+        remove_checkout(config, project, entry, force, delete_branch_after, async {}).await?;
+    unregister(config, api, project, removed).await
+}
+
+/// A workspace whose checkout is gone and that the gateway still knows.
+pub struct RemovedCheckout {
+    entry: WorkspaceEntry,
+    /// The branch to delete once the gateway has been told.
+    branch: Option<String>,
+}
+
+/// Takes the checkout away and writes down that it is gone. `leaving` runs in
+/// between, once no new call can be sent to the workspace.
+pub async fn remove_checkout(
+    config: &mut ConfigStore,
+    project: &ProjectEntry,
+    mut entry: WorkspaceEntry,
+    force: bool,
+    delete_branch_after: bool,
+    leaving: impl Future<Output = ()>,
+) -> Result<RemovedCheckout> {
+    let checked = entry.clone();
+    if apart(move || is_dirty(&checked)).await? && !force {
         bail!(
             "{} has uncommitted changes. Pass force: true to remove it anyway.",
             entry.slug
@@ -372,7 +423,9 @@ pub async fn remove(
     entry.sync_state = WorkspaceSyncState::Removing;
     config.upsert_workspace(entry.clone());
     config.save()?;
-    if let Err(error) = remove_git_worktree(project, &entry, force) {
+    leaving.await;
+    let (from, removing) = (project.clone(), entry.clone());
+    if let Err(error) = apart(move || remove_git_worktree(&from, &removing, force)).await {
         entry.sync_state = WorkspaceSyncState::Active;
         config.upsert_workspace(entry);
         config.save()?;
@@ -381,6 +434,18 @@ pub async fn remove(
     entry.sync_state = WorkspaceSyncState::PendingDelete;
     config.upsert_workspace(entry.clone());
     config.save()?;
+    Ok(RemovedCheckout { entry, branch })
+}
+
+/// Tells the gateway that a workspace is gone, then deletes its branch when
+/// that was asked for.
+pub async fn unregister(
+    config: &mut ConfigStore,
+    api: &ApiClient,
+    project: &ProjectEntry,
+    removed: RemovedCheckout,
+) -> Result<RemoveOutcome> {
+    let RemovedCheckout { entry, branch } = removed;
     let remote_removed = api
         .remove_workspace(&entry.project_id, &entry.id)
         .await
@@ -391,7 +456,8 @@ pub async fn remove(
     }
     let branch_deleted = match branch {
         Some(branch) => {
-            delete_branch(project, &branch)?;
+            let project = project.clone();
+            apart(move || delete_branch(&project, &branch)).await?;
             true
         }
         None => false,
