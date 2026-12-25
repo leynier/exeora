@@ -1,6 +1,6 @@
 import { expect, type Page, test } from "@playwright/test";
 import { openWorkspace, signedIn } from "./dashboard-mock.js";
-import { mockWorkspaceV2, project } from "./workspace-v2-mock.js";
+import { mockWorkspaceV2, project, workspace } from "./workspace-v2-mock.js";
 
 /**
  * Unsaved edits kept across tab switches keep the version they started
@@ -203,4 +203,58 @@ test("discarding a conflicted edit returns to the machine's version for good", a
   await expect(banner).toBeHidden();
   await expect(editor).not.toContainText("// mine");
   expect(machine.writes).toEqual([]);
+});
+
+test("an edit stays with its working copy when another one shows the same file", async ({
+  page,
+}) => {
+  await signedIn(page);
+  await mockWorkspaceV2(page);
+  await page.route("**/api/projects/*/workspace/reads*", async (route) => {
+    const body = route.request().postDataJSON() as { action: string; path?: string };
+    if (body.action !== "file_read" || body.path !== "src/main.ts") return route.fallback();
+    const asked = new URL(route.request().url()).searchParams.get("workspace");
+    const copy = asked === workspace.id ? "feature" : "root";
+    const content = `// the ${copy} copy\n`;
+    await route.fulfill({
+      json: {
+        kind: "file",
+        path: "src/main.ts",
+        content,
+        encoding: "text",
+        token: copy,
+        size: content.length,
+        truncated: false,
+        binary: false,
+        mime: null,
+      },
+    });
+  });
+  const root = "Workspace main · default branch · Laptop";
+  const feature = "feature/trees · Laptop";
+  await openWorkspace(
+    page,
+    `/dashboard/workspace?project=${project.id}&view=explorer&detail=file:src/main.ts`,
+  );
+  const editor = page.locator(".cm-content");
+  await expect(editor).toContainText("the root copy");
+  await editor.click();
+  await page.keyboard.press("Control+End");
+  await page.keyboard.type("// mine");
+
+  await page.getByRole("button", { name: root }).click();
+  await page.getByRole("option", { name: feature }).click();
+  const files = page.getByRole("tree", { name: "Files" });
+  await files.getByRole("treeitem", { name: "src" }).click();
+  await files.getByRole("treeitem", { name: "main.ts" }).click();
+  await expect(editor).toContainText("the feature copy");
+  await expect(editor).not.toContainText("// mine");
+
+  // Both copies are cached now, so nothing is loaded on the way back.
+  await page.getByRole("button", { name: `Workspace ${feature}` }).click();
+  await page.getByRole("option", { name: /main · default branch/ }).click();
+  await expect(editor).toContainText("the root copy");
+  await expect(editor).toContainText("// mine");
+  await expect(page.getByText("Unsaved changes")).toBeVisible();
+  await expect(page.getByText("The file changed on the machine.")).toHaveCount(0);
 });
