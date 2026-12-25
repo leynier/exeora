@@ -315,6 +315,7 @@ test("lets ChatGPT move its Workspace only once its own sign-in is paired, until
   page,
 }) => {
   const { frame, gateway, pairings } = await openRelayedDashboard(page, paired(page));
+  const origin = new URL(page.url()).origin;
   // Signed out, ChatGPT controls nothing here and nothing is asked for.
   await expect(
     frame.getByRole("heading", { name: "Sign in to the Exeora Dashboard" }),
