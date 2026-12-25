@@ -185,7 +185,7 @@ function InsideCard({
   );
 }
 
-function BackIcon() {
+export function BackIcon() {
   return (
     <svg
       viewBox="0 0 24 24"

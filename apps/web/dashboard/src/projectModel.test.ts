@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CloudInstance, Machine } from "./api-projects.js";
-import type { Project, ProjectLocation, Workspace } from "./api-types.js";
+import type { Project } from "./api-types.js";
 import {
   defaultBranchOf,
   groupByLocation,
@@ -13,23 +13,7 @@ import {
   workspaceLabel,
   workspaceOptions,
 } from "./projectModel.js";
-
-const location = (patch: Partial<ProjectLocation>): ProjectLocation => ({
-  id: "loc_laptop",
-  kind: "local",
-  deviceId: "dev_laptop",
-  name: "laptop",
-  slug: "laptop",
-  localPath: "/work/widgets",
-  status: "ready",
-  error: null,
-  errorCode: null,
-  default: true,
-  online: true,
-  state: "online",
-  createdAt: 1,
-  ...patch,
-});
+import { location, workspace } from "./test-fixtures.js";
 
 const laptop = location({});
 const desktop = location({
@@ -73,22 +57,6 @@ const project = (patch: Partial<Project> = {}): Project => ({
     hasCredential: false,
   },
   github: null,
-  ...patch,
-});
-
-const workspace = (patch: Partial<Workspace>): Workspace => ({
-  id: "wsp_login",
-  projectId: "prj_widgets",
-  slug: "fix-login",
-  name: "fix/login",
-  branch: "fix/login",
-  localPath: "/work/widgets/.worktrees/fix-login",
-  managed: true,
-  deviceId: "dev_laptop",
-  cloud: false,
-  machine: "laptop",
-  createdAt: 1,
-  updatedAt: 1,
   ...patch,
 });
 

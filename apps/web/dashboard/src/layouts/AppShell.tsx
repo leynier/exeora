@@ -22,7 +22,7 @@ import {
   sectionTitle,
   shellLinks,
 } from "./nav.js";
-import { Sidebar } from "./Sidebar.js";
+import { BackIcon, Sidebar } from "./Sidebar.js";
 import {
   persistCollapsed,
   persistSidebarWidth,
@@ -225,23 +225,6 @@ function DetailTrail({
         </li>
       </ol>
     </nav>
-  );
-}
-
-function BackIcon() {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      className="size-4"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.75"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M15 6l-6 6 6 6" />
-    </svg>
   );
 }
 

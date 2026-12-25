@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
-import type { AccountClient, Project } from "./api.js";
+import type { Project } from "./api.js";
 import type { Machine } from "./api-projects.js";
 import { attentionItems, olderThan } from "./attention.js";
+import { client } from "./test-fixtures.js";
 
 const project = {
   id: "prj_widgets",
@@ -28,19 +29,6 @@ const failed = {
   error: "The machine could not be set up.",
 } as unknown as Machine;
 
-const client = (patch: Partial<AccountClient>): AccountClient => ({
-  clientId: "client_a",
-  clientName: "ChatGPT",
-  clientUri: null,
-  mcpName: null,
-  mcpVersion: null,
-  authorizedAt: 1,
-  lastUsedAt: null,
-  allProjects: false,
-  projects: [],
-  ...patch,
-});
-
 describe("attentionItems", () => {
   it("says nothing when nothing is wrong", () => {
     expect(attentionItems({ projects: [], machines: [], accountClients: [] })).toEqual([]);
@@ -51,8 +39,8 @@ describe("attentionItems", () => {
       projects: [project],
       machines: [failed, { ...failed, deviceId: "dev_ok", state: "online" } as Machine],
       accountClients: [
-        client({}),
-        client({ clientId: "client_all", allProjects: true }),
+        client({ clientId: "client_a", projects: [] }),
+        client({ clientId: "client_all", allProjects: true, projects: [] }),
         client({
           clientId: "client_some",
           projects: [{ id: "pcl_1", projectId: "prj_widgets", revokedAt: null }],

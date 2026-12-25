@@ -1,12 +1,13 @@
 import { QueryCache, QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { MemoryRouter, Navigate, Route, Routes, useLocation } from "react-router";
+import { lazy, Suspense, useCallback, useState } from "react";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { Unauthorized } from "../api.js";
 import { AnnotationsProvider } from "../components/comments/annotations.js";
 import { GlobalTerminals, TerminalsProvider } from "../components/Terminals.js";
 import { ToastProvider } from "../components/toast.js";
 import { useMe } from "../queries.js";
 import type { Bridge } from "./bridge.js";
+import { ElsewhereInDashboard } from "./ElsewhereInDashboard.js";
 
 // Keep the panel entry point small enough to paint its shell while the
 // workspace editor, source-control renderer and terminal code load. The
@@ -144,20 +145,4 @@ function Header({ bridge, open }: { bridge: Bridge; open: (path: string) => void
       </div>
     </header>
   );
-}
-
-/** Opens the dashboard where a link pointed, then comes back. */
-function ElsewhereInDashboard({ open }: { open: (path: string) => void }) {
-  const location = useLocation();
-  const target = `${location.pathname}${location.search}`;
-  // Once per target: StrictMode runs effects twice in development.
-  const opened = useRef<string | null>(null);
-
-  useEffect(() => {
-    if (opened.current === target) return;
-    opened.current = target;
-    open(target);
-  }, [target, open]);
-
-  return <Navigate to="/workspace" replace />;
 }

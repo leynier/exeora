@@ -28,7 +28,6 @@ import { actionMenu, type MenuCommand } from "./actionMenu.js";
 import { Changes, inChunks } from "./Changes.js";
 import { CommitBox } from "./CommitBox.js";
 import { History } from "./History.js";
-import type { PrimaryActionId } from "./primaryAction.js";
 import { SourceControlToolbar } from "./SourceControlToolbar.js";
 import { StashList } from "./StashList.js";
 
@@ -145,19 +144,6 @@ export function SourceControl({
   const sync = (): WorkspaceAction[] =>
     v2 ? [{ action: "sync" }] : [{ action: "pull" }, { action: "push" }];
 
-  const onPrimary = (id: PrimaryActionId) => {
-    const commands: Record<PrimaryActionId, () => void> = {
-      commit: () => void commit(),
-      fetch: () => void run({ action: "fetch", all: true }),
-      publish: () => void run(publish()),
-      sync: () => void run(sync()),
-      pull: () => void run({ action: "pull" }),
-      push: () => void run({ action: "push" }),
-      stage_all: () => void run(inChunks("stage", changes)),
-    };
-    commands[id]();
-  };
-
   const onCommand = (command: MenuCommand) => {
     switch (command) {
       case "commit":
@@ -265,7 +251,7 @@ export function SourceControl({
             { messageReady, v2, pending, ...(ship !== undefined ? { ship } : {}) },
             onCommand,
           )}
-          onPrimary={onPrimary}
+          onPrimary={onCommand}
           assist={
             <CommitAssist
               target={target}

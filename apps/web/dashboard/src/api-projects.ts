@@ -1,3 +1,4 @@
+import type { CloudHookRun } from "@exeora/protocol";
 import { request } from "./api.js";
 import type { CloudHook, ProjectLocation, State } from "./api-types.js";
 
@@ -42,23 +43,7 @@ export interface LocalMachine extends MachineBase {
 }
 
 /** One run of a script inside an instance, as the instance reported it. */
-export interface HookRun {
-  runId: string;
-  /** `skipped` is a hook with no script to run, which is nothing to worry about. */
-  status: "running" | "ok" | "failed" | "timed_out" | "skipped";
-  /** The project's page, the file in the repository, or `none` when there is no script. */
-  source: "dashboard" | "repository" | "none";
-  /** Why it ran: set up, a changed script, a person asking, or a resume from sleep. */
-  trigger: "setup" | "changed" | "manual" | "cold" | "warm";
-  scriptSha256: string | null;
-  exitCode: number | null;
-  startedAt: number;
-  finishedAt: number | null;
-  /** The end of what the script printed. Only there for a run that failed or ran out of time. */
-  output?: string;
-  /** Whether the script printed more than was kept. */
-  truncated: boolean;
-}
+export type HookRun = CloudHookRun;
 
 /** What became of each script on one instance. Null is a hook that never ran there. */
 export type InstanceHooks = {

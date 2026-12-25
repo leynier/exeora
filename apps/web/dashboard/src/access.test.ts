@@ -1,19 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { chosenListClients, connectedAccountClients, resolveAccess } from "./access.js";
-import type { AccountClient } from "./api.js";
-
-const client = (patch: Partial<AccountClient>): AccountClient => ({
-  clientId: "client_chatgpt",
-  clientName: "ChatGPT",
-  clientUri: null,
-  mcpName: null,
-  mcpVersion: null,
-  authorizedAt: 1,
-  lastUsedAt: null,
-  allProjects: false,
-  projects: [{ id: "pcl_1", projectId: "prj_1", revokedAt: null }],
-  ...patch,
-});
+import { client } from "./test-fixtures.js";
 
 const chatgpt = client({});
 const cursor = client({ clientId: "client_cursor", clientName: "Cursor" });
