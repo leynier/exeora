@@ -48,7 +48,11 @@ export function FileView({ ctx, path }: { ctx: WorkspaceContext; path: string })
     );
   }
   return (
+    // The text being edited belongs to one file of one working copy. Another
+    // copy's file, already loaded, would otherwise take over this editor with
+    // that text still in it, and keep it as an unsaved edit of its own.
     <TextFile
+      key={`${target.projectId}:${target.targetKey}:${path}`}
       ctx={ctx}
       path={path}
       content={file.data.content}
