@@ -871,6 +871,20 @@ mod tests {
         }
     }
 
+    /// One whose access token has to be refreshed before it is used.
+    fn expiring_account() -> store::StoredAccount {
+        store::StoredAccount {
+            access_token: Some("old-access".to_owned()),
+            expires_at: Some(store::now_secs() + 1),
+            ..test_account(
+                "client",
+                "https://auth.openai.com",
+                "subject",
+                Some("old-refresh"),
+            )
+        }
+    }
+
     #[tokio::test]
     async fn status_reads_preserve_welcome_until_revision_bound_acknowledgement() {
         let dir = tempdir().unwrap();
@@ -1418,25 +1432,7 @@ mod tests {
             &dir.path().join("config.json"),
             &format!("http://{address}"),
         );
-        let account = store::StoredAccount {
-            email: Some("person@example.test".to_owned()),
-            issuer: "https://auth.openai.com".to_owned(),
-            subject: "subject".to_owned(),
-            client_id: "client".to_owned(),
-            ext_agent_host_id: "urn:uuid:123e4567-e89b-12d3-a456-426614174000".to_owned(),
-            id_token: Some("id".to_owned()),
-            access_token: Some("old-access".to_owned()),
-            refresh_token: Some("old-refresh".to_owned()),
-            token_type: "Bearer".to_owned(),
-            expires_at: Some(store::now_secs() + 1),
-            earliest_refresh_at: None,
-            scopes: vec!["chatgpt.tokens.use.direct".to_owned()],
-            saved_at: store::now_secs(),
-            label: Some("person@example.test".to_owned()),
-            state: None,
-            new_registration: true,
-            welcome_notice_id: None,
-        };
+        let account = expiring_account();
         service.store.save(&account).unwrap();
         let first = service.access_account();
         let second = service.access_account();
@@ -2003,25 +1999,7 @@ mod tests {
             &dir.path().join("config.json"),
             &format!("http://{address}"),
         );
-        let account = store::StoredAccount {
-            email: Some("person@example.test".to_owned()),
-            issuer: "https://auth.openai.com".to_owned(),
-            subject: "subject".to_owned(),
-            client_id: "client".to_owned(),
-            ext_agent_host_id: "urn:uuid:123e4567-e89b-12d3-a456-426614174000".to_owned(),
-            id_token: Some("id".to_owned()),
-            access_token: Some("old-access".to_owned()),
-            refresh_token: Some("old-refresh".to_owned()),
-            token_type: "Bearer".to_owned(),
-            expires_at: Some(store::now_secs() + 1),
-            earliest_refresh_at: None,
-            scopes: vec!["chatgpt.tokens.use.direct".to_owned()],
-            saved_at: store::now_secs(),
-            label: Some("person@example.test".to_owned()),
-            state: None,
-            new_registration: false,
-            welcome_notice_id: None,
-        };
+        let account = expiring_account();
         service.store.save(&account).unwrap();
         assert!(service.access_account().await.is_err());
         let saved = service.store.load_active().unwrap().unwrap();
@@ -2051,25 +2029,7 @@ mod tests {
             &dir.path().join("config.json"),
             &format!("http://{address}"),
         );
-        let account = store::StoredAccount {
-            email: Some("person@example.test".to_owned()),
-            issuer: "https://auth.openai.com".to_owned(),
-            subject: "subject".to_owned(),
-            client_id: "client".to_owned(),
-            ext_agent_host_id: "urn:uuid:123e4567-e89b-12d3-a456-426614174000".to_owned(),
-            id_token: Some("id".to_owned()),
-            access_token: Some("old-access".to_owned()),
-            refresh_token: Some("old-refresh".to_owned()),
-            token_type: "Bearer".to_owned(),
-            expires_at: Some(store::now_secs() + 1),
-            earliest_refresh_at: None,
-            scopes: vec!["chatgpt.tokens.use.direct".to_owned()],
-            saved_at: store::now_secs(),
-            label: Some("person@example.test".to_owned()),
-            state: None,
-            new_registration: false,
-            welcome_notice_id: None,
-        };
+        let account = expiring_account();
         service.store.save(&account).unwrap();
 
         assert!(service.access_account().await.is_err());
