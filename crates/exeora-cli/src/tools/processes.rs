@@ -584,8 +584,8 @@ fn spawn_program(
     let (stdout, stderr) = output.unwrap_or_else(|| (Stdio::piped(), Stdio::piped()));
     let mut attach_error = None;
     let mut wrapped = CommandWrap::with_new(program, |cmd| {
-        cmd.args(args)
-            .current_dir(cwd)
+        add_args(cmd, program, args);
+        cmd.current_dir(cwd)
             .envs(env.iter().map(|(name, value)| (name, value)))
             .stdout(stdout)
             .stderr(stderr)
@@ -831,8 +831,35 @@ fn shell(command: &str) -> (&'static str, Vec<&str>) {
     ("/bin/sh", vec!["-c", command])
 }
 #[cfg(windows)]
-fn shell(command: &str) -> (&'static str, Vec<&str>) {
-    ("cmd.exe", vec!["/d", "/s", "/c", command])
+fn shell(command: &str) -> (&'static str, Vec<String>) {
+    (CMD, vec![cmd_line(command)])
+}
+
+#[cfg(windows)]
+const CMD: &str = "cmd.exe";
+
+/// Everything after `cmd.exe`, to be passed on as it is. With `/s`, cmd takes
+/// the outer pair of quotes off and runs what is between them untouched. The
+/// quoting the standard library does for other programs would put a backslash
+/// before every quote of the command, and cmd does not take those off.
+#[cfg(any(windows, test))]
+fn cmd_line(command: &str) -> String {
+    format!("/d /s /c \"{command}\"")
+}
+
+#[cfg(windows)]
+fn add_args(cmd: &mut tokio::process::Command, program: &OsStr, args: &[OsString]) {
+    if program == CMD {
+        for arg in args {
+            cmd.raw_arg(arg);
+        }
+    } else {
+        cmd.args(args);
+    }
+}
+#[cfg(not(windows))]
+fn add_args(cmd: &mut tokio::process::Command, _program: &OsStr, args: &[OsString]) {
+    cmd.args(args);
 }
 
 fn spawn_reader<R: AsyncRead + Unpin + Send + 'static>(reader: Option<R>, ring: Arc<Mutex<Ring>>) {
@@ -1046,7 +1073,7 @@ async fn kill_child(child: &mut dyn ChildWrapper) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CapturedOutput, OutputStream, Ring};
+    use super::{CapturedOutput, OutputStream, Ring, cmd_line};
     #[cfg(unix)]
     use super::{MAX_PROCESS_INPUT_BYTES, ProcessRegistry, ScriptSpec, run_script};
     use crate::protocol::{MAX_COMMAND_OUTPUT_BYTES, MAX_PROCESS_BUFFER_BYTES};
@@ -1059,6 +1086,35 @@ mod tests {
     };
     #[cfg(unix)]
     use tokio_util::sync::CancellationToken;
+
+    /// What `cmd /s /c` runs: the text between the first quote and the last.
+    #[test]
+    fn a_windows_command_reaches_cmd_with_its_quotes_as_written() {
+        for command in [
+            r#"git commit -m "a b""#,
+            r#""C:\Program Files\x.exe" "one two" && echo "done""#,
+            "dir",
+        ] {
+            let line = cmd_line(command);
+            let rest = line.strip_prefix("/d /s /c \"").unwrap();
+            assert_eq!(rest.strip_suffix('"').unwrap(), command);
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_quoted_argument_survives_cmd() {
+        let directory = tempfile::tempdir().unwrap();
+        let result = super::ProcessRegistry::default()
+            .run_command(
+                directory.path(),
+                serde_json::json!({ "command": "echo \"a b\"" }),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["stdout"].as_str().unwrap().trim(), "\"a b\"");
+    }
 
     #[test]
     fn a_multibyte_character_at_the_byte_limit_waits_for_the_next_read() {
