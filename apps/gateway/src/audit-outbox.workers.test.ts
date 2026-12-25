@@ -15,6 +15,8 @@ import {
 
 const wait = (ms: number) => vi.setSystemTime(Date.now() + ms);
 const down = () => stream(() => true);
+/** A slow runner takes ten times what a desktop does. */
+const SLOW_D1 = 30_000;
 
 const call = {
   userId: "usr_1",
@@ -150,21 +152,110 @@ describe("refusals", () => {
     expect(batches[1]?.some((id) => batches[0]?.includes(id))).toBe(false);
   });
 
-  it("keeps what was delivered when the stream fails again halfway", async () => {
+  it("keeps what was delivered and stops soon when the stream fails halfway", async () => {
     await backlog(200);
-    let sends = 0;
-    const { send, batches, ids } = stream(() => ++sends === 3);
+    let up = true;
+    const { send, batches, ids } = stream(() => !up);
+    const answer = send.getMockImplementation();
+    send.mockImplementation(async (events) => {
+      if (batches.length === 2) up = false;
+      await answer?.(events);
+    });
     await expect(sweep(send)).rejects.toThrow("refused");
-    expect(batches).toHaveLength(3);
+    expect(batches.map((batch) => batch.length)).toEqual([50, 50, 50, 1, 1]);
     expect(await rows("accepted_at IS NOT NULL")).toHaveLength(100);
-    expect(await rows("accepted_at IS NULL AND attempts = 1")).toHaveLength(50);
-    expect(await rows("accepted_at IS NULL AND attempts = 0")).toHaveLength(50);
+    expect(await rows("accepted_at IS NULL AND attempts = 1")).toHaveLength(52);
+    expect(await rows("accepted_at IS NULL AND attempts = 0")).toHaveLength(48);
 
+    send.mockImplementation(answer as typeof send);
+    up = true;
     wait(5 * MINUTE);
     expect(await sweep(send)).toBe(100);
     expect(ids()).toHaveLength(200);
     expect(new Set(ids()).size).toBe(200);
   });
+
+  it("sends a few single rows and stops while the stream stays down", async () => {
+    await backlog(200, { attempts: 12 });
+    const { send, batches } = down();
+    for (let round = 1; round <= 12; round += 1) {
+      await expect(sweep(send)).rejects.toThrow("refused");
+      expect(batches).toHaveLength(3 * round);
+      wait(5 * MINUTE);
+    }
+    expect(new Set(batches.map((batch) => batch.length))).toEqual(new Set([1]));
+    // Every attempt that is counted was a send.
+    const tried = (await rows()).reduce((sum, row) => sum + row.attempts - 12, 0);
+    expect(tried).toBe(batches.length);
+  });
+
+  it.each([1, 12, 40])(
+    "lets good rows pass %i that are refused for ever",
+    async (bad) => {
+      await backlog(bad, { prefix: "bad_", attempts: 12 });
+      await env.DB.prepare(
+        "UPDATE audit_outbox SET next_attempt_at = ?1 + (rowid * 7919 % 3600) * 1000",
+      )
+        .bind(START)
+        .run();
+      // One that was acknowledged long ago: cleaning up goes on as well.
+      await backlog(1, { prefix: "old_" });
+      await env.DB.prepare("UPDATE audit_outbox SET accepted_at = 0 WHERE id = 'old_1'").run();
+
+      const { send, batches, ids } = stream((batch) => batch.some((id) => id.startsWith("bad_")));
+      for (let round = 0; round < 24; round += 1) {
+        await env.DB.prepare(
+          `INSERT INTO audit_outbox (id, user_id, project_id, tool, status, duration_ms, endpoint,
+                                   ready_at, next_attempt_at, created_at)
+         SELECT 'good_' || ?1 || '_' || value, 'usr_1', 'prj_1', 'grep', 'ok', 1, 'project', ?2, ?2, ?2
+           FROM json_each('[1,2,3,4,5]')`,
+        )
+          .bind(round, Date.now())
+          .run();
+        const had = batches.length;
+        await sweep(send).catch(() => undefined);
+        expect(batches.length - had).toBeLessThanOrEqual(40);
+        // Nothing waits for more than the next sweep.
+        const late = await rows(
+          `id LIKE 'good%' AND accepted_at IS NULL AND created_at <= ${Date.now() - 10 * MINUTE}`,
+        );
+        expect(late).toEqual([]);
+        wait(5 * MINUTE);
+      }
+      expect(new Set(ids()).size).toBe(ids().length);
+      expect(await rows("id = 'old_1'")).toEqual([]);
+      const refused = await rows("id LIKE 'bad%'");
+      expect(refused).toHaveLength(bad);
+      // Each is still tried, about once an hour.
+      for (const row of refused) {
+        expect(row.accepted_at).toBeNull();
+        expect(row.attempts).toBeGreaterThan(12);
+        expect(row.attempts).toBeLessThan(12 + 18);
+      }
+    },
+    SLOW_D1,
+  );
+
+  it.each([1, 12, 40])(
+    "finds %i refused rows among those of an outage",
+    async (bad) => {
+      await backlog(bad, { prefix: "bad_", attempts: 12, sameTime: true });
+      await backlog(500, { prefix: "good_", attempts: 12, sameTime: true });
+      const { send, ids } = stream((batch) => batch.some((id) => id.startsWith("bad_")));
+      // One hour, the longest a refused row backs off.
+      for (let round = 0; round < 12; round += 1) {
+        await sweep(send).catch(() => undefined);
+        wait(5 * MINUTE);
+      }
+      // Which rows arrive first is left to chance, so with many refused ones this
+      // keeps well below what is usual, and the rest still waits for its turn.
+      expect(ids().length).toBeGreaterThan(bad === 40 ? 300 : 450);
+      expect(new Set(ids()).size).toBe(ids().length);
+      const waiting = await rows("id LIKE 'good%' AND accepted_at IS NULL");
+      expect(ids().length + waiting.length).toBe(500);
+    },
+    SLOW_D1,
+  );
 
   it.each([1, 7, 25, 60])("delivers every other row when row %i is refused", async (bad) => {
     await backlog(60, { sameTime: true });
