@@ -12,17 +12,17 @@ import { isNowhere } from "./nowhere.js";
  *
  * Split from `clients.ts` because the questions are different ones. That file
  * records who a client is and what it was granted; this one answers, for a call
- * already in flight, where it goes. The two endpoints disagree about what an
- * absent grant means, and the reason is written above `resolveAccountTarget`.
+ * already in flight, where it goes. On both endpoints a client needs a row for
+ * the project it names.
  */
 
 /**
  * Where a tool call should go, and whether the caller may still make it.
  *
  * One statement rather than two: the project lookup has to happen anyway, and
- * hanging the client's revocation off it makes the check free. Returns null
- * when the project does not exist or belongs to someone else, which the caller
- * must not tell apart.
+ * hanging the client's row off it makes the check free. Returns null when the
+ * project does not exist, belongs to someone else or was not given to this
+ * client, which the caller must not tell apart.
  *
  * A caller with no client id always comes back allowed. That is correct: the
  * OAuth layer has already accepted the token, and there is no client here to
@@ -51,6 +51,7 @@ export async function resolveTarget(
       deviceId: schema.projects.deviceId,
       deviceRevokedAt: schema.devices.revokedAt,
       commandPolicy: schema.projects.commandPolicy,
+      clientRow: schema.projectClients.id,
       clientRevokedAt: schema.projectClients.revokedAt,
     })
     .from(schema.projects)
@@ -67,6 +68,7 @@ export async function resolveTarget(
     .get();
 
   if (!row) return null;
+  if (entry.clientId && row.clientRow === null) return null;
   const nowhere = isNowhere(row.deviceId);
   // A repository that lives nowhere is still a project of the account. One
   // whose machine was removed is, only while it lives somewhere else.
@@ -87,14 +89,12 @@ export async function resolveTarget(
 }
 
 /**
- * The same question on the account endpoint, where the answer is stricter.
+ * The same question on the account endpoint.
  *
- * `resolveTarget` lets a caller through when no row matches, and it is right to:
- * a token for `/p/:id/mcp` is bound by audience to that one project, so the row
- * is bookkeeping and its absence means nothing. A token for `/mcp` is bound to
- * an endpoint that names no project, so nothing else in the request says which
- * projects it may reach. Here the row **is** the grant, and an inner join is the
- * difference: no row, no access.
+ * A token for `/mcp` is bound to an endpoint that names no project, so nothing
+ * else in the request says which projects it may reach. The row **is** the
+ * grant, and an inner join says so: no row, no access. A caller always needs a
+ * client id here, while `resolveTarget` serves one whose token names none.
  *
  * Null for a project that does not exist, belongs to someone else, was never
  * ticked on the consent screen, or has since been revoked. The caller must not

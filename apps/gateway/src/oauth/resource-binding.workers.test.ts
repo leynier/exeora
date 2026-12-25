@@ -12,7 +12,7 @@ import { setSession } from "./session.js";
  * Run through the whole worker rather than against the parser, because the
  * binding is made of three parts that each look right alone: the screen reads
  * the `resource` parameter, the provider turns it into the token's audience,
- * and `/p/:id/mcp` trusts that audience instead of a `project_clients` row.
+ * and `/p/:id/mcp` trusts that audience to name the project.
  * What is tested here is that they cannot be made to disagree.
  */
 

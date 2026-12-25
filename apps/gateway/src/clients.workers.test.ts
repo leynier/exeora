@@ -65,11 +65,12 @@ const row = () =>
     .where(eq(schema.projectClients.projectId, "prj_u"))
     .get();
 
-const authorizeClaude = () =>
+const authorizeClaude = () => authorize(CLIENT);
+const authorize = (clientId: string) =>
   rememberAuthorization(env, {
     userId: USER,
     projectId: "prj_u",
-    clientId: CLIENT,
+    clientId,
     clientName: "Claude",
     clientUri: undefined,
   });
@@ -78,6 +79,7 @@ describe("resolving where a call goes", () => {
   beforeEach(seed);
 
   it("finds the device for a project the caller owns", async () => {
+    await authorizeClaude();
     const target = await resolveTarget(env, {
       userId: USER,
       projectId: "prj_u",
@@ -87,7 +89,24 @@ describe("resolving where a call goes", () => {
     expect(target).toMatchObject({ deviceId: "dev_u", clientRevokedAt: null });
   });
 
+  it("finds nothing for a client that holds no row for the project", async () => {
+    await authorizeClaude();
+    await rememberAuthorization(env, {
+      userId: USER,
+      projectId: "prj_u",
+      clientId: "client_chatgpt",
+      clientName: "ChatGPT",
+      clientUri: undefined,
+      endpoint: "account",
+    });
+
+    expect(
+      await resolveTarget(env, { userId: USER, projectId: "prj_u", clientId: "client_chatgpt" }),
+    ).toBeNull();
+  });
+
   it("finds nothing for another account's project", async () => {
+    await authorizeClaude();
     expect(
       await resolveTarget(env, { userId: OTHER, projectId: "prj_u", clientId: CLIENT }),
     ).toBeNull();
@@ -112,6 +131,7 @@ describe("resolving where a call goes", () => {
 
   it("does not hold one client's revocation against another", async () => {
     await authorizeClaude();
+    await authorize("client_chatgpt");
     await db(env)
       .update(schema.projectClients)
       .set({ revokedAt: new Date() })
