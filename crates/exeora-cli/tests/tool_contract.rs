@@ -81,6 +81,31 @@ async fn file_tools_follow_the_tool_contract() {
 }
 
 #[tokio::test]
+async fn a_loose_edit_leaves_the_rest_of_the_file_as_it_was() {
+    let root = TempDir::new().unwrap();
+    let engine = ToolEngine::new().unwrap();
+    let file = root.path().join("notes.md");
+    std::fs::write(&file, "half \u{bd}  \nfoo(a)\t\nbar\nkept \u{fb01}  \n").unwrap();
+
+    // The tab after `foo(a)` is not in the request, so only a loose match finds it.
+    let edited = call(
+        &engine,
+        &root,
+        ToolName::EditFile,
+        json!({"path": "notes.md", "oldString": "foo(a)\nbar", "newString": "baz"}),
+    )
+    .await;
+
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "half \u{bd}  \nbaz\nkept \u{fb01}  \n"
+    );
+    let diff = edited["diff"].as_str().unwrap();
+    assert!(diff.contains("-foo(a)\t\n"), "{diff}");
+    assert!(diff.contains(" half \u{bd}  \n"), "{diff}");
+}
+
+#[tokio::test]
 async fn rejects_escape_invalid_arguments_and_observes_cancellation() {
     let root = TempDir::new().unwrap();
     let engine = ToolEngine::new().unwrap();
