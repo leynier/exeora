@@ -222,7 +222,8 @@ mod tests {
         default_branch_of, https_repository_url, origin_of, repository_host, repository_key,
         repository_name, ssh_repository_url,
     };
-    use std::{collections::HashSet, path::Path, process::Command};
+    use crate::testing::git;
+    use std::collections::HashSet;
     use tempfile::tempdir;
 
     // The cases of `packages/protocol/src/repository.test.ts`, one for one.
@@ -389,16 +390,10 @@ mod tests {
             repository_name("https://gitlab.com/group/sub/Project.git").as_deref(),
             Some("Project")
         );
-    }
-
-    fn git(cwd: &Path, args: &[&str]) {
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(cwd)
-            .args(args)
-            .status()
-            .expect("git");
-        assert!(status.success(), "git {}", args.join(" "));
+        assert_eq!(
+            repository_name("https://github.com/leynier/exeora/").as_deref(),
+            Some("exeora")
+        );
     }
 
     #[test]

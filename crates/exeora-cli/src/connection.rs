@@ -637,7 +637,7 @@ async fn connect_once(
     let projects = announced_projects(&config_path, projects);
     socket.send(Message::Text(serde_json::to_string(&json!({
         "type": "hello", "protocolVersion": PROTOCOL_VERSION, "deviceId": device_id,
-        "cliVersion": CLI_VERSION, "platform": platform(),
+        "cliVersion": CLI_VERSION, "platform": crate::cli::platform(),
         "projects": projects.iter().map(|project| json!({ "id": project.id, "slug": project.slug })).collect::<Vec<_>>(),
         "capabilities": {
             "prompt": can_prompt,
@@ -2132,24 +2132,8 @@ fn workspace_result_frame(
     started: u64,
     result: Result<Value, ExeoraError>,
 ) -> Value {
-    let result = match result {
-        Ok(value)
-            if serde_json::to_vec(&value).is_ok_and(|bytes| bytes.len() <= MAX_RESULT_BYTES) =>
-        {
-            json!({ "ok": true, "value": value })
-        }
-        Ok(_) => json!({
-            "ok": false,
-            "error": {
-                "code": ErrorCode::ToolFailed.as_str(),
-                "message": "Workspace result exceeded the protocol limit.",
-            }
-        }),
-        Err(error) => {
-            json!({ "ok": false, "error": { "code": error.code.as_str(), "message": error.message } })
-        }
-    };
-    json!({ "type": "workspace.result", "requestId": request_id, "durationMs": now_ms().saturating_sub(started), "result": result })
+    let too_large = "Workspace result exceeded the protocol limit.";
+    frame("workspace.result", too_large, request_id, started, result)
 }
 
 fn mcp_result_frame(request_id: &str, started: u64, result: Result<Value, ExeoraError>) -> Value {
@@ -2159,6 +2143,19 @@ fn mcp_result_frame(request_id: &str, started: u64, result: Result<Value, Exeora
 }
 
 fn result_frame(request_id: &str, started: u64, result: Result<Value, ExeoraError>) -> Value {
+    let too_large = format!(
+        "Tool result exceeded the {MAX_RESULT_BYTES}-byte protocol limit. Narrow the request and try again."
+    );
+    frame("tool.result", &too_large, request_id, started, result)
+}
+
+fn frame(
+    kind: &str,
+    too_large: &str,
+    request_id: &str,
+    started: u64,
+    result: Result<Value, ExeoraError>,
+) -> Value {
     let result = match result {
         Ok(value)
             if serde_json::to_vec(&value).is_ok_and(|bytes| bytes.len() <= MAX_RESULT_BYTES) =>
@@ -2167,16 +2164,13 @@ fn result_frame(request_id: &str, started: u64, result: Result<Value, ExeoraErro
         }
         Ok(_) => json!({
             "ok": false,
-            "error": {
-                "code": ErrorCode::ToolFailed.as_str(),
-                "message": format!("Tool result exceeded the {MAX_RESULT_BYTES}-byte protocol limit. Narrow the request and try again."),
-            }
+            "error": { "code": ErrorCode::ToolFailed.as_str(), "message": too_large }
         }),
         Err(error) => {
             json!({ "ok": false, "error": { "code": error.code.as_str(), "message": error.message } })
         }
     };
-    json!({ "type": "tool.result", "requestId": request_id, "durationMs": now_ms().saturating_sub(started), "result": result })
+    json!({ "type": kind, "requestId": request_id, "durationMs": now_ms().saturating_sub(started), "result": result })
 }
 
 async fn cancel_all(in_flight: &InFlight) {
@@ -2282,16 +2276,6 @@ fn is_outdated(current: &str, latest: &str) -> bool {
     }
 }
 
-fn platform() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "win32"
-    } else if cfg!(target_os = "macos") {
-        "darwin"
-    } else {
-        "linux"
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2308,31 +2292,16 @@ mod tests {
         error::ErrorCode,
         mcp::McpManager,
         protocol::{MAX_RESULT_BYTES, ToolName},
-        testing::Gateway,
+        testing::{Gateway, git},
         tools::ToolEngine,
         workspace::WorkspaceEngine,
     };
     use serde_json::{Value, json};
     use std::sync::Mutex as StdMutex;
-    use std::{collections::HashMap, fs, path::Path, process::Command, sync::Arc, time::Duration};
+    use std::{collections::HashMap, fs, path::Path, sync::Arc, time::Duration};
     use tempfile::tempdir;
     use tokio::sync::{Mutex, mpsc};
     use tokio_util::sync::CancellationToken;
-
-    fn git(cwd: &Path, args: &[&str]) {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(cwd)
-            .args(args)
-            .output()
-            .expect("git");
-        assert!(
-            output.status.success(),
-            "git {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
 
     /// Sends one `workspace.call` through the same door the relay uses and
     /// answers with the result frame.

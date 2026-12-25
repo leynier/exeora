@@ -90,7 +90,7 @@ async fn generate_inner(
     let requested_model = match action.get("model") {
         None => None,
         Some(value) => match value.as_str() {
-            Some(model) if valid_model_id(model) => Some(model),
+            Some(model) if models::valid_model_id(model) => Some(model),
             _ => {
                 return Ok(failure(
                     "failed",
@@ -628,18 +628,6 @@ fn failure(
 
 fn utf16_len(value: &str) -> usize {
     value.encode_utf16().count()
-}
-
-fn valid_model_id(value: &str) -> bool {
-    let mut characters = value.chars();
-    let Some(first) = characters.next() else {
-        return false;
-    };
-    value.encode_utf16().count() <= 128
-        && first.is_ascii_alphanumeric()
-        && characters.all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | ':' | '/' | '-')
-        })
 }
 
 #[cfg(test)]

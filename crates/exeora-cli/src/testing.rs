@@ -14,7 +14,11 @@ use axum::{
     response::Response,
 };
 use serde_json::Value;
-use std::sync::{Arc, Mutex};
+use std::{
+    path::Path,
+    process::Command,
+    sync::{Arc, Mutex},
+};
 
 /// A project as `GET /api/projects` lists it, with the fields every listing
 /// carries filled in and the ones a test is about given by the test.
@@ -156,4 +160,21 @@ impl Gateway {
             .filter(|request| request.method == method && request.path == path)
             .collect()
     }
+}
+
+/// Runs git in a directory of the test's own, which has to succeed.
+#[track_caller]
+pub(crate) fn git(cwd: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()
+        .expect("git");
+    assert!(
+        output.status.success(),
+        "git {}: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

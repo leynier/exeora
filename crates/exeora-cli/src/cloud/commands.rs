@@ -3,7 +3,11 @@
 //! uses, plus the waiting a terminal can do for you: a create polls until the
 //! machine is ready or has failed, and says which.
 
-use crate::api::{ApiClient, CloudCreated, CloudMachineView, CloudProjectView};
+use crate::{
+    api::{ApiClient, CloudCreated, CloudMachineView, CloudProjectView},
+    repo::repository_name,
+    workspaces::slugify,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Subcommand;
 use serde_json::json;
@@ -112,8 +116,9 @@ pub async fn run(api: &ApiClient, command: CloudCommand, json_output: bool) -> R
             token_stdin,
             username,
         } => {
-            let name = name.unwrap_or_else(|| repository_name(&git_url));
-            let slug = slug.unwrap_or_else(|| slugify(&name));
+            let name = name
+                .unwrap_or_else(|| repository_name(&git_url).unwrap_or_else(|| git_url.clone()));
+            let slug = slug.unwrap_or_else(|| slugify(&name, "project"));
             let mut body = json!({ "name": name, "slug": slug, "repoUrl": git_url });
             // Left out when nobody named one: the gateway asks the repository.
             if let Some(branch) = branch {
@@ -441,45 +446,9 @@ pub(crate) fn token_from_stdin() -> Result<String> {
     Ok(token.to_owned())
 }
 
-/// `https://github.com/leynier/exeora.git` is `exeora`.
-fn repository_name(git_url: &str) -> String {
-    git_url
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or(git_url)
-        .trim_end_matches(".git")
-        .to_owned()
-}
-
-fn slugify(value: &str) -> String {
-    let mut result = String::new();
-    let mut hyphen = false;
-    for character in value.chars().flat_map(char::to_lowercase) {
-        if character.is_ascii_alphanumeric() {
-            result.push(character);
-            hyphen = false;
-        } else if !result.is_empty() && !hyphen {
-            result.push('-');
-            hyphen = true;
-        }
-        if result.len() >= 60 {
-            break;
-        }
-    }
-    while result.ends_with('-') {
-        result.pop();
-    }
-    if result.is_empty() {
-        "project".to_owned()
-    } else {
-        result
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{CloudCommand, CloudWorkspaceCommand, repository_name, run, slugify};
+    use super::{CloudCommand, CloudWorkspaceCommand, run};
     use crate::{api::CloudCreated, testing::Gateway};
     use serde_json::json;
 
@@ -599,19 +568,5 @@ mod tests {
                 .iter()
                 .all(|request| request.method == "GET")
         );
-    }
-
-    #[test]
-    fn names_a_project_after_its_repository() {
-        assert_eq!(
-            repository_name("https://github.com/leynier/exeora.git"),
-            "exeora"
-        );
-        assert_eq!(
-            repository_name("https://github.com/leynier/exeora/"),
-            "exeora"
-        );
-        assert_eq!(slugify("Exeora Cloud!"), "exeora-cloud");
-        assert_eq!(slugify("///"), "project");
     }
 }

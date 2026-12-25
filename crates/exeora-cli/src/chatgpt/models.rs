@@ -211,7 +211,7 @@ pub(crate) fn find_model(models: &[Model], requested: Option<&str>) -> Option<St
     }
 }
 
-fn valid_model_id(value: &str) -> bool {
+pub(super) fn valid_model_id(value: &str) -> bool {
     let mut characters = value.chars();
     let Some(first) = characters.next() else {
         return false;

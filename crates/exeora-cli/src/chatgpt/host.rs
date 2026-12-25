@@ -1,13 +1,9 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::{
-    fs::{self, File, OpenOptions},
-    io,
-    time::Duration,
-};
+use std::io;
 use uuid::Uuid;
 
-use super::store::Store;
+use super::store::{RecordLock, Store};
 
 const HOST_FILE: &str = "host.json";
 const MAX_HOST_FILE_BYTES: usize = 512;
@@ -28,7 +24,7 @@ pub(crate) fn load_or_create(store: &Store) -> Result<HostFile> {
             Ok(host)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let _lock = HostLock::acquire(&path)?;
+            let _lock = RecordLock::acquire(&path)?;
             match crate::private::read(&path, MAX_HOST_FILE_BYTES) {
                 Ok(bytes) => {
                     let host: HostFile = serde_json::from_slice(&bytes)
@@ -52,59 +48,6 @@ pub(crate) fn load_or_create(store: &Store) -> Result<HostFile> {
             }
         }
         Err(error) => Err(error).with_context(|| format!("Could not read {}", path.display())),
-    }
-}
-
-struct HostLock(File);
-
-impl HostLock {
-    fn acquire(path: &std::path::Path) -> Result<Self> {
-        let lock = path.with_extension("lock");
-        if let Ok(metadata) = fs::symlink_metadata(&lock)
-            && metadata.file_type().is_symlink()
-        {
-            bail!("The ChatGPT host lock cannot be a symlink.");
-        }
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options
-                .mode(0o600)
-                .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
-        let file = options.open(&lock)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            bail!("The ChatGPT host lock is not a regular file.");
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if metadata.uid() != unsafe { libc::geteuid() }
-                || metadata.mode() & 0o077 != 0
-                || metadata.nlink() != 1
-            {
-                bail!("The ChatGPT host lock is not private to this account.");
-            }
-        }
-        for _ in 0..120 {
-            match file.try_lock() {
-                Ok(()) => return Ok(Self(file)),
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    std::thread::sleep(Duration::from_millis(25))
-                }
-                Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
-            }
-        }
-        bail!("Timed out waiting for the ChatGPT host lock.")
-    }
-}
-
-impl Drop for HostLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
     }
 }
 

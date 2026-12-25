@@ -20,7 +20,7 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use super::{
-    ChatgptService, DYNAMIC_CLIENT_ID, FULL_SCOPE, MAX_OAUTH_BYTES, now_millis,
+    ChatgptService, DYNAMIC_CLIENT_ID, FULL_SCOPE, MAX_OAUTH_BYTES,
     store::{StoredAccount, now_secs},
 };
 
@@ -176,7 +176,7 @@ pub(crate) async fn start(service: &ChatgptService, requested_mode: Option<&str>
         client_id,
         active_revision,
         logout_revision,
-        expires_at: now_millis() + 10 * 60 * 1000,
+        expires_at: crate::protocol::now_ms() + 10 * 60 * 1000,
     };
     // Pair the attempt and its task atomically. Concurrent starts can both
     // pass the initial cancellation before binding their listeners.

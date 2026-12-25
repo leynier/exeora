@@ -433,8 +433,7 @@ impl RecordLock {
         Ok(Self { file })
     }
 
-    #[cfg(test)]
-    fn acquire(path: &Path) -> Result<Self> {
+    pub(crate) fn acquire(path: &Path) -> Result<Self> {
         let lock = Self::open(path)?;
         for _ in 0..120 {
             match lock.file.try_lock() {
