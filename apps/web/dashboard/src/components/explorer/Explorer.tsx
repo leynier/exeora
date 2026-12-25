@@ -133,20 +133,24 @@ export function Explorer({ ctx }: { ctx: WorkspaceContext }) {
     }
   };
 
+  const createEntries = (dir: string): MenuEntry[] => [
+    {
+      label: "New file",
+      icon: FilePlus,
+      onSelect: () => setNaming({ kind: "create", type: "file", dir }),
+    },
+    {
+      label: "New folder",
+      icon: FolderPlus,
+      onSelect: () => setNaming({ kind: "create", type: "directory", dir }),
+    },
+  ];
+
   const entriesFor = (entry: FileTreeEntry): MenuEntry[] => {
     const dir = entry.type === "directory" ? entry.path : parentOf(entry.path);
     const changed = letters.has(entry.path) && entry.type !== "directory";
     const list: MenuEntry[] = [
-      {
-        label: "New file",
-        icon: FilePlus,
-        onSelect: () => setNaming({ kind: "create", type: "file", dir }),
-      },
-      {
-        label: "New folder",
-        icon: FolderPlus,
-        onSelect: () => setNaming({ kind: "create", type: "directory", dir }),
-      },
+      ...createEntries(dir),
       { separator: true },
       {
         label: "Rename",
@@ -195,18 +199,7 @@ export function Explorer({ ctx }: { ctx: WorkspaceContext }) {
     );
   };
 
-  const rootEntries: MenuEntry[] = [
-    {
-      label: "New file",
-      icon: FilePlus,
-      onSelect: () => setNaming({ kind: "create", type: "file", dir: "." }),
-    },
-    {
-      label: "New folder",
-      icon: FolderPlus,
-      onSelect: () => setNaming({ kind: "create", type: "directory", dir: "." }),
-    },
-  ];
+  const rootEntries = createEntries(".");
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">

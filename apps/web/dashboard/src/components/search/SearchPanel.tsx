@@ -45,13 +45,6 @@ export function SearchPanel({ ctx }: { ctx: WorkspaceContext }) {
   // Held outside the view, so a search asked for elsewhere shows up here.
   const [state, set] = useSearchState(ctx.target.projectId, ctx.target.targetKey);
   const { query, regex, caseSensitive, wholeWord, include, exclude, includeIgnored } = state;
-  const setQuery = (value: string) => set("query", value);
-  const setRegex = (value: (current: boolean) => boolean) => set("regex", value);
-  const setCaseSensitive = (value: (current: boolean) => boolean) => set("caseSensitive", value);
-  const setWholeWord = (value: (current: boolean) => boolean) => set("wholeWord", value);
-  const setInclude = (value: string) => set("include", value);
-  const setExclude = (value: string) => set("exclude", value);
-  const setIncludeIgnored = (value: (current: boolean) => boolean) => set("includeIgnored", value);
   // A search the address carries (a link, a navigation) becomes this view's.
   const [params, setParams] = useSearchParams();
   const asked = searchFromParams(params);
@@ -95,7 +88,7 @@ export function SearchPanel({ ctx }: { ctx: WorkspaceContext }) {
             <input
               type="search"
               value={query}
-              onChange={(event) => setQuery(event.target.value)}
+              onChange={(event) => set("query", event.target.value)}
               placeholder="Search"
               aria-label="Search"
               autoComplete="off"
@@ -107,7 +100,7 @@ export function SearchPanel({ ctx }: { ctx: WorkspaceContext }) {
                 type="button"
                 aria-label="Clear search"
                 className="text-foreground-faint hover:text-foreground absolute top-1/2 right-1.5 -translate-y-1/2 rounded p-0.5"
-                onClick={() => setQuery("")}
+                onClick={() => set("query", "")}
               >
                 <X aria-hidden="true" className="size-3.5" />
               </button>
@@ -119,21 +112,21 @@ export function SearchPanel({ ctx }: { ctx: WorkspaceContext }) {
               icon={CaseSensitive}
               size="sm"
               pressed={caseSensitive}
-              onClick={() => setCaseSensitive((v) => !v)}
+              onClick={() => set("caseSensitive", !caseSensitive)}
             />
             <IconButton
               label="Match whole word"
               icon={WholeWord}
               size="sm"
               pressed={wholeWord}
-              onClick={() => setWholeWord((v) => !v)}
+              onClick={() => set("wholeWord", !wholeWord)}
             />
             <IconButton
               label="Use regular expression"
               icon={Regex}
               size="sm"
               pressed={regex}
-              onClick={() => setRegex((v) => !v)}
+              onClick={() => set("regex", !regex)}
             />
           </div>
         </div>
@@ -161,7 +154,7 @@ export function SearchPanel({ ctx }: { ctx: WorkspaceContext }) {
               icon={includeIgnored ? EyeOff : Eye}
               size="sm"
               pressed={includeIgnored}
-              onClick={() => setIncludeIgnored((v) => !v)}
+              onClick={() => set("includeIgnored", !includeIgnored)}
             />
             <IconButton
               label={tree ? "View as list" : "View as tree"}
@@ -175,7 +168,7 @@ export function SearchPanel({ ctx }: { ctx: WorkspaceContext }) {
           <div className="grid grid-cols-2 gap-1">
             <input
               value={include}
-              onChange={(event) => setInclude(event.target.value)}
+              onChange={(event) => set("include", event.target.value)}
               placeholder="Files to include, e.g. src/**"
               aria-label="Files to include"
               autoComplete="off"
@@ -184,7 +177,7 @@ export function SearchPanel({ ctx }: { ctx: WorkspaceContext }) {
             />
             <input
               value={exclude}
-              onChange={(event) => setExclude(event.target.value)}
+              onChange={(event) => set("exclude", event.target.value)}
               placeholder="Files to exclude"
               aria-label="Files to exclude"
               autoComplete="off"

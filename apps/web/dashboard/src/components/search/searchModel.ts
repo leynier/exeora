@@ -60,21 +60,6 @@ function fileNode(file: SearchFile): TreeNode<SearchNode> {
   };
 }
 
-/** Every branch of the results, to start with all of them open. */
-export function allBranches(nodes: readonly TreeNode<SearchNode>[]): string[] {
-  const out: string[] = [];
-  const walk = (items: readonly TreeNode<SearchNode>[]) => {
-    for (const node of items) {
-      if (node.data.kind !== "match") {
-        out.push(node.id);
-        if (node.children) walk(node.children);
-      }
-    }
-  };
-  walk(nodes);
-  return out;
-}
-
 export function summary(result: SearchResult | undefined, searching: boolean): string {
   if (searching && !result) return "Searching…";
   if (!result) return "";

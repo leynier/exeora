@@ -1,6 +1,7 @@
 import { type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { GitBranch, GitStatus, Workspace, WorkspaceAction } from "../api.js";
 import { type LocationRoot, workspaceSlugForBranch } from "../workspacePaths.js";
+import { Check, Chevron } from "./Select.js";
 
 /**
  * Branch switching belongs in the toolbar, the way GitHub Desktop and Fork
@@ -165,7 +166,9 @@ export function SourceControlBranchPicker({
             {status.behind > 0 ? `↓${status.behind}` : null}
           </span>
         )}
-        <Chevron open={open} />
+        <span className="text-foreground-faint shrink-0">
+          <Chevron open={open} />
+        </span>
       </button>
 
       <div
@@ -366,40 +369,6 @@ function BranchIcon() {
       <circle cx="4.5" cy="12.5" r="1.6" />
       <circle cx="11.5" cy="8" r="1.6" />
       <path d="M4.5 5.1v5.8M4.5 8h5.4" />
-    </svg>
-  );
-}
-
-function Chevron({ open }: { open: boolean }) {
-  return (
-    <svg
-      viewBox="0 0 12 12"
-      aria-hidden="true"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.5"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className={`text-foreground-faint duration-fast size-3 shrink-0 transition-transform ${open ? "rotate-180" : ""}`}
-    >
-      <path d="M3 4.5 6 7.5 9 4.5" />
-    </svg>
-  );
-}
-
-function Check({ shown }: { shown: boolean }) {
-  return (
-    <svg
-      viewBox="0 0 12 12"
-      aria-hidden="true"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.5"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className={`size-3 shrink-0 ${shown ? "text-foreground" : "invisible"}`}
-    >
-      <path d="M2.5 6.5 5 9l4.5-5.5" />
     </svg>
   );
 }

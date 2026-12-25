@@ -11,13 +11,11 @@ export function DetailScreen({
   title,
   subtitle,
   onBack,
-  actions,
   children,
 }: {
   title: string;
   subtitle?: string | undefined;
   onBack: () => void;
-  actions?: ReactNode;
   children: ReactNode;
 }) {
   return (
@@ -32,7 +30,6 @@ export function DetailScreen({
             </p>
           ) : null}
         </div>
-        {actions ? <div className="flex shrink-0 items-center gap-1">{actions}</div> : null}
       </header>
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{children}</div>
     </section>

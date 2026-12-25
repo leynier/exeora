@@ -1,4 +1,5 @@
-import type { GitStatus } from "../../api.js";
+import type { GitStatus, WorkspaceAction } from "../../api.js";
+import { slugFromName } from "../../projectModel.js";
 
 export type ShipStep =
   | "stage"
@@ -33,15 +34,17 @@ export function shipPlan(
   return { steps };
 }
 
+/** A push, which also sets the upstream when the branch has none and there is a remote. */
+export function pushAction(status: Pick<GitStatus, "upstream" | "remotes">): WorkspaceAction {
+  const remote = status.remotes[0];
+  return status.upstream || !remote
+    ? { action: "push" }
+    : { action: "push", remote, setUpstream: true };
+}
+
 /** A branch name from a commit subject: lower case, dashes, at most 48 characters. */
 export function branchFromSubject(subject: string, taken: readonly string[]): string {
-  const slug =
-    subject
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-+|-+$/g, "")
-      .slice(0, 48)
-      .replace(/-+$/, "") || "changes";
+  const slug = slugFromName(subject).slice(0, 48).replace(/-+$/, "") || "changes";
   let name = slug;
   let n = 2;
   while (taken.includes(name)) {

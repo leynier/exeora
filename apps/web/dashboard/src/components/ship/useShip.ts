@@ -5,7 +5,13 @@ import { aiApi } from "../../api-ai.js";
 import { type PullRequest, prApi } from "../../api-pr.js";
 import { keys } from "../../queries.js";
 import type { WorkspaceContext } from "../workspace/context.js";
-import { branchFromSubject, type ShipStep, type ShipStepState, shipPlan } from "./shipPlan.js";
+import {
+  branchFromSubject,
+  pushAction,
+  type ShipStep,
+  type ShipStepState,
+  shipPlan,
+} from "./shipPlan.js";
 import { shipProviders } from "./shipProviders.js";
 
 export type ShipProgress = {
@@ -128,14 +134,8 @@ export function useShip(ctx: WorkspaceContext) {
         });
         const head = current.head;
         if (!head) throw new Error("The checkout is not on a branch.");
-        await step("push", async () => {
-          const remote = current.remotes[0];
-          await mutate(
-            current.upstream || !remote
-              ? { action: "push" }
-              : { action: "push", remote, setUpstream: true },
-          );
-        });
+        const pushed = pushAction(current);
+        await step("push", () => mutate(pushed));
         const opened = await step("pull_request", async () => {
           const result = await prApi.create(projectId, workspace, {
             title: text.title,

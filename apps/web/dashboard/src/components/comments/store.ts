@@ -3,7 +3,6 @@ import {
   type CommentSource,
   commentProblem,
   type Draft,
-  newId,
   type Selected,
   snippetProblem,
 } from "./model.js";
@@ -65,7 +64,7 @@ export class CommentStore {
     const problem = snippetProblem(selected.snippet) ?? commentProblem(comment);
     if (problem) return problem;
     const draft: Draft = {
-      id: newId(),
+      id: crypto.randomUUID(),
       source: structuredClone(selected.source),
       snippet: selected.snippet,
       comment: comment.trim(),

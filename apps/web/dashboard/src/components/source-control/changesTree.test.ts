@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { GitFileState } from "../../api.js";
-import { allDirectories, changesTree } from "./changesTree.js";
+import { branchIds } from "../../useOpenBranches.js";
+import { changesTree } from "./changesTree.js";
 
 const file = (path: string): GitFileState => ({
   path,
@@ -31,6 +32,6 @@ describe("changesTree", () => {
       "a/b/c.ts",
       "a/d.ts",
     ]);
-    expect(allDirectories(tree)).toEqual(["dir:a", "dir:a/b"]);
+    expect(branchIds(tree)).toEqual(["dir:a", "dir:a/b"]);
   });
 });

@@ -75,7 +75,7 @@ export interface AiPullRequestText {
   model: string;
 }
 
-const json = (body: unknown, method = "POST", signal?: AbortSignal): RequestInit => ({
+export const json = (body: unknown, method = "POST", signal?: AbortSignal): RequestInit => ({
   method,
   headers: { "Content-Type": "application/json" },
   body: JSON.stringify(body),

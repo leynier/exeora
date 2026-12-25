@@ -16,30 +16,6 @@ const PRESS_DELAY_MS = 500;
 /** A finger that moves this far is scrolling, not pressing. */
 const PRESS_SLOP_PX = 8;
 
-export type ContextMenuHandle = {
-  /** Opens the menu at a point with these entries. */
-  open: (at: { x: number; y: number }, label: string, entries: readonly MenuEntry[]) => void;
-  /** The one panel; render it once, wherever. */
-  panel: ReactNode;
-  /** Handlers for an element whose right click or long press opens `entries`. */
-  triggers: (
-    label: string,
-    entries: () => readonly MenuEntry[],
-  ) => {
-    onContextMenu: (event: {
-      preventDefault: () => void;
-      stopPropagation: () => void;
-      clientX: number;
-      clientY: number;
-    }) => void;
-    onPointerDown: (event: PointerEvent<HTMLElement>) => void;
-    onPointerMove: (event: PointerEvent<HTMLElement>) => void;
-    onPointerUp: () => void;
-    onPointerCancel: () => void;
-    onPointerLeave: () => void;
-  };
-};
-
 /**
  * One menu for many rows.
  *
@@ -47,8 +23,11 @@ export type ContextMenuHandle = {
  * panel: the entries are worked out for the row that asked, when it asks.
  * The nearest handler answers and stops the event, so a menu wrapped around
  * the whole list only sees the empty space.
+ *
+ * `open` shows it at a point, `triggers` are the handlers for an element whose
+ * right click or long press opens `entries`, and `panel` is rendered once.
  */
-export function useContextMenu(): ContextMenuHandle {
+export function useContextMenu() {
   const panelId = useId();
   const panel = useRef<HTMLDivElement>(null);
   const press = useRef<{ x: number; y: number; timer: number } | null>(null);

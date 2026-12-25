@@ -205,7 +205,7 @@ export function Select({
   );
 }
 
-function Chevron({ open }: { open: boolean }) {
+export function Chevron({ open }: { open: boolean }) {
   return (
     <svg
       viewBox="0 0 12 12"
@@ -226,7 +226,7 @@ function Chevron({ open }: { open: boolean }) {
  * Always laid out, only sometimes drawn, so the labels line up either way.
  * Grayscale, not brand: that hue is spoken for by connection state.
  */
-function Check({ shown }: { shown: boolean }) {
+export function Check({ shown }: { shown: boolean }) {
   return (
     <svg
       viewBox="0 0 12 12"

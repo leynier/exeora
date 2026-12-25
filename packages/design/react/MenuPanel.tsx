@@ -1,6 +1,6 @@
 import type { CSSProperties, FocusEvent, KeyboardEvent, Ref } from "react";
 import { createPortal } from "react-dom";
-import { isMenuAction, type MenuEntry, menuStep } from "./menu.js";
+import { type MenuEntry, menuStep } from "./menu.js";
 import { menuItemClass, menuItemToneClass, menuPanelClass } from "./tokens.js";
 
 /**
@@ -59,7 +59,7 @@ export function MenuPanel({
       onBlur={onBlur}
     >
       {entries.map((entry, index) => {
-        if (!isMenuAction(entry)) {
+        if (entry.separator) {
           // Separators have no identity of their own; their place is it.
           // biome-ignore lint/suspicious/noArrayIndexKey: separators, not data
           return <hr key={`sep-${index}`} className="border-border-subtle my-1 border-t" />;
@@ -80,11 +80,6 @@ export function MenuPanel({
           >
             {Icon ? <Icon aria-hidden="true" className="size-4 shrink-0" /> : null}
             <span className="min-w-0 flex-1 truncate">{entry.label}</span>
-            {entry.hint ? (
-              <span className="text-label-md text-foreground-faint shrink-0 font-mono">
-                {entry.hint}
-              </span>
-            ) : null}
           </button>
         );
       })}

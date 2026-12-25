@@ -17,7 +17,6 @@ export type ShellView = {
 export type ShellDetail = {
   title: string;
   subtitle?: string | undefined;
-  actions?: ReactNode;
   content: ReactNode;
 };
 
@@ -64,12 +63,7 @@ export function WorkspaceShell({
       <div className="flex min-h-0 flex-1 flex-col">
         <div className="border-border bg-surface flex min-h-0 flex-1 flex-col overflow-hidden rounded-t-xl border border-b-0">
           {detail ? (
-            <DetailScreen
-              title={detail.title}
-              subtitle={detail.subtitle}
-              actions={detail.actions}
-              onBack={onBack}
-            >
+            <DetailScreen title={detail.title} subtitle={detail.subtitle} onBack={onBack}>
               {detail.content}
             </DetailScreen>
           ) : (

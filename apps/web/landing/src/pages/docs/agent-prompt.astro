@@ -98,35 +98,29 @@ exeora prompt --account`}</pre>
     so this page cannot describe a prompt that is not the one being served.
   </p>
 
-  <div class="flex items-center justify-between gap-4">
-    <p class="text-body-md text-foreground-faint">
-      For a project URL, <code>https://exeora.dev/p/&lt;id&gt;/mcp</code>
-    </p>
-    <button
-      type="button"
-      data-copy-target="prompt-project"
-      class="text-label-md text-foreground-muted hover:text-foreground border-border hover:border-foreground-faint/30 shrink-0 rounded-md border px-2.5 py-1.5 font-mono transition-colors duration-fast"
-    >
-      <span data-copy-label>Copy</span>
-    </button>
-  </div>
+  {
+    [
+      { id: "prompt-project", what: "a project URL", url: "https://exeora.dev/p/<id>/mcp", text: project },
+      { id: "prompt-account", what: "the account URL", url: "https://exeora.dev/mcp", text: account },
+    ].map(({ id, what, url, text }) => (
+      <>
+        <div class="flex items-center justify-between gap-4">
+          <p class="text-body-md text-foreground-faint">
+            For {what}, <code>{url}</code>
+          </p>
+          <button
+            type="button"
+            data-copy-target={id}
+            class="text-label-md text-foreground-muted hover:text-foreground border-border hover:border-foreground-faint/30 shrink-0 rounded-md border px-2.5 py-1.5 font-mono transition-colors duration-fast"
+          >
+            <span data-copy-label>Copy</span>
+          </button>
+        </div>
 
-  <pre id="prompt-project" class="max-h-[32rem] overflow-y-auto whitespace-pre-wrap">{project}</pre>
-
-  <div class="flex items-center justify-between gap-4">
-    <p class="text-body-md text-foreground-faint">
-      For the account URL, <code>https://exeora.dev/mcp</code>
-    </p>
-    <button
-      type="button"
-      data-copy-target="prompt-account"
-      class="text-label-md text-foreground-muted hover:text-foreground border-border hover:border-foreground-faint/30 shrink-0 rounded-md border px-2.5 py-1.5 font-mono transition-colors duration-fast"
-    >
-      <span data-copy-label>Copy</span>
-    </button>
-  </div>
-
-  <pre id="prompt-account" class="max-h-[32rem] overflow-y-auto whitespace-pre-wrap">{account}</pre>
+        <pre id={id} class="max-h-[32rem] overflow-y-auto whitespace-pre-wrap">{text}</pre>
+      </>
+    ))
+  }
 
   <h2 id="your-own">Your own instructions come first</h2>
 

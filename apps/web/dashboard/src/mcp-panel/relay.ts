@@ -1,7 +1,7 @@
-import type { PanelRelayTicket } from "@exeora/protocol/panel-relay";
+import type { PanelRelayResult, PanelRelayTicket } from "@exeora/protocol/panel-relay";
 import { ticketSocketUrl } from "../socket-url.js";
 import type { NavigateArgs, NavigateOptions, NavigateResult, PanelState } from "./controller.js";
-import { readPanelId } from "./selection.js";
+import { isRecord, readPanelId } from "./selection.js";
 import { navigateArgs } from "./tools.js";
 import { answerText, type CallTool } from "./transport.js";
 
@@ -246,7 +246,7 @@ export class PanelRelay {
     const deadline = command.deadline;
     this.running.set(requestId, abort);
     this.update({ busy: this.running.size });
-    let result: RelayResult;
+    let result: PanelRelayResult;
     try {
       result = await this.perform(command, abort.signal);
     } finally {
@@ -265,7 +265,7 @@ export class PanelRelay {
 
   private async perform(command: Record<string, unknown>, signal: AbortSignal) {
     const controller = this.options.controller;
-    const refuse = (message: string): RelayResult =>
+    const refuse = (message: string): PanelRelayResult =>
       bounded({ status: "error", message, state: controller.state() });
     const deadline = command.deadline;
     if (typeof deadline !== "number" || !Number.isInteger(deadline) || deadline <= 0) {
@@ -340,13 +340,6 @@ export class PanelRelay {
   }
 }
 
-/** A navigate or get_state answer, as the gateway's schema allows it. */
-export interface RelayResult {
-  status?: NavigateResult["status"];
-  message?: string;
-  state: PanelState;
-}
-
 export const TOO_MANY_PATHS =
   "The Workspace has more open or unsaved files than a reply can list, so this state is incomplete. Ask the person to close some tabs or save their edits.";
 
@@ -355,7 +348,7 @@ export const TOO_MANY_PATHS =
  * unreadable. A state that had to be cut short says so, as an error,
  * whatever the navigation did: it never passes for the whole state.
  */
-export function bounded(result: RelayResult): RelayResult {
+export function bounded(result: PanelRelayResult): PanelRelayResult {
   let cut = false;
   const paths = (items: string[]) => {
     const kept = items.filter((path) => path.length <= MAX_PATH).slice(0, MAX_PATHS);
@@ -473,8 +466,4 @@ function openSocket(url: URL): RelaySocket {
 
 function isUuid(value: unknown): value is string {
   return typeof value === "string" && UUID.test(value);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

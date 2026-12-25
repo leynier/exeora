@@ -8,6 +8,7 @@ import {
   TOOL_NAMES,
   toolFields,
 } from "@exeora/protocol";
+import ToolReference from "../../components/ToolReference.astro";
 import Doc from "../../layouts/Doc.astro";
 
 /**
@@ -103,50 +104,7 @@ const accountTools = ACCOUNT_TOOL_NAMES.map((name) => ({
     includes Git checkouts that are not connected to Exeora.
   </p>
 
-  {
-    tools.map((tool) => (
-      <section>
-        <h2 id={tool.name}>
-          <code>{tool.name}</code>
-        </h2>
-
-        <p>
-          <strong>{tool.title}</strong>
-          {tool.readOnly && <span class="text-foreground-faint"> · read only</span>}
-        </p>
-
-        <p>{tool.description}</p>
-
-        {tool.fields.length > 0 && (
-          <div class="overflow-x-auto">
-            <table>
-              <thead>
-                <tr>
-                  <th>Argument</th>
-                  <th>Type</th>
-                  <th>What it means</th>
-                </tr>
-              </thead>
-              <tbody>
-                {tool.fields.map((field) => (
-                  <tr>
-                    <td>
-                      <code>{field.name}</code>
-                      {!field.required && <span class="text-foreground-faint"> optional</span>}
-                    </td>
-                    <td>
-                      <code>{field.type}</code>
-                    </td>
-                    <td>{field.description}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
-    ))
-  }
+  {tools.map((tool) => <ToolReference tool={tool} />)}
 
   <h2 id="choosing-a-project">Choosing a project</h2>
 
@@ -172,49 +130,10 @@ const accountTools = ACCOUNT_TOOL_NAMES.map((name) => ({
 
   {
     accountTools.map((tool) => (
-      <section>
-        <h2 id={tool.name}>
-          <code>{tool.name}</code>
-        </h2>
-
-        <p>
-          <strong>{tool.title}</strong>
-          {tool.readOnly && <span class="text-foreground-faint"> · read only</span>}
-          {tool.name === "list_projects" && (
-            <span class="text-foreground-faint"> · account URL only</span>
-          )}
-        </p>
-
-        <p>{tool.description}</p>
-
-        {tool.fields.length > 0 && (
-          <div class="overflow-x-auto">
-            <table>
-              <thead>
-                <tr>
-                  <th>Argument</th>
-                  <th>Type</th>
-                  <th>What it means</th>
-                </tr>
-              </thead>
-              <tbody>
-                {tool.fields.map((field) => (
-                  <tr>
-                    <td>
-                      <code>{field.name}</code>
-                      {!field.required && <span class="text-foreground-faint"> optional</span>}
-                    </td>
-                    <td>
-                      <code>{field.type}</code>
-                    </td>
-                    <td>{field.description}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
+      <ToolReference
+        tool={tool}
+        note={tool.name === "list_projects" ? "account URL only" : undefined}
+      />
     ))
   }
 
