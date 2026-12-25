@@ -10,6 +10,8 @@ If the stream cannot acknowledge the intent, `beginAudit` falls back to D1 `audi
 - Stream acknowledgement means ingestion, not that the sink has already made the row queryable. The configured schema must match the producer: Pipelines can acknowledge invalid records and later drop them. Keep the stream schema and `AUDIT_SCHEMA_VERSION` aligned and monitor sink/user-error metrics.
 - Delivery is at-least-once. Lost acknowledgements may create duplicates; all copies preserve the event id and execution-start timestamp.
 - The existing five-minute sweeper still leases retry batches, recovers interrupted D1-backed intents, and backs off failed sends. Acknowledged outbox rows now expire after **24 hours**, rather than seven days. Undelivered rows are retained for recovery, not silently discarded at that deadline.
+- One sweep drains the backlog: batches of 50 rows, those due for longest first, each claimed, sent and settled before the next, until none is due, two minutes have passed or 1,000 batches were sent. It stops at the first refusal, so a stream that is down gets one send per sweep. A finished call only sends its own row.
+- A refused batch comes back together. When a sweep starts on rows refused five times or more, its batches start at one row and double, which separates a row the stream will never take from the rows around it.
 - No arguments or tool output are stored. The optional workspace fields keep their frozen `worktree_*` warehouse names.
 
 Cloudflare documents the acknowledgement contract at <https://developers.cloudflare.com/pipelines/streams/writing-to-streams/>. Ingestion volume is roughly twice the old one-event model; the saving is avoiding multiple indexed D1 writes per healthy call, not free storage or zero-cost requests.
