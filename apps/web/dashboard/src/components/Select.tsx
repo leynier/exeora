@@ -157,8 +157,11 @@ export function Select({
         }}
         // Tabbing out of the menu should close it, but focus moving between
         // options must not. React's onBlur is focusout, so it sees both.
+        // Nothing taking the focus is not leaving: Safari does not focus a button
+        // that is clicked, so pressing an option only blurs the focused one. A
+        // click elsewhere is the popover's own to dismiss.
         onBlur={(event) => {
-          if (!event.relatedTarget || !event.currentTarget.contains(event.relatedTarget)) {
+          if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) {
             panel.current?.hidePopover();
           }
         }}

@@ -175,8 +175,11 @@ export function SourceControlBranchPicker({
         role="dialog"
         aria-label="Branches"
         className="popover-panel border-border bg-surface-elevated fixed inset-auto m-0 flex max-h-[28rem] w-80 flex-col overflow-hidden rounded-lg border shadow-xl shadow-black/40"
+        // Nothing taking the focus is not leaving: Safari does not focus a button
+        // that is clicked, so pressing a branch only blurs the focused one. A
+        // click elsewhere is the popover's own to dismiss.
         onBlur={(event) => {
-          if (!event.relatedTarget || !event.currentTarget.contains(event.relatedTarget)) {
+          if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) {
             close();
           }
         }}
