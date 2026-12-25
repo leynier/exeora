@@ -32,7 +32,6 @@ import type { WorkspaceContext } from "../workspace/context.js";
 import { workspacePrefs } from "../workspace/workspacePrefs.js";
 import { ExplorerDialogs, type NameRequest } from "./ExplorerDialogs.js";
 import {
-  baseName,
   buildTree,
   type ExplorerNode,
   joinPath,
@@ -339,6 +338,3 @@ export function Explorer({ ctx }: { ctx: WorkspaceContext }) {
     </div>
   );
 }
-
-/** Both dialogs, so the panel has one thing to mount. */
-export { baseName };

@@ -108,23 +108,6 @@ export function treeKey<T>(
   }
 }
 
-/** The ids of every ancestor of `id`, nearest last, or null when it is not in the tree. */
-export function ancestorsOf<T>(roots: readonly TreeNode<T>[], id: string): string[] | null {
-  const path: string[] = [];
-  const find = (nodes: readonly TreeNode<T>[]): boolean => {
-    for (const node of nodes) {
-      if (node.id === id) return true;
-      if (node.children) {
-        path.push(node.id);
-        if (find(node.children)) return true;
-        path.pop();
-      }
-    }
-    return false;
-  };
-  return find(roots) ? path : null;
-}
-
 /** Whether `candidate` is `id` or lies under it: what a folder cannot be moved into. */
 export function isWithin(id: string, candidate: string): boolean {
   return candidate === id || candidate.startsWith(`${id}/`);

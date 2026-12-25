@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import type { GitFileState } from "../../api.js";
 import type { FileTreeEntry } from "../../api-types-workspace.js";
 import {
-  ancestors,
   buildTree,
   fileKind,
   joinPath,
@@ -66,8 +65,6 @@ describe("paths", () => {
     expect(parentOf("a")).toBe(".");
     expect(joinPath(".", "x")).toBe("x");
     expect(joinPath("a/b", "x")).toBe("a/b/x");
-    expect(ancestors("a/b/c.txt")).toEqual(["a", "a/b"]);
-    expect(ancestors("c.txt")).toEqual([]);
   });
 });
 

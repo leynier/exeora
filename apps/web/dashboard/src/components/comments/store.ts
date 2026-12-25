@@ -135,11 +135,6 @@ export class CommentStore {
     this.set({ drafts: [], publishing: new Set(), error: null }, true);
   }
 
-  /** Shows a sentence about the waiting comments, or clears it. */
-  report(error: string | null): void {
-    this.set({ error });
-  }
-
   dismissError(): void {
     this.set({ error: null });
   }

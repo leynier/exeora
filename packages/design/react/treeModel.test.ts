@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ancestorsOf, flatten, isWithin, type TreeNode, treeKey } from "./treeModel.js";
+import { flatten, isWithin, type TreeNode, treeKey } from "./treeModel.js";
 
 const roots: TreeNode<null>[] = [
   {
@@ -58,14 +58,6 @@ describe("treeKey", () => {
     expect(treeKey(open, 0, "r")).toEqual({ focus: 3 });
     expect(treeKey(open, 3, "s")).toEqual({ focus: 0 });
     expect(treeKey(open, 0, "z")).toBeNull();
-  });
-});
-
-describe("ancestorsOf", () => {
-  it("lists the branches above a node", () => {
-    expect(ancestorsOf(roots, "src/a.ts")).toEqual(["src"]);
-    expect(ancestorsOf(roots, "src")).toEqual([]);
-    expect(ancestorsOf(roots, "missing")).toBeNull();
   });
 });
 

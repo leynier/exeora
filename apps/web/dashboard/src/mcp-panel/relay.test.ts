@@ -27,10 +27,8 @@ class FakeSocket implements RelaySocket {
   readyState = 1;
   sent: Record<string, unknown>[] = [];
   closed = false;
-  onopen: RelaySocket["onopen"] = null;
   onmessage: RelaySocket["onmessage"] = null;
   onclose: RelaySocket["onclose"] = null;
-  onerror: RelaySocket["onerror"] = null;
   constructor(readonly url: URL) {}
   send(data: string) {
     this.sent.push(JSON.parse(data));

@@ -9,7 +9,7 @@ export type ShipStep =
   | "push"
   | "pull_request";
 
-export type ShipStepState = "pending" | "running" | "done" | "skipped" | "failed";
+export type ShipStepState = "pending" | "running" | "done" | "failed";
 
 /**
  * What shipping has to do from here, in order, and what each step needs.
@@ -21,17 +21,16 @@ export type ShipStepState = "pending" | "running" | "done" | "skipped" | "failed
 export function shipPlan(
   status: Pick<GitStatus, "files" | "head" | "upstream" | "remotes">,
   base: string,
-): { steps: ShipStep[]; onBase: boolean; hasChanges: boolean; hasStaged: boolean } {
+): { steps: ShipStep[] } {
   const staged = status.files.some((file) => file.index !== "." && file.index !== "?");
   const unstaged = status.files.some((file) => file.worktree !== "." || file.kind === "untracked");
-  const onBase = status.head === base;
   const steps: ShipStep[] = [];
   if (unstaged) steps.push("stage");
   if (staged || unstaged) steps.push("commit_message");
-  if (onBase) steps.push("branch");
+  if (status.head === base) steps.push("branch");
   if (staged || unstaged) steps.push("commit");
   steps.push("pr_text", "push", "pull_request");
-  return { steps, onBase, hasChanges: staged || unstaged, hasStaged: staged };
+  return { steps };
 }
 
 /** A branch name from a commit subject: lower case, dashes, at most 48 characters. */

@@ -9,7 +9,6 @@
 export { BottomBar, type BottomBarItem } from "./BottomBar.js";
 export { ContextMenu, type ContextMenuHandle, useContextMenu } from "./ContextMenu.js";
 export { FileIcon } from "./FileIcon.js";
-export { fileIconId } from "./fileIconModel.js";
 export { IconButton, type IconButtonProps } from "./IconButton.js";
 export { MenuPanel } from "./MenuPanel.js";
 export { isMenuAction, type MenuAction, type MenuEntry, menuStep } from "./menu.js";
@@ -19,13 +18,4 @@ export { SplitButton } from "./SplitButton.js";
 export { type TabItem, Tabs } from "./Tabs.js";
 export { Tooltip } from "./Tooltip.js";
 export { TreeView } from "./TreeView.js";
-export { iconButtonClass, iconClass, menuItemClass, menuPanelClass } from "./tokens.js";
-export {
-  ancestorsOf,
-  flatten,
-  isWithin,
-  type TreeKeyResult,
-  type TreeNode,
-  treeKey,
-  type VisibleNode,
-} from "./treeModel.js";
+export { isWithin, type TreeNode } from "./treeModel.js";

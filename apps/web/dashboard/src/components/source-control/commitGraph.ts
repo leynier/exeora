@@ -20,7 +20,6 @@ export type GraphEdge = {
 };
 
 export type GraphRow = {
-  oid: string;
   /** The lane the commit sits on. */
   lane: number;
   /** Lines from this row down to the next. */
@@ -79,7 +78,7 @@ export function commitGraph(commits: readonly Pick<GitCommit, "oid" | "parents">
 
     // Trailing lanes that ended are trimmed so the graph does not keep their width.
     while (lanes.length > 0 && lanes[lanes.length - 1] === null) lanes.pop();
-    rows.push({ oid: commit.oid, lane, edges, width: Math.max(before, lanes.length, lane + 1) });
+    rows.push({ lane, edges, width: Math.max(before, lanes.length, lane + 1) });
   }
   return rows;
 }

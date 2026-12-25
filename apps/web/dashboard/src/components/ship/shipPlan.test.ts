@@ -23,7 +23,6 @@ describe("shipPlan", () => {
       "push",
       "pull_request",
     ]);
-    expect(plan.onBase).toBe(true);
   });
 
   it("skips staging with everything staged, and the branch off the base", () => {
@@ -40,7 +39,6 @@ describe("shipPlan", () => {
       "main",
     );
     expect(plan.steps).toEqual(["pr_text", "push", "pull_request"]);
-    expect(plan.hasChanges).toBe(false);
   });
 });
 
