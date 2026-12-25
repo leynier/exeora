@@ -222,14 +222,14 @@ export async function revokeGrantsAfter(
   return true;
 }
 
-/** Drops the grants a client holds for the account endpoint, and only those. */
+/** Drops the grants a client holds for the account endpoint, and only those. False when some are left. */
 export async function revokeAccountGrants(
   env: Env,
   userId: string,
   clientId: string,
-): Promise<void> {
+): Promise<boolean> {
   await endAllProjects(env, { userId, clientId });
-  await revokeGrants(
+  return revokeGrants(
     env,
     userId,
     (grant) =>
