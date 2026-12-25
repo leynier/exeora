@@ -17,6 +17,7 @@ mod status;
 mod tests;
 #[cfg(test)]
 mod tests_v2;
+mod untracked;
 
 pub(crate) use run::{GitOutput, NON_INTERACTIVE_SSH, invalid, required_string, run_git};
 

@@ -66,7 +66,7 @@ impl GitWorkspace {
 
     /// `git diff` never shows a file the index does not know. Compared with
     /// the null device, a new file reads as all additions.
-    async fn untracked_patch(
+    pub(super) async fn untracked_patch(
         &self,
         root: &Path,
         relative: &str,
@@ -115,7 +115,7 @@ impl GitWorkspace {
     }
 
     /// The whole working tree or index as one patch. Untracked files are
-    /// appended one by one, as far as the output cap allows.
+    /// appended in the order git lists them, as far as the output cap allows.
     pub(super) async fn diff_all(
         &self,
         root: &Path,
@@ -151,18 +151,9 @@ impl GitWorkspace {
                 )
                 .await?;
             ensure_success(&listed)?;
-            for entry in listed.stdout.split(|byte| *byte == 0) {
-                if entry.is_empty() {
-                    continue;
-                }
-                if patch.len() >= MAX_GIT_OUTPUT {
-                    untracked_omitted = true;
-                    break;
-                }
-                let relative = String::from_utf8_lossy(entry).into_owned();
-                let file = self.untracked_patch(root, &relative, cancel).await?;
-                patch.extend_from_slice(&file.stdout);
-            }
+            untracked_omitted = self
+                .append_untracked(root, &listed.stdout, &mut patch, cancel)
+                .await?;
         }
         let (patch, truncated) = bounded_patch(&patch, MAX_GIT_OUTPUT);
         Ok(json!({
