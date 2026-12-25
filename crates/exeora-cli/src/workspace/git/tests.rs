@@ -3,6 +3,7 @@
 use super::{
     GitWorkspace,
     status::{ahead_of_upstream, parse_status, parse_worktree_list},
+    tests_v2::{cloned, git, init},
 };
 use crate::error::ErrorCode;
 use serde_json::{Value, json};
@@ -13,47 +14,7 @@ use tokio_util::sync::CancellationToken;
 #[tokio::test]
 async fn names_what_the_remote_does_not_have() {
     let dir = tempdir().unwrap();
-    let origin = dir.path().join("origin.git");
-    let seed = dir.path().join("seed");
-    let clone = dir.path().join("clone");
-    let git = |cwd: &std::path::Path, args: &[&str]| {
-        assert!(
-            Command::new("git")
-                .current_dir(cwd)
-                .args(["-c", "user.name=t", "-c", "user.email=t@example.test"])
-                .args(args)
-                .status()
-                .unwrap()
-                .success(),
-            "git {args:?}"
-        );
-    };
-    git(
-        dir.path(),
-        &[
-            "init",
-            "-q",
-            "--bare",
-            "-b",
-            "main",
-            origin.to_str().unwrap(),
-        ],
-    );
-    git(
-        dir.path(),
-        &["init", "-q", "-b", "main", seed.to_str().unwrap()],
-    );
-    git(&seed, &["commit", "-q", "--allow-empty", "-m", "initial"]);
-    git(&seed, &["push", "-q", origin.to_str().unwrap(), "main"]);
-    git(
-        dir.path(),
-        &[
-            "clone",
-            "-q",
-            origin.to_str().unwrap(),
-            clone.to_str().unwrap(),
-        ],
-    );
+    let [origin, seed, clone] = cloned(dir.path());
 
     let workspace = GitWorkspace::new();
     let cancel = CancellationToken::new();
@@ -155,20 +116,7 @@ fn parses_porcelain_worktree_list_including_detached_heads() {
 #[tokio::test]
 async fn stages_commits_and_only_deletes_verified_untracked_files() {
     let directory = tempdir().unwrap();
-    for args in [
-        vec!["init", "-q"],
-        vec!["config", "user.name", "Exeora Test"],
-        vec!["config", "user.email", "test@exeora.dev"],
-    ] {
-        assert!(
-            Command::new("git")
-                .current_dir(directory.path())
-                .args(args)
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
+    init(directory.path());
     fs::write(directory.path().join("tracked.txt"), "one\n").unwrap();
     let workspace = GitWorkspace::new();
     let cancel = CancellationToken::new();
@@ -218,21 +166,11 @@ async fn stages_commits_and_only_deletes_verified_untracked_files() {
 #[tokio::test]
 async fn diffs_untracked_files_and_switches_to_a_created_branch() {
     let directory = tempdir().unwrap();
-    for args in [
-        vec!["init", "-q", "-b", "main"],
-        vec!["config", "user.name", "Exeora Test"],
-        vec!["config", "user.email", "test@exeora.dev"],
-        vec!["commit", "-q", "--allow-empty", "-m", "initial"],
-    ] {
-        assert!(
-            Command::new("git")
-                .current_dir(directory.path())
-                .args(args)
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
+    init(directory.path());
+    git(
+        directory.path(),
+        &["commit", "-q", "--allow-empty", "-m", "initial"],
+    );
     fs::create_dir(directory.path().join("src")).unwrap();
     fs::write(directory.path().join("src/new.txt"), "first line\n").unwrap();
     let workspace = GitWorkspace::new();
@@ -278,38 +216,11 @@ async fn scopes_a_registered_subdirectory_and_refuses_external_staged_files() {
     let other = directory.path().join("other");
     fs::create_dir_all(&app).unwrap();
     fs::create_dir_all(&other).unwrap();
-    for args in [
-        vec!["init", "-q"],
-        vec!["config", "user.name", "Exeora Test"],
-        vec!["config", "user.email", "test@exeora.dev"],
-    ] {
-        assert!(
-            Command::new("git")
-                .current_dir(directory.path())
-                .args(args)
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
+    init(directory.path());
     fs::write(app.join("inside.txt"), "one\n").unwrap();
     fs::write(other.join("outside.txt"), "one\n").unwrap();
-    assert!(
-        Command::new("git")
-            .current_dir(directory.path())
-            .args(["add", "."])
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        Command::new("git")
-            .current_dir(directory.path())
-            .args(["commit", "-qm", "initial"])
-            .status()
-            .unwrap()
-            .success()
-    );
+    git(directory.path(), &["add", "."]);
+    git(directory.path(), &["commit", "-qm", "initial"]);
 
     fs::write(app.join("inside.txt"), "two\n").unwrap();
     fs::write(other.join("outside.txt"), "two\n").unwrap();
@@ -346,14 +257,7 @@ async fn scopes_a_registered_subdirectory_and_refuses_external_staged_files() {
         )
         .await
         .unwrap();
-    assert!(
-        Command::new("git")
-            .current_dir(directory.path())
-            .args(["add", "other/outside.txt"])
-            .status()
-            .unwrap()
-            .success()
-    );
+    git(directory.path(), &["add", "other/outside.txt"]);
     let refused = workspace
         .execute(
             &app,
@@ -364,13 +268,9 @@ async fn scopes_a_registered_subdirectory_and_refuses_external_staged_files() {
         .unwrap_err();
     assert_eq!(refused.code, ErrorCode::Forbidden);
 
-    assert!(
-        Command::new("git")
-            .current_dir(directory.path())
-            .args(["restore", "--staged", "--", "other/outside.txt"])
-            .status()
-            .unwrap()
-            .success()
+    git(
+        directory.path(),
+        &["restore", "--staged", "--", "other/outside.txt"],
     );
     workspace
         .execute(
@@ -401,50 +301,19 @@ async fn keeps_git_worktree_status_diff_and_index_isolated() {
     let main = directory.path().join("main");
     let feature = directory.path().join("feature");
     fs::create_dir_all(&main).unwrap();
-    for args in [
-        vec!["init", "-q"],
-        vec!["config", "user.name", "Exeora Test"],
-        vec!["config", "user.email", "test@exeora.dev"],
-    ] {
-        assert!(
-            Command::new("git")
-                .current_dir(&main)
-                .args(args)
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
+    init(&main);
     fs::write(main.join("shared.txt"), "base\n").unwrap();
-    assert!(
-        Command::new("git")
-            .current_dir(&main)
-            .args(["add", "shared.txt"])
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        Command::new("git")
-            .current_dir(&main)
-            .args(["commit", "-qm", "initial"])
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        Command::new("git")
-            .current_dir(&main)
-            .args([
-                "worktree",
-                "add",
-                "-qb",
-                "feature",
-                feature.to_str().unwrap()
-            ])
-            .status()
-            .unwrap()
-            .success()
+    git(&main, &["add", "shared.txt"]);
+    git(&main, &["commit", "-qm", "initial"]);
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "feature",
+            feature.to_str().unwrap(),
+        ],
     );
 
     fs::write(main.join("shared.txt"), "main change\n").unwrap();

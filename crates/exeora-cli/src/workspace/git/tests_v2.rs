@@ -5,11 +5,15 @@
 use crate::{error::ErrorCode, workspace::WorkspaceEngine};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 use tempfile::{TempDir, tempdir};
 use tokio_util::sync::CancellationToken;
 
-fn git(cwd: &Path, args: &[&str]) {
+pub(super) fn git(cwd: &Path, args: &[&str]) {
     let output = Command::new("git")
         .current_dir(cwd)
         .args(["-c", "user.name=t", "-c", "user.email=t@example.test"])
@@ -32,12 +36,49 @@ fn git_stdout(cwd: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
+/// An empty repository on `main` whose commits have an author.
+pub(super) fn init(cwd: &Path) {
+    git(cwd, &["init", "-q", "-b", "main"]);
+    git(cwd, &["config", "user.name", "Exeora Test"]);
+    git(cwd, &["config", "user.email", "test@exeora.dev"]);
+}
+
+/// A bare origin with one commit, the repository it was pushed from, and a
+/// clone of it.
+pub(super) fn cloned(dir: &Path) -> [PathBuf; 3] {
+    let origin = dir.join("origin.git");
+    let seed = dir.join("seed");
+    let clone = dir.join("clone");
+    git(
+        dir,
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "-b",
+            "main",
+            origin.to_str().unwrap(),
+        ],
+    );
+    git(dir, &["init", "-q", "-b", "main", seed.to_str().unwrap()]);
+    git(&seed, &["commit", "-q", "--allow-empty", "-m", "initial"]);
+    git(&seed, &["push", "-q", origin.to_str().unwrap(), "main"]);
+    git(
+        dir,
+        &[
+            "clone",
+            "-q",
+            origin.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    [origin, seed, clone]
+}
+
 /// A repository on `main` with one commit of `README.md`.
 fn repo() -> TempDir {
     let dir = tempdir().unwrap();
-    git(dir.path(), &["init", "-q", "-b", "main"]);
-    git(dir.path(), &["config", "user.name", "Exeora Test"]);
-    git(dir.path(), &["config", "user.email", "test@exeora.dev"]);
+    init(dir.path());
     fs::write(dir.path().join("README.md"), "hello\n").unwrap();
     git(dir.path(), &["add", "."]);
     git(dir.path(), &["commit", "-qm", "initial"]);
@@ -309,35 +350,7 @@ async fn stashes_amends_and_discards_everything() {
 #[tokio::test]
 async fn syncs_with_a_remote_in_one_go() {
     let dir = tempdir().unwrap();
-    let origin = dir.path().join("origin.git");
-    let seed = dir.path().join("seed");
-    let clone = dir.path().join("clone");
-    git(
-        dir.path(),
-        &[
-            "init",
-            "-q",
-            "--bare",
-            "-b",
-            "main",
-            origin.to_str().unwrap(),
-        ],
-    );
-    git(
-        dir.path(),
-        &["init", "-q", "-b", "main", seed.to_str().unwrap()],
-    );
-    git(&seed, &["commit", "-q", "--allow-empty", "-m", "initial"]);
-    git(&seed, &["push", "-q", origin.to_str().unwrap(), "main"]);
-    git(
-        dir.path(),
-        &[
-            "clone",
-            "-q",
-            origin.to_str().unwrap(),
-            clone.to_str().unwrap(),
-        ],
-    );
+    let [origin, seed, clone] = cloned(dir.path());
     git(&clone, &["config", "user.name", "Exeora Test"]);
     git(&clone, &["config", "user.email", "test@exeora.dev"]);
     git(&clone, &["config", "pull.rebase", "false"]);
