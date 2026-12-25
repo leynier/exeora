@@ -25,10 +25,13 @@ use std::{
     collections::VecDeque,
     fs,
     io::{Cursor, Read, Write},
+    ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
 };
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{
+    IsNormalized, UnicodeNormalization, char::canonical_combining_class, is_nfkc_quick,
+};
 
 const ALWAYS_SKIP: [&str; 5] = [".git", "node_modules", ".wrangler", "dist", ".astro"];
 
@@ -609,16 +612,16 @@ pub(crate) fn replace_unique(
         .is_some_and(|crlf| content.find('\n') == Some(crlf + 1));
     let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
     let old = old_string.replace("\r\n", "\n").replace('\r', "\n");
-    let (base, index, length) = unique_match(&normalized, &old, path)?;
-    let mut changed = base.clone();
-    changed.replace_range(index..index + length, new_string);
+    let region = unique_match(&normalized, &old, path)?;
+    let mut changed = normalized.clone();
+    changed.replace_range(region, new_string);
     let restored = if crlf {
         changed.replace('\n', "\r\n")
     } else {
         changed.clone()
     };
     let display = relative_string(path);
-    let diff = TextDiff::from_lines(&base, &changed)
+    let diff = TextDiff::from_lines(&normalized, &changed)
         .unified_diff()
         .header(&display, &display)
         .to_string();
@@ -628,45 +631,126 @@ pub(crate) fn replace_unique(
     })
 }
 
-fn unique_match(
-    content: &str,
-    old: &str,
-    path: &Path,
-) -> Result<(String, usize, usize), ExeoraError> {
+/// Where the requested text is: its only exact occurrence or, failing that, the
+/// only one that differs just in Unicode compatibility forms and trailing
+/// whitespace. The range is of `content` itself, so what is outside it is never
+/// rewritten.
+fn unique_match(content: &str, old: &str, path: &Path) -> Result<Range<usize>, ExeoraError> {
     let finder = memmem::Finder::new(old);
     let hits: Vec<usize> = finder.find_iter(content.as_bytes()).take(2).collect();
-    if hits.len() == 1 {
-        return Ok((content.to_owned(), hits[0], old.len()));
+    if let [index] = hits.as_slice() {
+        return Ok(*index..index + old.len());
     }
-    let fuzzy_content: String = content
-        .nfkc()
-        .collect::<String>()
-        .lines()
-        .map(str::trim_end)
-        .collect::<Vec<_>>()
-        .join("\n");
-    let fuzzy_old: String = old
-        .nfkc()
-        .collect::<String>()
-        .lines()
-        .map(str::trim_end)
-        .collect::<Vec<_>>()
-        .join("\n");
-    let fuzzy_hits: Vec<usize> = memmem::Finder::new(&fuzzy_old)
-        .find_iter(fuzzy_content.as_bytes())
+    let loose = LooseText::new(content);
+    let loose_old = loosen(old);
+    let hits: Vec<usize> = memmem::Finder::new(&loose_old)
+        .find_iter(loose.text.as_bytes())
         .take(2)
         .collect();
-    match fuzzy_hits.as_slice() {
-        [index] => Ok((fuzzy_content, *index, fuzzy_old.len())),
-        [] => Err(ExeoraError::tool(format!(
+    let not_found = || {
+        ExeoraError::tool(format!(
             "Could not find the requested text in {}.",
             relative_string(path)
-        ))),
+        ))
+    };
+    match hits.as_slice() {
+        [index] => loose
+            .original(*index..index + loose_old.len(), old)
+            .ok_or_else(not_found),
+        [] => Err(not_found()),
         _ => Err(ExeoraError::tool(format!(
             "The requested text appears more than once in {}. Include surrounding lines to make it unique.",
             relative_string(path)
         ))),
     }
+}
+
+/// NFKC, with the whitespace at the end of every line gone.
+fn loosen(text: &str) -> String {
+    text.split('\n')
+        .map(|line| line.trim_end().nfkc().collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A text as `loosen` leaves it, and where each piece of it came from.
+struct LooseText {
+    text: String,
+    /// Offsets into `text` and the original, both ascending. Two entries share
+    /// an offset into `text` around whitespace that was dropped.
+    boundaries: Vec<(usize, usize)>,
+}
+
+impl LooseText {
+    fn new(content: &str) -> Self {
+        let mut text = String::with_capacity(content.len() + 1);
+        let mut boundaries = Vec::new();
+        let mut start = 0;
+        for line in content.split_inclusive('\n') {
+            let body = line.strip_suffix('\n').unwrap_or(line);
+            let kept = body.trim_end();
+            let mut piece = 0;
+            for (index, character) in kept.char_indices() {
+                if index > piece && starts_piece(character) {
+                    boundaries.push((text.len(), start + piece));
+                    text.extend(kept[piece..index].nfkc());
+                    piece = index;
+                }
+            }
+            if !kept.is_empty() {
+                boundaries.push((text.len(), start + piece));
+                text.extend(kept[piece..].nfkc());
+            }
+            boundaries.push((text.len(), start + kept.len()));
+            if kept.len() < body.len() {
+                boundaries.push((text.len(), start + body.len()));
+            }
+            // Also after a last line that has no newline, so that text requested
+            // with one still finds it.
+            text.push('\n');
+            start += line.len();
+        }
+        boundaries.push((text.len(), content.len()));
+        Self { text, boundaries }
+    }
+
+    /// The range of the original behind a match of `old`, or none when the match
+    /// begins or ends inside a character: part of `½` cannot be replaced.
+    fn original(&self, found: Range<usize>, old: &str) -> Option<Range<usize>> {
+        let first = |offset| {
+            let index = self.boundaries.partition_point(|entry| entry.0 < offset);
+            let entry = self.boundaries.get(index)?;
+            (entry.0 == offset).then_some(entry.1)
+        };
+        let last = |offset| {
+            let index = self.boundaries.partition_point(|entry| entry.0 <= offset);
+            let entry = self.boundaries.get(index.checked_sub(1)?)?;
+            (entry.0 == offset).then_some(entry.1)
+        };
+        // Whitespace at the end of the last line belongs to the match only when
+        // the request had some there too.
+        let trailing =
+            old.ends_with(|character: char| character != '\n' && character.is_whitespace());
+        let end = if trailing {
+            last(found.end)
+        } else {
+            first(found.end)
+        }?;
+        Some(last(found.start)?..end)
+    }
+}
+
+/// Whether normalizing the text before this character and the text from it on
+/// separately gives the same as normalizing them together.
+fn starts_piece(character: char) -> bool {
+    character.is_ascii()
+        || std::iter::once(character)
+            .nfkd()
+            .next()
+            .is_some_and(|first| {
+                canonical_combining_class(first) == 0
+                    && is_nfkc_quick(std::iter::once(first)) == IsNormalized::Yes
+            })
 }
 
 struct TextWindow {
@@ -770,8 +854,96 @@ pub(crate) fn join_error(error: tokio::task::JoinError) -> ExeoraError {
 
 #[cfg(test)]
 mod tests {
-    use super::scan_text_window;
-    use std::io::Cursor;
+    use super::{LooseText, loosen, replace_unique, scan_text_window};
+    use std::{io::Cursor, path::Path};
+    use unicode_normalization::UnicodeNormalization;
+
+    fn replaced(raw: &str, old: &str, new: &str) -> Result<String, String> {
+        replace_unique(raw, old, new, Path::new("a.txt"))
+            .map(|replaced| replaced.written)
+            .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn a_loose_match_changes_only_the_text_it_matched() {
+        // Trailing spaces, compatibility characters and the last newline of the
+        // rest of the file are not the edit's to touch.
+        let raw = "half \u{bd}  \nfoo(\u{a0}a )\t\nbar\nkept \u{fb01}  \n";
+        assert_eq!(
+            replaced(raw, "foo( a )\nbar", "baz").unwrap(),
+            "half \u{bd}  \nbaz\nkept \u{fb01}  \n"
+        );
+        let diff = replace_unique(raw, "foo( a )\nbar", "baz", Path::new("a.txt"))
+            .unwrap()
+            .diff;
+        assert!(diff.contains("-foo(\u{a0}a )\t\n"), "{diff}");
+        assert!(diff.contains(" half \u{bd}  \n"), "{diff}");
+    }
+
+    #[test]
+    fn a_loose_match_ends_where_the_requested_text_does() {
+        for (raw, old, new, expected) in [
+            // The newline is part of the match, so it is not doubled.
+            ("a \nb\nc", "a\nb\n", "x\n", "x\nc"),
+            // At the end of a file with no newline there is none to replace.
+            ("a \nb", "a\nb\n", "x\n", "x\n"),
+            // Trailing whitespace goes only when it was asked for.
+            ("a \nb\t\nc", "a\nb", "x", "x\t\nc"),
+            ("a \nb\t\nc", "a\nb  ", "x", "x\nc"),
+            // A match that begins with the line break leaves the line before it.
+            ("k  \na \nb", "\na\nb", "\nx", "k  \nx"),
+            (
+                "\u{feff}a \r\nb\r\nc\r\n",
+                "a\nb",
+                "x",
+                "\u{feff}x\r\nc\r\n",
+            ),
+            // Characters that compose are matched whole.
+            ("e\u{301} \nz", "\u{e9}\nz", "x", "x"),
+        ] {
+            assert_eq!(replaced(raw, old, new).as_deref(), Ok(expected), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn a_loose_match_inside_a_character_or_in_two_places_is_refused() {
+        assert!(
+            replaced("\u{bd} \nz", "2\nz", "x")
+                .unwrap_err()
+                .contains("Could not find")
+        );
+        assert!(
+            replaced("a \nb\na \nb", "a\nb", "x")
+                .unwrap_err()
+                .contains("more than once")
+        );
+        assert!(
+            replaced("a", "b", "x")
+                .unwrap_err()
+                .contains("Could not find")
+        );
+    }
+
+    #[test]
+    fn pieces_add_up_to_the_text_normalized_whole() {
+        for text in [
+            "plain \n\n  text\t",
+            "e\u{301}\u{323} \u{1100}\u{1161}\u{11a8} \u{ac00}\u{11a8}\n\u{bd}\u{fb01}\u{ff76}\u{ff9e}",
+            "\u{9c7}\u{9be} \u{b4}\u{301}\u{fdfa} \u{3000}\n\u{301}x",
+        ] {
+            let whole = loosen(text);
+            assert_eq!(LooseText::new(text).text.trim_end_matches('\n'), whole);
+            assert_eq!(
+                whole,
+                text.nfkc()
+                    .collect::<String>()
+                    .lines()
+                    .map(str::trim_end)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+        }
+    }
 
     #[test]
     fn scans_only_the_requested_lines_but_counts_the_whole_file() {
