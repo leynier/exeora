@@ -75,10 +75,10 @@ export async function dispatchToDevice(
   // resolves the device and the policy for it.
   //
   // A call that arrived there without a client id resolves to nothing rather
-  // than falling back to `resolveTarget`, which lets an unknown client through
-  // by design. That default is right for a token bound to one project's URL and
-  // wrong here, where the client is the whole access list: falling back would
-  // turn "we cannot tell who this is" into "reach any project on the account".
+  // than falling back to `resolveTarget`, which serves a caller that names no
+  // client. That is right for a token bound to one project's URL and wrong here,
+  // where the client is the whole access list: falling back would turn "we
+  // cannot tell who this is" into "reach any project on the account".
   const project =
     endpoint === "account"
       ? caller.clientId
