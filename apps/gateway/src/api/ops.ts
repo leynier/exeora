@@ -5,6 +5,7 @@ import { isMetadataDocumentClient, stillAuthorized } from "../clients.js";
 import { db, schema } from "../db/client.js";
 import { moveDefaultLocationStatements } from "../locations-default.js";
 import { isCliClient, isFirstPartyUiClient } from "../oauth/clients.js";
+import { deleteOAuthClient } from "../oauth/delete-client.js";
 import { forgetExtensionConsent } from "../oauth/extension.js";
 
 /**
@@ -293,7 +294,7 @@ export async function forgetOAuthClient(env: Env, clientId: string): Promise<voi
 
     if ((await isCliClient(env, clientId)) || (await isFirstPartyUiClient(env, clientId))) return;
 
-    await env.OAUTH_PROVIDER.deleteClient(clientId);
+    await deleteOAuthClient(env, clientId);
   } catch {
     // The client is already gone from the user's account; a stale registration
     // in KV is not worth failing the deletion they asked for.

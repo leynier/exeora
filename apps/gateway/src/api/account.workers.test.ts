@@ -50,9 +50,6 @@ function provider(grants: Array<{ id: string; clientId: string; userId: string }
       revokeGrant: async (grantId: string) => {
         recorded.revoked.push(grantId);
       },
-      deleteClient: async (clientId: string) => {
-        recorded.deleted.push(clientId);
-      },
       lookupClient: async (clientId: string) => ({ clientId }),
     },
     OAUTH_KV: {
@@ -64,11 +61,14 @@ function provider(grants: Array<{ id: string; clientId: string; userId: string }
             : null,
       put: async () => undefined,
       list: async ({ prefix }: { prefix: string }) => ({
-        keys: [{ name: `${prefix}helnfgncjgikiojakjdfppmmflbdjamo` }],
+        keys: prefix.startsWith("extension_consent:")
+          ? [{ name: `${prefix}helnfgncjgikiojakjdfppmmflbdjamo` }]
+          : [],
         list_complete: true,
       }),
       delete: async (key: string) => {
-        recorded.forgotten.push(key);
+        if (key.startsWith("client:")) recorded.deleted.push(key.slice("client:".length));
+        else recorded.forgotten.push(key);
       },
     },
   };

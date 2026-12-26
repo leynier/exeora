@@ -55,9 +55,6 @@ export function provider(
       revokeGrant: async (grantId: string) => {
         recorded.revoked.push(grantId);
       },
-      deleteClient: async (clientId: string) => {
-        recorded.deleted.push(clientId);
-      },
       lookupClient: async (clientId: string) => ({ clientId }),
     },
     // The two first-party ids are already registered, so asking for them is a
@@ -70,6 +67,12 @@ export function provider(
             ? DASHBOARD_CLIENT
             : null,
       put: async () => undefined,
+      // Unregistering a client goes through the real provider, which looks for
+      // its grants here and then removes its record.
+      list: async () => ({ keys: [], list_complete: true }),
+      delete: async (key: string) => {
+        recorded.deleted.push(key.replace(/^client:/, ""));
+      },
     },
   };
 
