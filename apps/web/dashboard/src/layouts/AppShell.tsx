@@ -180,6 +180,9 @@ export function AppShell() {
           {failed && (
             <ErrorBanner
               error={failed.error}
+              {...(failed.data === undefined
+                ? {}
+                : { title: "Could not refresh. What you see may be out of date." })}
               onRetry={() => {
                 void failed.refetch();
               }}
