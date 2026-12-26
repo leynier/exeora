@@ -1,5 +1,5 @@
 import { CLOSED_POLICY, CommandPolicy, DEFAULT_POLICY } from "@exeora/protocol";
-import { and, eq, isNull, lt, notInArray, or, type SQL, sql } from "drizzle-orm";
+import { and, eq, isNull, lt, or, type SQL, sql } from "drizzle-orm";
 import { observeD1 } from "./cost-metrics.js";
 import { db, schema } from "./db/client.js";
 import type { ClientEndpoint } from "./db/schema.js";
@@ -39,12 +39,6 @@ export interface McpClientInfo {
 
 /** Dashboard presence is intentionally approximate, not a write per call. */
 export const CLIENT_TOUCH_INTERVAL_MS = 15 * 60_000;
-
-// D1 permits at most one hundred bound variables in one statement. The
-// account scope already consumes four, so keep the single-update path below
-// this ceiling and use id-targeted batches for larger account selections.
-const ACCOUNT_PROJECT_PREDICATE_LIMIT = 90;
-const ACCOUNT_REVOKE_BATCH = 80;
 
 /**
  * Records that a client was just authorized against a project.
@@ -99,65 +93,75 @@ export async function rememberAuthorization(
 }
 
 /**
+ * The same record for many projects on the account endpoint, as one statement
+ * for the caller's batch.
+ *
+ * It must leave the rows `rememberAuthorization` would leave, one project at a
+ * time. The list travels as a single JSON parameter, because D1 allows one
+ * hundred parameters per statement and an account may hold more projects than
+ * that. The parameter may be 2 MB, which is about 33,000 projects. A project
+ * deleted since the caller read the list fails the foreign key, and with it the
+ * whole batch.
+ */
+export function rememberAccountProjects(
+  env: Pick<Env, "DB">,
+  entry: {
+    userId: string;
+    clientId: string;
+    projectIds: readonly string[];
+    clientName: string | undefined;
+    clientUri: string | undefined;
+  },
+): D1PreparedStatement {
+  const rows = [...new Set(entry.projectIds)].map((projectId) => [newId("pcl"), projectId]);
+
+  // `WHERE true` is what lets SQLite tell the upsert's ON from a join's.
+  return env.DB.prepare(
+    `INSERT INTO project_clients
+       (id, user_id, project_id, endpoint, client_id, client_name, client_uri, authorized_at)
+     SELECT json_extract(value, '$[0]'), ?2, json_extract(value, '$[1]'), 'account', ?3, ?4, ?5, ?6
+       FROM json_each(?1)
+      WHERE true
+     ON CONFLICT (project_id, client_id, endpoint) DO UPDATE SET
+       client_name = excluded.client_name,
+       client_uri = excluded.client_uri,
+       authorized_at = excluded.authorized_at,
+       revoked_at = NULL`,
+  ).bind(
+    JSON.stringify(rows),
+    entry.userId,
+    entry.clientId,
+    entry.clientName ?? null,
+    entry.clientUri ?? null,
+    Date.now(),
+  );
+}
+
+/**
  * Revokes every account-endpoint project this client holds except the named
  * ones, which is what makes the consent screen's tick boxes the access list
- * rather than a way to only ever add.
+ * rather than a way to only ever add. A statement for the caller's batch, where
+ * it belongs after the additions.
  *
  * Revoked rather than deleted, for the same reason the dashboard revokes:
  * the row is what keeps the audit log readable, and taking it away would erase
  * the record of access that once existed.
  */
-export async function revokeAccountProjectsExcept(
+export function revokeAccountProjectsExcept(
   env: Pick<Env, "DB">,
   entry: { userId: string; clientId: string; keep: readonly string[] },
-): Promise<void> {
-  // One statement, and the database decides which rows are going: reading them
-  // back first only to name them again would be a second round trip for an
-  // answer the `where` already expresses. `notInArray` is left out entirely for
-  // an empty list, since a list nobody is keeping narrows nothing.
-  const keep = [...new Set(entry.keep)];
-
-  if (keep.length > ACCOUNT_PROJECT_PREDICATE_LIMIT) {
-    // Account plans can be unlimited, so a large but valid selection must not
-    // fail on SQLite's bind limit. Read the scoped rows once, then revoke by
-    // primary key in bounded D1 batches. The scope and `revoked_at IS NULL`
-    // predicates remain on every update, so a concurrent reauthorization or a
-    // row from another account cannot be changed by this cleanup.
-    const active = await db(env)
-      .select({ id: schema.projectClients.id, projectId: schema.projectClients.projectId })
-      .from(schema.projectClients)
-      .where(accountScope(entry))
-      .all();
-    const keepSet = new Set(keep);
-    const revoke = active.filter((row) => !keepSet.has(row.projectId));
-    const now = Date.now();
-    for (let offset = 0; offset < revoke.length; offset += ACCOUNT_REVOKE_BATCH) {
-      await env.DB.batch(
-        revoke.slice(offset, offset + ACCOUNT_REVOKE_BATCH).map((row) =>
-          env.DB.prepare(
-            `UPDATE project_clients
-                SET revoked_at = ?1
-              WHERE id = ?2
-                AND user_id = ?3
-                AND client_id = ?4
-                AND endpoint = 'account'
-                AND revoked_at IS NULL`,
-          ).bind(now, row.id, entry.userId, entry.clientId),
-        ),
-      );
-    }
-    return;
-  }
-
-  await db(env)
-    .update(schema.projectClients)
-    .set({ revokedAt: new Date() })
-    .where(
-      keep.length === 0
-        ? accountScope(entry)
-        : and(accountScope(entry), notInArray(schema.projectClients.projectId, keep)),
-    )
-    .run();
+): D1PreparedStatement {
+  // One JSON parameter for the same reason as above. An empty list keeps
+  // nothing: `NOT IN` an empty set is true for every row.
+  return env.DB.prepare(
+    `UPDATE project_clients
+        SET revoked_at = ?1
+      WHERE user_id = ?2
+        AND client_id = ?3
+        AND endpoint = 'account'
+        AND revoked_at IS NULL
+        AND project_id NOT IN (SELECT value FROM json_each(?4))`,
+  ).bind(Date.now(), entry.userId, entry.clientId, JSON.stringify(entry.keep));
 }
 
 /** Every row a client still holds on the account endpoint. */

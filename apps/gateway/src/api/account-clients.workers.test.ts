@@ -2,7 +2,15 @@ import { env } from "cloudflare:test";
 import { and, eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import { db, schema } from "../db/client.js";
-import { call, OTHER, provider, seed, USER } from "./clients-fixtures.js";
+import {
+  call,
+  countedDatabase,
+  OTHER,
+  provider,
+  seed,
+  USER,
+  whileAccountClientsRefuseWrites,
+} from "./clients-fixtures.js";
 
 /**
  * The account URL, where one client reaches several projects.
@@ -175,6 +183,98 @@ describe("clients on the account URL", () => {
 
     const rows = await accountRows();
     expect(rows.map((row) => row.projectId)).toEqual(["prj_one"]);
+  });
+
+  it("keeps the consent date of what it leaves alone", async () => {
+    await seedAccount(["prj_one"]);
+    await env.DB.prepare(
+      "UPDATE project_clients SET authorized_at = 1 WHERE id = 'pcl_acct_0'",
+    ).run();
+
+    for (const body of [
+      { projectIds: ["prj_one", "prj_two"] },
+      { projectIds: [], allProjects: true },
+    ]) {
+      await env.DB.prepare("DELETE FROM project_clients WHERE project_id = 'prj_two'").run();
+      const response = await call("/api/account-clients/projects", {
+        method: "PUT",
+        body: { clientId: "client_claude", ...body },
+      });
+      expect(response.status).toBe(200);
+
+      const dates = Object.fromEntries(
+        (await accountRows()).map((row) => [row.projectId, row.authorizedAt.getTime()]),
+      );
+      expect(dates.prj_one).toBe(1);
+      expect(dates.prj_two).toBeGreaterThan(1);
+    }
+  });
+
+  it("costs the same round trips for one new project as for many", async () => {
+    const ids = Array.from({ length: 60 }, (_, index) => `prj_many_${index}`);
+    const edits = [
+      (projectIds: string[]) => ({ projectIds }),
+      () => ({ projectIds: [], allProjects: true }),
+    ];
+
+    for (const edit of edits) {
+      const trips: number[] = [];
+      for (const added of [["prj_two"], ids]) {
+        await seedAccount(["prj_one"]);
+        await env.DB.prepare(
+          `INSERT INTO projects (id, user_id, device_id, name, slug, local_path)
+           SELECT value, ?2, 'dev_c', value, value, '/work' FROM json_each(?1)
+           WHERE value <> 'prj_two'`,
+        )
+          .bind(JSON.stringify(added), USER)
+          .run();
+
+        const counted = countedDatabase();
+        const response = await call("/api/account-clients/projects", {
+          method: "PUT",
+          bindings: { DB: counted.DB },
+          body: { clientId: "client_claude", ...edit(["prj_one", ...added]) },
+        });
+        expect(response.status).toBe(200);
+        trips.push(counted.trips.count);
+      }
+      expect(trips[1]).toBe(trips[0]);
+    }
+  });
+
+  it("leaves the list as it was when a write fails halfway", async () => {
+    await seedAccount(["prj_one"]);
+    await env.DB.prepare(
+      "INSERT INTO account_clients (user_id, client_id, all_projects, authorized_at) VALUES (?1, 'client_claude', 0, 1)",
+    )
+      .bind(USER)
+      .run();
+    const before = await accountRows();
+
+    await whileAccountClientsRefuseWrites(async () => {
+      for (const body of [{ projectIds: ["prj_two"] }, { projectIds: [], allProjects: true }]) {
+        const response = await call("/api/account-clients/projects", {
+          method: "PUT",
+          body: { clientId: "client_claude", ...body },
+        });
+        expect(response.status).toBe(500);
+      }
+    });
+
+    expect(await accountRows()).toEqual(before);
+  });
+
+  it("does not revive a client whose token was cut off by asking for everything", async () => {
+    await seedAccount(["prj_one"]);
+    await env.DB.prepare("UPDATE project_clients SET revoked_at = 1 WHERE id = 'pcl_acct_0'").run();
+
+    const response = await call("/api/account-clients/projects", {
+      method: "PUT",
+      body: { clientId: "client_claude", projectIds: [], allProjects: true },
+    });
+
+    expect(response.status).toBe(409);
+    expect((await accountRows()).map((row) => row.revokedAt?.getTime())).toEqual([1]);
   });
 
   it("never touches the row granted through the project's own URL", async () => {

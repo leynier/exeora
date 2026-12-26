@@ -2,8 +2,8 @@ import { zValidator } from "@hono/zod-validator";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { Hono } from "hono";
 import { z } from "zod";
-import { endAllProjects, everyProjectId, setAccountAccess } from "../account-access.js";
-import { rememberAuthorization, revokeAccountProjectsExcept } from "../clients.js";
+import { endAllProjectsStatement, everyProjectId, setAccountAccess } from "../account-access.js";
+import { rememberAccountProjects, revokeAccountProjectsExcept } from "../clients.js";
 import { db, schema } from "../db/client.js";
 import "../env.js";
 import { revokeAccountGrants } from "./ops.js";
@@ -106,9 +106,9 @@ const accessInput = z.object({
   // In the body rather than the path: under CIMD a client id is a URL, and a
   // URL inside a path segment is a percent-encoding problem waiting to happen.
   clientId: z.string().min(1).max(2000),
-  // Keep the intersection query and the one-row-per-project updates bounded.
-  // This is well above the current plan limits while preventing a large body
-  // from becoming an unbounded SQLite parameter list and write loop.
+  // Keep the intersection query and the row writes bounded. This is well above
+  // the current plan limits while preventing a large body from becoming an
+  // unbounded SQLite parameter list and write.
   projectIds: z.array(z.string().min(1).max(200)).max(MAX_ACCOUNT_PROJECT_IDS),
   /**
    * "All of my projects, including the ones I add later." When set, the list
@@ -157,24 +157,19 @@ accountClients.put("/api/account-clients/projects", zValidator("json", accessInp
     // reason a single project cannot revive one: only the client can ask again.
     if (granted.size === 0 && !known) return c.json({ error: "not_connected" }, 409);
 
-    for (const projectId of every) {
-      if (granted.has(projectId)) continue;
-      await rememberAuthorization(c.env, {
-        userId,
-        projectId,
-        clientId,
-        endpoint: "account",
-        clientName: identity?.clientName ?? undefined,
-        clientUri: identity?.clientUri ?? undefined,
-      });
-    }
-    await setAccountAccess(c.env, {
+    const client = {
       userId,
       clientId,
-      allProjects: true,
       clientName: identity?.clientName ?? undefined,
       clientUri: identity?.clientUri ?? undefined,
-    });
+    };
+    await c.env.DB.batch([
+      rememberAccountProjects(c.env, {
+        ...client,
+        projectIds: every.filter((projectId) => !granted.has(projectId)),
+      }),
+      setAccountAccess(c.env, { ...client, allProjects: true }),
+    ]);
     return c.json({ ok: true });
   }
 
@@ -197,7 +192,7 @@ accountClients.put("/api/account-clients/projects", zValidator("json", accessInp
   const identity = existing.find((row) => row.clientName !== null) ?? existing[0] ?? known;
   if (!identity) return c.json({ error: "not_found" }, 404);
 
-  // Only what is not already granted. `rememberAuthorization` stamps
+  // Only what is not already granted. `rememberAccountProjects` stamps
   // `authorizedAt`, which is when consent was given, and editing the list here
   // is not a new consent for the projects it leaves alone: writing to them
   // would make the dashboard report every untouched project as authorized just
@@ -206,22 +201,19 @@ accountClients.put("/api/account-clients/projects", zValidator("json", accessInp
     existing.filter((row) => row.revokedAt === null).map((row) => row.projectId),
   );
 
-  for (const projectId of keep) {
-    if (alreadyGranted.has(projectId)) continue;
-
-    await rememberAuthorization(c.env, {
+  // Additions first, and all of it or nothing: a failure leaves the list as it was.
+  await c.env.DB.batch([
+    rememberAccountProjects(c.env, {
       userId,
-      projectId,
       clientId,
-      endpoint: "account",
+      projectIds: keep.filter((projectId) => !alreadyGranted.has(projectId)),
       clientName: identity.clientName ?? undefined,
       clientUri: identity.clientUri ?? undefined,
-    });
-  }
-
-  await revokeAccountProjectsExcept(c.env, { userId, clientId, keep });
-  // A list that names its projects is the opposite of the standing answer.
-  await endAllProjects(c.env, { userId, clientId });
+    }),
+    revokeAccountProjectsExcept(c.env, { userId, clientId, keep }),
+    // A list that names its projects is the opposite of the standing answer.
+    endAllProjectsStatement(c.env, { userId, clientId }),
+  ]);
 
   // Emptying the list is how this screen shuts a connection off, so it also
   // takes the token, exactly as revoking the last project one at a time does.
