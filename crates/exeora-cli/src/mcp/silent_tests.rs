@@ -3,7 +3,7 @@
 use super::*;
 use axum::{Json, Router, response::IntoResponse, routing::post};
 use serde_json::json;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tempfile::{TempDir, tempdir};
 
 /// `$1` is where it writes what it was started for and asked. `$2` is what it
@@ -206,61 +206,134 @@ async fn a_server_that_no_longer_takes_the_older_way_is_asked_again() {
     fixture.manager.shutdown().await;
 }
 
+/// A process has twenty seconds in all, the question and `initialize`
+/// together, and is started once in them.
+#[tokio::test]
+async fn a_process_that_never_answers_is_given_up_after_twenty_seconds() {
+    let fixture = Fixture::start("dawdles");
+    let discovery = tokio::time::timeout(Duration::from_secs(25), fixture.manager.discover());
+    let (messages, ()) = tokio::join!(discovery, async {
+        silence(|| fixture.log().contains("discover")).await;
+        silence(|| fixture.log().contains("initialize")).await;
+    });
+    assert_eq!(messages.expect("given up in time").len(), 1);
+    assert_eq!(
+        fixture.log().replace('\n', " "),
+        "start discover initialize "
+    );
+}
+
+/// An HTTP server that ignores the question, or one that is asleep: then each
+/// request takes `waking`, until one of them was waited for.
+#[derive(Default)]
+struct Web {
+    questions: AtomicUsize,
+    sessions: AtomicUsize,
+    waking: Option<Duration>,
+    awake: AtomicBool,
+}
+
+impl Web {
+    async fn answer(&self, message: &Value) -> Option<Value> {
+        let method = message["method"].as_str().unwrap_or_default();
+        match method {
+            "server/discover" => self.questions.fetch_add(1, Ordering::SeqCst),
+            "initialize" => self.sessions.fetch_add(1, Ordering::SeqCst),
+            _ => 0,
+        };
+        if let Some(waking) = self.waking
+            && !self.awake.load(Ordering::SeqCst)
+        {
+            tokio::time::sleep(waking).await;
+            self.awake.store(true, Ordering::SeqCst);
+        }
+        match method {
+            "server/discover" => std::future::pending().await,
+            "initialize" => Some(json!({
+                "protocolVersion": "2025-03-26",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "fixture", "version": "1" },
+            })),
+            "tools/list" => {
+                let schema = json!({ "type": "object" });
+                Some(json!({ "tools": [{ "name": "echo", "inputSchema": schema }] }))
+            }
+            "tools/call" => Some(json!({ "content": [] })),
+            _ => None,
+        }
+    }
+
+    async fn serve(self) -> (Arc<Self>, TempDir, Arc<McpManager>) {
+        let web = Arc::new(self);
+        let serving = web.clone();
+        let answer = move |Json(message): Json<Value>| {
+            let web = serving.clone();
+            async move {
+                match web.answer(&message).await {
+                    Some(result) => {
+                        Json(json!({ "jsonrpc": "2.0", "id": message["id"], "result": result }))
+                            .into_response()
+                    }
+                    None => axum::http::StatusCode::ACCEPTED.into_response(),
+                }
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let app = Router::new().route("/mcp", post(answer));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let directory = tempdir().unwrap();
+        let server = McpServerConfig {
+            url: Some(url),
+            ..Default::default()
+        };
+        let manager = manager(directory.path(), server);
+        (web, directory, manager)
+    }
+}
+
 #[tokio::test]
 async fn an_http_server_that_never_answers_the_question_is_used_the_older_way() {
-    let questions = Arc::new(AtomicUsize::new(0));
-    let sessions = Arc::new(AtomicUsize::new(0));
-    let opened = sessions.clone();
-    let asked = questions.clone();
-    let answer = move |Json(message): Json<Value>| {
-        let (asked, opened) = (asked.clone(), opened.clone());
-        async move {
-            let result = match message["method"].as_str().unwrap_or_default() {
-                "server/discover" => {
-                    asked.fetch_add(1, Ordering::SeqCst);
-                    std::future::pending::<Value>().await
-                }
-                "initialize" => {
-                    opened.fetch_add(1, Ordering::SeqCst);
-                    json!({
-                        "protocolVersion": "2025-03-26",
-                        "capabilities": { "tools": {} },
-                        "serverInfo": { "name": "fixture", "version": "1" },
-                    })
-                }
-                "tools/list" => {
-                    json!({ "tools": [{ "name": "echo", "inputSchema": { "type": "object" } }] })
-                }
-                "tools/call" => json!({ "content": [] }),
-                _ => return axum::http::StatusCode::ACCEPTED.into_response(),
-            };
-            Json(json!({ "jsonrpc": "2.0", "id": message["id"], "result": result })).into_response()
-        }
-    };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-    let app = Router::new().route("/mcp", post(answer));
-    tokio::spawn(async move { axum::serve(listener, app).await });
-
-    let directory = tempdir().unwrap();
-    let server = McpServerConfig {
-        url: Some(url),
-        ..Default::default()
-    };
-    let manager = manager(directory.path(), server);
+    let (web, directory, manager) = Web::default().serve().await;
     let (messages, ()) = tokio::join!(
         manager.discover(),
-        silence(|| questions.load(Ordering::SeqCst) == 1)
+        silence(|| web.questions.load(Ordering::SeqCst) == 1)
     );
     assert_eq!(messages, Vec::<String>::new());
     // One session, although the question was given up.
-    assert_eq!(sessions.load(Ordering::SeqCst), 1);
+    assert_eq!(web.sessions.load(Ordering::SeqCst), 1);
     // It ends, and the next one begins without the question.
     manager.sessions.end(|_| true);
     manager
         .call("prj_a", directory.path(), "fixture", "echo", json!({}))
         .await
         .unwrap();
-    assert_eq!(questions.load(Ordering::SeqCst), 1);
+    assert_eq!(web.questions.load(Ordering::SeqCst), 1);
     manager.shutdown().await;
+}
+
+/// The question is given up while its answer is on the way, so a server that
+/// is waking up is waited for once more, and needs the whole time for that.
+#[tokio::test]
+async fn an_http_server_that_is_waking_up_is_waited_for() {
+    for seconds in [12, 15, 19] {
+        let waking = Web {
+            waking: Some(Duration::from_secs(seconds)),
+            ..Web::default()
+        };
+        let (web, _directory, manager) = waking.serve().await;
+        let (messages, ()) = tokio::join!(manager.discover(), async {
+            silence(|| web.questions.load(Ordering::SeqCst) == 1).await;
+            while web.sessions.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            tokio::time::resume();
+        });
+        assert_eq!(messages, Vec::<String>::new(), "{seconds} s");
+        assert!(manager.tool("prj_a", "fixture", "echo").is_some());
+        assert_eq!(web.sessions.load(Ordering::SeqCst), 1);
+        manager.shutdown().await;
+    }
 }

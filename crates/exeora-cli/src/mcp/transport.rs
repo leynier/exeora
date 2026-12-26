@@ -26,6 +26,8 @@ use tokio::{process::Command, time::Instant};
 
 pub type McpClient = RunningService<RoleClient, ClientConfig>;
 
+/// How long a server has to begin a session once it is told `initialize`. A
+/// process has it for the question as well.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a server has to answer `server/discover`, the first question of
 /// the current protocol. Then rmcp says `initialize`, the older way to begin.
@@ -56,7 +58,15 @@ pub async fn connect_server(
     handshake: Handshake,
 ) -> (Result<McpClient>, Handshake) {
     let begun = Instant::now();
-    let mut opened = bounded(CONNECT_TIMEOUT, open(server, root, handshake)).await;
+    // Over HTTP the question is given up while its answer may be on the way. A
+    // server that is waking up may need as long again for what follows, so that
+    // has the whole time a connection had before.
+    let limit = if handshake == Handshake::Ask && server.config.url.is_some() {
+        QUESTION_LIMIT + CONNECT_TIMEOUT
+    } else {
+        CONNECT_TIMEOUT
+    };
+    let mut opened = bounded(limit, open(server, root, handshake)).await;
     let took = begun.elapsed();
     let was_silent = (QUESTION_LIMIT..QUESTION_LIMIT + AT_ONCE).contains(&took);
     let mut older = handshake == Handshake::Older || was_silent;
