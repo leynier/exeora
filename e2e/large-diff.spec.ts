@@ -412,6 +412,39 @@ test("draws the whole diff when asked, from the same place, until another one op
   expect(await rows(page).count()).toBeLessThan(300);
 });
 
+test("leaves the keyboard where the person went while the diff was being drawn", async ({
+  page,
+}) => {
+  // No worker, so the colours are asked for only when the button is pressed.
+  await page.route(WORKER, (route) => route.abort("connectionreset"));
+  await serveDiff(page, () => filePatch("src/main.ts", 1, 1_500));
+  await openWorkspace(page, ALL);
+  await expect(line(page, 1)).toBeVisible();
+  let arrive = () => {};
+  const late = new Promise<void>((resolve) => {
+    arrive = resolve;
+  });
+  let held = 0;
+  await page.route(/\/assets\//, async (route) => {
+    held += 1;
+    await late;
+    await route.continue();
+  });
+  await showWhole(page).click();
+  await expect(page.getByText(/^Drawing all 1,804 lines/)).toBeVisible();
+  await expect.poll(() => held).toBeGreaterThan(0);
+
+  const message = page.getByRole("textbox", { name: "Commit message" });
+  await message.click();
+  await page.keyboard.type("written while ");
+  arrive();
+  await page.keyboard.type("it is drawn, and after", { delay: 40 });
+  await expect(rows(page)).toHaveCount(1_800);
+  await page.keyboard.type(" that");
+  await expect(message).toHaveValue("written while it is drawn, and after that");
+  await expect(message).toBeFocused();
+});
+
 test("offers no whole diff where it is whole already", async ({ page }) => {
   await serveDiff(page, () => filePatch("src/main.ts", 1, 500));
   await openWorkspace(page, DIFF);
