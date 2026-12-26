@@ -35,6 +35,7 @@ import {
   type SocketState,
   settleApproval,
   settleCaller,
+  silentExecutor,
   type TerminalCallerState,
   type ToolCallerState,
   waking,
@@ -450,6 +451,14 @@ export class DeviceRelay extends DurableObject<Env> {
     // handlers below write the attachment back from what they are given.
     const fresh = attachmentOf(socket);
     if (!fresh || fresh.role === "executor" || fresh.settled) return;
+
+    // Not a question for a person: the machine may be back when they answer it.
+    const unasked = this.cloud.config || message.type === "approval.start";
+    const silent = unasked ? null : silentExecutor(this.ctx);
+    if (silent) {
+      settleCaller(socket, silent);
+      return;
+    }
 
     if (fresh.role === "approval" && message.type === "approval.start") {
       handleApprovalCallerMessage(this.ctx, socket, fresh, message);

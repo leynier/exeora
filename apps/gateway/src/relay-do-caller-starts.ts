@@ -6,6 +6,7 @@ import {
   executorSocket,
   offline,
   relayError,
+  sendToExecutor,
   settleCaller,
   type ToolCallerState,
 } from "./relay-do-callers.js";
@@ -130,18 +131,16 @@ export function handleWorkspaceCallerMessage(
   }
   socket.serializeAttachment({ ...state, issuedAt: message.issuedAt } satisfies ToolCallerState);
   try {
-    executor.send(
-      encodeMessage({
-        type: "workspace.call",
-        requestId: message.requestId,
-        projectId: message.projectId,
-        workspaceId: targetId,
-        workspaceSlug: targetSlug,
-        action: message.action,
-        issuedAt: message.issuedAt,
-        expiresAt: message.expiresAt,
-      }),
-    );
+    sendToExecutor(ctx, executor, {
+      type: "workspace.call",
+      requestId: message.requestId,
+      projectId: message.projectId,
+      workspaceId: targetId,
+      workspaceSlug: targetSlug,
+      action: message.action,
+      issuedAt: message.issuedAt,
+      expiresAt: message.expiresAt,
+    });
   } catch {
     settleCaller(socket, offline("The connection to the device failed."));
   }
@@ -185,22 +184,20 @@ export function handleMcpCallerMessage(
   }
   socket.serializeAttachment({ ...state, issuedAt: message.issuedAt } satisfies ToolCallerState);
   try {
-    executor.send(
-      encodeMessage({
-        type: "mcp.call",
-        requestId: message.requestId,
-        projectId: message.projectId,
-        workspaceId: message.workspaceId,
-        workspaceSlug: message.workspaceSlug,
-        server: message.server,
-        tool: message.tool,
-        arguments: message.arguments,
-        client: message.client,
-        policy: message.policy,
-        issuedAt: message.issuedAt,
-        expiresAt: message.expiresAt,
-      }),
-    );
+    sendToExecutor(ctx, executor, {
+      type: "mcp.call",
+      requestId: message.requestId,
+      projectId: message.projectId,
+      workspaceId: message.workspaceId,
+      workspaceSlug: message.workspaceSlug,
+      server: message.server,
+      tool: message.tool,
+      arguments: message.arguments,
+      client: message.client,
+      policy: message.policy,
+      issuedAt: message.issuedAt,
+      expiresAt: message.expiresAt,
+    });
   } catch {
     settleCaller(socket, offline("The connection to the device failed."));
     return;
@@ -251,21 +248,19 @@ export function handleToolCallerMessage(
     issuedAt: message.issuedAt,
   } satisfies ToolCallerState);
   try {
-    executor.send(
-      encodeMessage({
-        type: "tool.call",
-        requestId: message.requestId,
-        projectId: message.projectId,
-        workspaceId: targetId,
-        workspaceSlug: targetSlug,
-        tool: message.tool,
-        arguments: message.arguments,
-        client: message.client,
-        policy: message.policy,
-        issuedAt: message.issuedAt,
-        expiresAt: message.expiresAt,
-      }),
-    );
+    sendToExecutor(ctx, executor, {
+      type: "tool.call",
+      requestId: message.requestId,
+      projectId: message.projectId,
+      workspaceId: targetId,
+      workspaceSlug: targetSlug,
+      tool: message.tool,
+      arguments: message.arguments,
+      client: message.client,
+      policy: message.policy,
+      issuedAt: message.issuedAt,
+      expiresAt: message.expiresAt,
+    });
   } catch {
     settleCaller(socket, offline("The connection to the device failed."));
     return;

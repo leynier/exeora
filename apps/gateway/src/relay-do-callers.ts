@@ -1,5 +1,5 @@
 import type { ExecutorCapabilities } from "@exeora/protocol";
-import { encodeMessage } from "@exeora/protocol";
+import { encodeMessage, HEARTBEAT_TIMEOUT_MS } from "@exeora/protocol";
 import { type LoggedCall, type LogsSocketState, logEnd } from "./relay-do-logs.js";
 import { type MissedOutput, tellMissed } from "./relay-do-terminal-viewer.js";
 import type { CallerResponse } from "./relay-internal.js";
@@ -44,6 +44,8 @@ export interface ExecutorSocketState {
   active?: boolean;
   /** Absent for an executor that predates the field; read as the baseline. */
   capabilities?: ExecutorCapabilities;
+  /** What was sent to it since a heartbeat was answered, and before that one. */
+  sent?: { sinceAnswerAt: number; bytes: number; bytesBefore: number };
 }
 
 export interface ToolCallerState {
@@ -122,6 +124,84 @@ export function executorSocket(ctx: DurableObjectState): WebSocket | undefined {
       const state = attachmentOf(socket);
       return state?.role === "executor" && state.active !== false;
     })
+  );
+}
+
+/**
+ * When a heartbeat was last answered this long ago, the CLI is not there: it
+ * drops a connection whose answers stop for the timeout. Twice that, because on
+ * a slow uplink a heartbeat waits behind the answer being sent, and the largest
+ * one takes two minutes at 64 kbit/s.
+ */
+const EXECUTOR_SILENT_MS = 2 * HEARTBEAT_TIMEOUT_MS;
+
+/** 64 kbit/s, the slowest link a machine is expected to work on. */
+const SLOWEST_BYTES_PER_MS = 8;
+
+/** When the machine's last heartbeat was answered, which the runtime does and keeps. */
+const answeredAt = (ctx: DurableObjectState, executor: WebSocket) =>
+  ctx.getWebSocketAutoResponseTimestamp(executor)?.getTime() ?? 0;
+
+/**
+ * Sends the machine a frame that can be large, and notes its size, on the
+ * socket, where it outlives a hibernated relay. See `silentExecutor`.
+ */
+export function sendToExecutor(
+  ctx: DurableObjectState,
+  executor: WebSocket,
+  message: Parameters<typeof encodeMessage>[0],
+): void {
+  const frame = encodeMessage(message);
+  const state = attachmentOf(executor);
+  // Noted first: a failure here must not pass for a frame that was not sent.
+  if (state?.role === "executor") {
+    const { sent } = state;
+    const sinceAnswerAt = answeredAt(ctx, executor);
+    const same = sent?.sinceAnswerAt === sinceAnswerAt;
+    executor.serializeAttachment({
+      ...state,
+      sent: {
+        sinceAnswerAt,
+        bytes: (same ? sent.bytes : 0) + new TextEncoder().encode(frame).byteLength,
+        bytesBefore: (same ? sent.bytesBefore : sent?.bytes) ?? 0,
+      },
+    } satisfies ExecutorSocketState);
+  }
+  executor.send(frame);
+}
+
+/**
+ * The most that can still have been on its way to the machine when its last
+ * heartbeat was answered, or was sent after it. The runtime reads a heartbeat
+ * only when the answer to the one before has left, and that waits behind what
+ * was sent earlier: so all from before the last two answers has left.
+ */
+function bytesOnTheWay(sent: ExecutorSocketState["sent"], answered: number): number {
+  if (!sent) return 0;
+  return sent.sinceAnswerAt === answered ? sent.bytes + sent.bytesBefore : sent.bytes;
+}
+
+/**
+ * What to tell a caller of a machine whose connection died without a close, as
+ * when it loses its network, or null when there is no sign of that. A frame
+ * sent to it would be answered by nobody, and waited for until the deadline.
+ *
+ * The runtime answers the heartbeats and keeps the time of the last one. A
+ * connection that has none yet says nothing: it is new, or of a CLI from before
+ * them. Files on their way to the machine hold up its heartbeats, so it gets the
+ * time that the slowest link needs for them. Not for a cloud machine, which is
+ * silent whenever it sleeps.
+ */
+export function silentExecutor(ctx: DurableObjectState): CallerResponse | null {
+  const executor = executorSocket(ctx);
+  const answered = executor && answeredAt(ctx, executor);
+  if (!answered) return null;
+  const state = attachmentOf(executor);
+  const onTheWay = state?.role === "executor" ? bytesOnTheWay(state.sent, answered) : 0;
+  const patience = EXECUTOR_SILENT_MS + onTheWay / SLOWEST_BYTES_PER_MS;
+  if (Date.now() - answered <= patience) return null;
+  return offline(
+    "The machine stopped answering. It may be asleep or without a network. Trying again will not help until it is back.",
   );
 }
 
