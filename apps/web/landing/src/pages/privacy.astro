@@ -14,7 +14,7 @@ import Legal from "../layouts/Legal.astro";
   title="Privacy"
   description="What Exeora stores, what it deliberately does not, and how to have it removed."
   canonicalPath="/privacy/"
-  updated="27 September 2026"
+  updated="26 December 2026"
 >
   <p>
     Exeora is operated by Leynier Gutiérrez González, an individual based in Mexico, who is the data
@@ -93,6 +93,9 @@ import Legal from "../layouts/Legal.astro";
     <li>
       <strong>The activity log.</strong> Which tool was attempted, whether its outcome is known, whether it succeeded, how long it took, an error code when it failed, and which client asked. Never the arguments, never the output. An intent and its outcome are stored separately and shown as one execution. Free Activity shows the last 24 hours; physical cleanup is described below.
     </li>
+    <li>
+      <strong>The end of a web terminal's output.</strong> To show a terminal again when you reopen it, Exeora keeps up to the last 32 KB of its output until the terminal ends, whatever the terminal printed. Never your keystrokes as such, though a shell shows most of what you type.
+    </li>
   </ul>
 
   <h2 id="exeora-for-chrome">Exeora for Chrome</h2>
@@ -118,7 +121,8 @@ import Legal from "../layouts/Legal.astro";
   </ul>
   <p>
     What you see and do in the panel (changes, diffs, commits, terminals) passes through Exeora the
-    same way it does from the dashboard, and is not stored beyond the activity log described above.
+    same way it does from the dashboard, and is not stored beyond the activity log and the end of a terminal's output, both described
+    above.
     Data the extension handles is used only to provide the side panel, is not sold or transferred to
     anyone, and is not used for advertising, creditworthiness or any purpose unrelated to it, in
     line with the Chrome Web Store User Data Policy, including its Limited Use requirements.
@@ -175,6 +179,9 @@ import Legal from "../layouts/Legal.astro";
   <h2>How long it is kept</h2>
   <p>
     Free Activity exposes a rolling 24 hours; accounts on a longer plan use that plan's window. A recurring maintenance job removes expired rows through the archive catalog once usage accounting has consumed them. Physical copies can remain longer in stream buffers, recovery records and snapshots, and while maintenance is delayed. The visibility window is not a guarantee that all copies are physically deleted within 24 hours.
+  </p>
+  <p>
+    The end of a terminal's output is deleted when the terminal ends: its shell exits, you close it, its machine disconnects or is removed, or it had no input or output for 30 minutes, and after eight hours at the latest. The storage is hosted by Cloudflare and keeps a history for 30 days, from which an earlier state could be restored.
   </p>
   <p>
     Daily usage totals outlive detailed activity so the dashboard can report monthly usage. Account metadata and those totals are kept while the account exists; archive erasure is requested when the account is deleted.
