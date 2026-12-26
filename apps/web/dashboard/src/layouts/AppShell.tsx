@@ -12,7 +12,6 @@ import {
   useMachines,
   useMe,
   useProjects,
-  useToolCalls,
 } from "../queries.js";
 import {
   adminShellLinks,
@@ -34,9 +33,10 @@ import {
  * The frame every signed-in screen sits in: a collapsible rail, a top bar, and
  * the account.
  *
- * It subscribes to every query so a token that expired while the tab was open
- * signs out from anywhere, not only from whichever page happened to be
- * fetching.
+ * It subscribes to the queries every page shares, so a token that expired while
+ * the tab was open signs out from anywhere, not only from whichever page
+ * happened to be fetching. The activity log is not one of them: each time it is
+ * asked for costs money, and most pages do not show it.
  *
  * Height is the viewport, and the page scroll lives on `<main>`. The Workspace
  * screen is a git client: it needs the leftover height as a pane, not a
@@ -53,7 +53,7 @@ export function AppShell() {
   // The Machines page asks for the live list; asking for the same one here
   // keeps it to one request instead of two that differ by a flag.
   const machines = useMachines(location.pathname === "/machines");
-  const queries = [me, machines, projects, useClients(), useToolCalls(), useApprovals()];
+  const queries = [me, machines, projects, useClients(), useApprovals()];
   const unauthorized = queries.some((query) => query.error instanceof Unauthorized);
   const failed = queries.find((query) => query.isError && !(query.error instanceof Unauthorized));
   const [collapsed, setCollapsed] = useState(readCollapsed);
