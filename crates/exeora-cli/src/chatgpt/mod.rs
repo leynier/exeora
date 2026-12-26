@@ -1822,7 +1822,8 @@ mod tests {
         daemon.store.save(&account).unwrap();
         let guard = daemon.store.lock("client").await.unwrap();
         assert!(terminal.logout().await.is_err());
-        let status = tokio::time::timeout(Duration::from_millis(200), daemon.status())
+        // Less than the three seconds it would wait for the lock.
+        let status = tokio::time::timeout(Duration::from_secs(2), daemon.status())
             .await
             .unwrap()
             .unwrap();

@@ -249,6 +249,15 @@ async fn awkward_files_read_the_same_under_every_setting() {
         ("index.version", "4", true),
         ("color.ui", "always", true),
     ] {
+        // Each starts git a hundred times or so, which takes Windows half a
+        // minute. There, the ones that have to do with its files are enough.
+        let of_files = matches!(
+            name,
+            "core.autocrlf" | "core.eol" | "core.fileMode" | "core.symlinks"
+        );
+        if cfg!(windows) && !of_files {
+            continue;
+        }
         write(root, "order", "sub/*\n");
         // Before the change to it, so that the first diff works under it too.
         git(root, &["config", name, value]);

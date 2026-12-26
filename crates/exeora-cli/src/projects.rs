@@ -1785,7 +1785,7 @@ mod tests {
         assert_eq!(registrations[1].body["defaultBranch"], "trunk");
         assert_eq!(
             registrations[1].body["localPath"],
-            json!(temp.path().join("projects/api").to_string_lossy())
+            json!(temp.path().join("projects").join("api").to_string_lossy())
         );
         let reports = gateway.received_as("PUT", "/api/projects/prj_api/locations/dev_here");
         assert_eq!(reports.len(), 1);

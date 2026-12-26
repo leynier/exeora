@@ -365,6 +365,8 @@ mod tests {
         assert_eq!(format_size(1500), "1500 bytes");
     }
 
+    // Control groups are a thing of Linux, and so are their paths.
+    #[cfg(unix)]
     #[test]
     fn the_shell_wrapper_joins_the_leaf_and_gives_up_the_oom_exemption() {
         let leaf = super::Leaf {

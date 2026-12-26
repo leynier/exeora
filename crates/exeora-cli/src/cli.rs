@@ -3032,8 +3032,8 @@ mod tests {
                 slug: slug.to_owned(),
                 name: slug.to_owned(),
                 branch: Some(slug.to_owned()),
-                git_root: PathBuf::from("/work").join(slug),
-                root: PathBuf::from("/work").join(slug),
+                git_root: PathBuf::from(format!("/work/{slug}")),
+                root: PathBuf::from(format!("/work/{slug}")),
                 managed: true,
                 sync_state: state,
             });

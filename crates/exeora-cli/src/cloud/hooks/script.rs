@@ -375,7 +375,8 @@ mod tests {
                     .path()
                     .canonicalize()
                     .unwrap()
-                    .join(".exeora/cloud_resume.sh"),
+                    .join(".exeora")
+                    .join("cloud_resume.sh"),
                 sha256: sha256(b"echo file resume"),
             }
         );
