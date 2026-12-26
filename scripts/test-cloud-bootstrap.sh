@@ -459,6 +459,30 @@ gone "$service" && fail "the CLI ended with the fetch"
 [ "$(wc -l < "$root/hold-calls")" = "$((held + 4))" ] || fail "a fetch beside the CLI held the machine for longer"
 rest
 
+# One that is refused is tried again, three times in all, before it is called
+# failed. The host counts how often it was asked and refuses the first ones.
+cat > "$root/host-refuses" <<EOF_HOST
+#!/bin/sh
+echo "\$\$" >> "$root/host-pids"
+[ "\$(wc -l < "$root/host-pids")" -gt "\$(cat "$root/refusals")" ] || exit 1
+exec git-upload-pack "\$@"
+EOF_HOST
+chmod +x "$root/host-refuses"
+git -C "$ws" config remote.origin.uploadpack "$root/host-refuses"
+echo 2 > "$root/refusals"
+wake
+until_true "a fetch that was refused twice was given up" said "done"
+hosts 3 || fail "a refused fetch was not tried three times: $(wc -l < "$root/host-pids")"
+rest
+echo 9 > "$root/refusals"
+wake
+until_true "a fetch that is always refused was not called failed" said failed
+hosts 3 || fail "a fetch that is always refused was tried $(wc -l < "$root/host-pids") times"
+until_true "something of a refused fetch stayed" alone
+gone "$service" && fail "the CLI ended with a refused fetch"
+rest
+git -C "$ws" config --unset remote.origin.uploadpack
+
 # A word that cannot be written is not left as an earlier start wrote it.
 mkdir "$home_o/.exeora/origin-fetch.tmp"
 run_service "$home_o" >/dev/null 2>&1

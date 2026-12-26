@@ -270,11 +270,16 @@ stop_fetch() {
 # takes over, so another parent means that the CLI is gone. FETCH_HEAD is left
 # to whoever runs git here, since a `git pull` reads its own back from it, and
 # so is git's housekeeping, which would go on in the background.
+#
+# One that is refused is tried again: somebody else's can have moved a ref that
+# this one had read. For the same reason it looks for others more often in the
+# first seconds, when most fetches are at work. Each look reads every process,
+# so it does not go on like that for a host that is slow.
 fetch_beside() {
   set +e
   local me="$BASHPID" home fetch="" parent
   home="$(cd "$HOME" && pwd -P)"
-  local limit=$((SECONDS + FETCH_LIMIT))
+  local limit=$((SECONDS + FETCH_LIMIT)) soon=$((SECONDS + 10)) tries=3 again=0
   trap 'stop_fetch; exit 0' TERM INT HUP
   while :; do
     parent=""
@@ -285,21 +290,26 @@ fetch_beside() {
     fi
     if [ "$SECONDS" -ge "$limit" ]; then break; fi
     if [ -n "$fetch" ] && ! kill -0 "$fetch" 2>/dev/null; then
-      wait "$fetch" || break
-      echo "run: fetch done" >&2
-      fetched "done"
-      return
+      if wait "$fetch"; then
+        echo "run: fetch done" >&2
+        fetched "done"
+        return
+      fi
+      fetch=""
+      tries=$((tries - 1))
+      if [ "$tries" -eq 0 ]; then break; fi
+      again=$((SECONDS + 2))
     fi
     if others; then
       stop_fetch
-    elif [ -z "$fetch" ]; then
+    elif [ -z "$fetch" ] && [ "$SECONDS" -ge "$again" ]; then
       # A process group of its own, to be ended as a whole.
       set -m
       git -C "$WS" fetch --prune --no-write-fetch-head --no-auto-gc origin </dev/null &
       fetch=$!
       set +m
     fi
-    sleep 0.2
+    if [ "$SECONDS" -lt "$soon" ]; then sleep 0.05; else sleep 0.2; fi
   done
   stop_fetch
   echo "run: fetch failed, continuing with the local checkout" >&2
