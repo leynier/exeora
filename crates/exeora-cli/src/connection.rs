@@ -2379,7 +2379,7 @@ mod tests {
         route_terminal_message, spawn_workspace_call, validate_gateway_url, waits_for_scripts,
     };
     #[cfg(unix)]
-    use super::{InFlight, spawn_tool_call};
+    use super::{InFlight, spawn_mcp_call, spawn_tool_call};
     use crate::cloud::hooks::gate::Gate;
     use crate::{
         config::{ConfigStore, ProjectEntry, WorkspaceEntry, WorkspaceSyncState},
@@ -2559,6 +2559,84 @@ done
         assert_eq!(sent[0]["projectId"], "prj_b");
         assert_eq!(sent[0]["tools"][0]["name"], "echo");
         mcp.shutdown().await;
+    }
+
+    /// A call looks its tool up when it arrives and again when it runs. What
+    /// happened to the project while it waited is what it is answered with.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_mcp_call_that_waited_is_answered_with_what_is_exposed_then() {
+        let directory = tempdir().unwrap();
+        let script = directory.path().join("server.sh");
+        fs::write(&script, MCP_SERVER).unwrap();
+        fs::write(
+            directory.path().join("mcp.json"),
+            json!({ "mcpServers": { "fixture": { "command": "sh", "args": [script] } } })
+                .to_string(),
+        )
+        .unwrap();
+        let project = |folder: &str| {
+            let root = directory.path().join(folder);
+            fs::create_dir_all(&root).unwrap();
+            ProjectEntry::directory("prj_a".to_owned(), "a".to_owned(), "A".to_owned(), root)
+        };
+        let config_path = directory.path().join("config.json");
+        let mut config = ConfigStore::load_from(config_path.clone()).unwrap();
+        config.upsert_project(project("here"));
+        config.save().unwrap();
+
+        for (now, expected) in [
+            // It moved, and what its new directory offers is not known yet.
+            (
+                vec![project("elsewhere")],
+                "MCP tool `fixture/echo` is not exposed for this project",
+            ),
+            (
+                Vec::new(),
+                "MCP server `fixture` is not configured for this project",
+            ),
+        ] {
+            let mcp = Arc::new(McpManager::load(&config_path, &config.data().projects));
+            assert_eq!(mcp.discover().await, Vec::<String>::new());
+            let (outgoing, mut results) = mpsc::unbounded_channel();
+            let gate = Gate::new();
+            let hold = gate.hold();
+            spawn_mcp_call(
+                json!({
+                    "type": "mcp.call",
+                    "requestId": "req_test",
+                    "projectId": "prj_a",
+                    "server": "fixture",
+                    "tool": "echo",
+                }),
+                config_path.clone(),
+                mcp.clone(),
+                InFlight::default(),
+                outgoing,
+                true,
+                Some(gate),
+            )
+            .await;
+            assert!(results.try_recv().is_err());
+
+            mcp.reconcile(&now).await;
+            drop(hold);
+            let answer = tokio::time::timeout(Duration::from_secs(30), results.recv())
+                .await
+                .expect("an answer in time")
+                .expect("an answer");
+            assert_eq!(
+                answer["result"],
+                json!({
+                    "ok": false,
+                    "error": {
+                        "code": ErrorCode::ToolFailed.as_str(),
+                        "message": format!("Upstream MCP call failed: {expected}"),
+                    },
+                })
+            );
+            mcp.shutdown().await;
+        }
     }
 
     #[tokio::test]

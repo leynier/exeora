@@ -92,10 +92,18 @@ fn with_hash_suffix(base: &str, server: &[u8], tool: &[u8]) -> String {
     format!("{prefix}__{suffix}")
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many catalogs this thread built, for the test that counts them.
+    pub static CATALOGS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A project's catalog as it is published: unique names, sorted, and inside
 /// the tool-count and byte budgets the relay enforces. Returns what was left
 /// out, for the warning.
 pub fn publishable_catalog(mut tools: Vec<McpToolDescriptor>) -> (Vec<McpToolDescriptor>, usize) {
+    #[cfg(test)]
+    CATALOGS_BUILT.with(|built| built.set(built.get() + 1));
     resolve_exposed_name_collisions(&mut tools);
     tools.sort_by(|a, b| a.exposed_name.cmp(&b.exposed_name));
     let total = tools.len();
