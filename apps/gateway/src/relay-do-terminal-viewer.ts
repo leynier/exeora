@@ -26,6 +26,8 @@ export interface MissedOutput {
   frames: number;
   bytes: number;
   since: number;
+  /** Where the last of it ends, for a viewer that says what it has shown. */
+  position?: number;
 }
 
 /** Said once by each process, since it would be true of every frame. */
@@ -71,7 +73,12 @@ export function showOutput(
   const { frames, bytes, since } = state.missed ?? { frames: 0, bytes: 0, since: Date.now() };
   return {
     ...state,
-    missed: { frames: frames + 1, bytes: bytes + decodedLength(message.data), since },
+    missed: {
+      frames: frames + 1,
+      bytes: bytes + decodedLength(message.data),
+      since,
+      ...(message.position === undefined ? {} : { position: message.position }),
+    },
   };
 }
 
@@ -98,7 +105,7 @@ export async function catchUp(
   const end = replay.slice(-missed.frames);
   const kept = end.reduce((total, data) => total + decodedLength(data), 0);
   tellMissed(viewer, state.id, missed.bytes - kept);
-  sendReplay(viewer, state.id, end);
+  sendReplay(viewer, state.id, end, missed.position);
   return state;
 }
 
@@ -113,12 +120,17 @@ export function tellMissed(viewer: WebSocket, sessionId: string, bytes: number):
 }
 
 /** Kept output, as one frame however many small ones it was printed in. */
-export function sendReplay(viewer: WebSocket, sessionId: string, chunks: string[]): void {
+export function sendReplay(
+  viewer: WebSocket,
+  sessionId: string,
+  chunks: string[],
+  position?: number,
+): void {
   if (chunks.length === 0) return;
   const data = Buffer.concat(chunks.map((chunk) => Buffer.from(chunk, "base64"))).toString(
     "base64",
   );
-  send(viewer, encodeMessage({ type: "terminal.output", sessionId, data }));
+  send(viewer, encodeMessage({ type: "terminal.output", sessionId, data, position }));
 }
 
 function decodedLength(base64: string): number {

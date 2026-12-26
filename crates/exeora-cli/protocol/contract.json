@@ -2361,6 +2361,11 @@
             "data": {
               "type": "string",
               "maxLength": 128000
+            },
+            "position": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
             }
           },
           "required": [
@@ -4298,6 +4303,9 @@
               "type": "integer",
               "minimum": 5,
               "maximum": 300
+            },
+            "flow": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -4361,6 +4369,30 @@
             "sessionId",
             "cols",
             "rows"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "terminal.shown"
+            },
+            "sessionId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "position": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "type",
+            "sessionId"
           ],
           "additionalProperties": false
         },

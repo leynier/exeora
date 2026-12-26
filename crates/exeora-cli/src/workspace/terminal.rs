@@ -1,3 +1,4 @@
+use super::flow::Flow;
 use crate::{
     cgroup::{CommandLimits, Leaf, oom_notice},
     error::{ErrorCode, ExeoraError},
@@ -10,14 +11,23 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex, mpsc as std_mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{
     Mutex,
     mpsc::{self, error::TrySendError},
 };
 
-const OUTPUT_CHUNK_BYTES: usize = 16 * 1024;
+/// What one frame carries at most. The relay replays the last 32 kB of frames,
+/// which two of these fill, so that opening a terminal again shows as much of a
+/// busy one as of a quiet one.
+const OUTPUT_CHUNK_BYTES: usize = 12 * 1024;
+/// A shell that printed this much without a pause is busy. The echo of a key,
+/// and most of what a person waits for, is less and goes out at once.
+const BUSY_BYTES: usize = 4 * 1024;
+/// How long a busy shell gets to print more for the same frame. A read that
+/// had to wait for longer is the end of a pause.
+const BUSY_WAIT: Duration = Duration::from_millis(2);
 /// How long the exit frame waits for the reader to drain the final output. A
 /// background job can hold the PTY open past the shell, so this is bounded.
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
@@ -32,6 +42,58 @@ struct TerminalSession {
     killer: StdMutex<Box<dyn ChildKiller + Send + Sync>>,
     /// The cgroup leaf the shell runs in, when the machine caps memory.
     leaf: Option<Arc<Leaf>>,
+    /// Holds the reader back while the viewer is behind.
+    flow: Arc<Flow>,
+}
+
+/// Tells whether a shell has printed more than was read.
+struct MoreOutput {
+    /// A descriptor of its own, since the session can be closed meanwhile.
+    #[cfg(unix)]
+    master: Option<std::os::fd::OwnedFd>,
+}
+
+impl MoreOutput {
+    #[cfg(unix)]
+    fn of(master: &(dyn MasterPty + Send)) -> Self {
+        use std::os::fd::BorrowedFd;
+        let master = master.as_raw_fd().and_then(|fd| {
+            // SAFETY: `master` keeps the descriptor open during this call.
+            unsafe { BorrowedFd::borrow_raw(fd) }
+                .try_clone_to_owned()
+                .ok()
+        });
+        Self { master }
+    }
+
+    #[cfg(not(unix))]
+    fn of(_master: &(dyn MasterPty + Send)) -> Self {
+        Self {}
+    }
+
+    /// Whether a read would return at once: now or, for a shell that is busy,
+    /// in a moment. Unsure is no.
+    #[cfg(unix)]
+    fn comes(&self, busy: bool) -> bool {
+        use std::os::fd::AsRawFd;
+        let wait = if busy { BUSY_WAIT } else { Duration::ZERO };
+        let Some(master) = &self.master else {
+            return false;
+        };
+        let mut poll = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one entry, which outlives the call, for an open descriptor.
+        let ready = unsafe { libc::poll(&raw mut poll, 1, wait.as_millis() as libc::c_int) };
+        ready == 1 && poll.revents & libc::POLLIN != 0
+    }
+
+    #[cfg(not(unix))]
+    fn comes(&self, _busy: bool) -> bool {
+        false
+    }
 }
 
 /// Queues a control frame without waiting for room in the output channel.
@@ -80,6 +142,7 @@ impl TerminalRegistry {
         root: &Path,
         cols: u16,
         rows: u16,
+        flow: bool,
         outgoing: mpsc::Sender<Value>,
     ) -> Result<(), ExeoraError> {
         let _opening = self.opening.lock().await;
@@ -88,7 +151,7 @@ impl TerminalRegistry {
             ExeoraError::new(ErrorCode::PathNotFound, "Project root was not found.")
         })?;
         if self
-            .attach(&session_id, &root, cols, rows, outgoing.clone())
+            .attach(&session_id, &root, cols, rows, flow, outgoing.clone())
             .await?
         {
             return Ok(());
@@ -154,8 +217,10 @@ impl TerminalRegistry {
         .map_err(|error| ExeoraError::tool(format!("PTY startup failed: {error}")))??;
 
         let (master, mut reader, input, killer, mut child) = opened;
+        let more = MoreOutput::of(master.as_ref());
         let session_key = Arc::new(StdMutex::new(session_id.clone()));
         let wait_id = session_key.clone();
+        let flow = Arc::new(Flow::new(flow));
         let session = Arc::new(TerminalSession {
             id: session_key.clone(),
             root,
@@ -163,6 +228,7 @@ impl TerminalRegistry {
             input,
             killer: StdMutex::new(killer),
             leaf: leaf.clone(),
+            flow: flow.clone(),
         });
         self.sessions
             .lock()
@@ -180,23 +246,43 @@ impl TerminalRegistry {
         }
 
         let read_outgoing = outgoing.clone();
+        let read_flow = flow.clone();
         let (drained, reader_done) = std_mpsc::channel::<()>();
         tokio::task::spawn_blocking(move || {
             let _drained = drained;
             let mut buffer = vec![0_u8; OUTPUT_CHUNK_BYTES];
+            let mut unbroken = 0;
             loop {
+                read_flow.wait_for_room();
+                let started = Instant::now();
                 match reader.read(&mut buffer) {
                     Ok(0) | Err(_) => break,
-                    Ok(count) => {
+                    Ok(mut count) => {
+                        // Every frame costs the relay the same, large or small.
+                        if started.elapsed() > BUSY_WAIT {
+                            unbroken = 0;
+                        }
+                        unbroken += count;
+                        while count < buffer.len() && more.comes(unbroken >= BUSY_BYTES) {
+                            let read = reader.read(&mut buffer[count..]).unwrap_or(0);
+                            if read == 0 {
+                                break;
+                            }
+                            count += read;
+                            unbroken += read;
+                        }
                         let id = session_key.lock().map(|id| id.clone()).unwrap_or_default();
-                        if read_outgoing
-                            .blocking_send(json!({
-                                "type": "terminal.output",
-                                "sessionId": id,
-                                "data": STANDARD.encode(&buffer[..count]),
-                            }))
-                            .is_err()
-                        {
+                        let data = STANDARD.encode(&buffer[..count]);
+                        let position = read_flow.send(data.len());
+                        let mut frame = json!({
+                            "type": "terminal.output",
+                            "sessionId": id,
+                            "data": data,
+                        });
+                        if let Some(position) = position {
+                            frame["position"] = position.into();
+                        }
+                        if read_outgoing.blocking_send(frame).is_err() {
                             break;
                         }
                     }
@@ -209,6 +295,7 @@ impl TerminalRegistry {
         let wait_leaf = leaf;
         tokio::task::spawn_blocking(move || {
             let exit_code = child.wait().ok().map(|status| status.exit_code());
+            flow.end();
             // The reader and this thread race. Without the wait, the exit frame
             // can overtake the last chunk and the browser drops the tail.
             let _ = reader_done.recv_timeout(OUTPUT_DRAIN_TIMEOUT);
@@ -241,6 +328,7 @@ impl TerminalRegistry {
         root: &Path,
         cols: u16,
         rows: u16,
+        flow: bool,
         outgoing: mpsc::Sender<Value>,
     ) -> Result<bool, ExeoraError> {
         let mut sessions = self.sessions.lock().await;
@@ -262,6 +350,7 @@ impl TerminalRegistry {
         {
             *id = session_id.to_owned();
         }
+        session.flow.watch(flow);
         sessions.insert(session_id.to_owned(), session);
         drop(sessions);
         let _ = self.resize(session_id, cols, rows).await;
@@ -281,6 +370,17 @@ impl TerminalRegistry {
             .input
             .send(data.to_vec())
             .map_err(|_| ExeoraError::tool("Could not write to the terminal."))
+    }
+
+    /// The viewer has shown the output up to `position`; without one, nobody
+    /// is watching. Never an error: the terminal may be over by now.
+    pub async fn shown(&self, session_id: &str, position: Option<u64>) {
+        let session = self.sessions.lock().await.get(session_id).cloned();
+        match (session, position) {
+            (Some(session), Some(position)) => session.flow.shown(position),
+            (Some(session), None) => session.flow.leave(),
+            (None, _) => {}
+        }
     }
 
     pub async fn resize(&self, session_id: &str, cols: u16, rows: u16) -> Result<(), ExeoraError> {
@@ -350,6 +450,7 @@ impl TerminalRegistry {
 /// Ends a session: the whole leaf first, which also reaches jobs the shell
 /// put in the background, then the shell itself.
 fn end(session: &TerminalSession) {
+    session.flow.end();
     if let Some(leaf) = &session.leaf {
         leaf.kill();
     }
@@ -386,6 +487,8 @@ fn invalid(message: impl Into<String>) -> ExeoraError {
 #[cfg(test)]
 mod tests {
     use super::TerminalRegistry;
+    #[cfg(unix)]
+    use super::end;
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use tempfile::tempdir;
     use tokio::sync::mpsc;
@@ -440,6 +543,7 @@ mod tests {
                 directory.path(),
                 80,
                 24,
+                false,
                 outgoing,
             )
             .await
@@ -462,11 +566,18 @@ mod tests {
         let registry = TerminalRegistry::with_limits(None);
         let (outgoing, mut incoming) = mpsc::channel(32);
         registry
-            .open("first".to_owned(), first.path(), 80, 24, outgoing.clone())
+            .open(
+                "first".to_owned(),
+                first.path(),
+                80,
+                24,
+                false,
+                outgoing.clone(),
+            )
             .await
             .unwrap();
         registry
-            .open("second".to_owned(), second.path(), 80, 24, outgoing)
+            .open("second".to_owned(), second.path(), 80, 24, false, outgoing)
             .await
             .unwrap();
         // The first may print before the second is open.
@@ -493,7 +604,7 @@ mod tests {
         // open that awaited room here would never return.
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            registry.open("full".to_owned(), directory.path(), 80, 24, outgoing),
+            registry.open("full".to_owned(), directory.path(), 80, 24, false, outgoing),
         )
         .await
         .expect("open must not block on a full channel")
@@ -509,7 +620,7 @@ mod tests {
         let registry = TerminalRegistry::with_limits(None);
         let (outgoing, mut incoming) = mpsc::channel(256);
         registry
-            .open("tail".to_owned(), directory.path(), 80, 24, outgoing)
+            .open("tail".to_owned(), directory.path(), 80, 24, false, outgoing)
             .await
             .unwrap();
         registry.input("tail", PRINT_AND_LEAVE).await.unwrap();
@@ -528,12 +639,20 @@ mod tests {
                 directory.path(),
                 80,
                 24,
+                false,
                 outgoing.clone(),
             )
             .await
             .unwrap();
         registry
-            .open("second".to_owned(), directory.path(), 100, 30, outgoing)
+            .open(
+                "second".to_owned(),
+                directory.path(),
+                100,
+                30,
+                false,
+                outgoing,
+            )
             .await
             .unwrap();
         assert_eq!(incoming.recv().await.unwrap()["type"], "terminal.opened");
@@ -541,5 +660,219 @@ mod tests {
         assert!(registry.input("first", b"pwd\n").await.is_err());
         assert!(registry.input("second", b"printf ok\n").await.is_ok());
         registry.kill_all().await;
+    }
+
+    /// Reads what the terminal prints until nothing came for a while, once it
+    /// is past a position. The raw output, and the last position.
+    #[cfg(unix)]
+    async fn output_until_quiet(
+        incoming: &mut mpsc::Receiver<serde_json::Value>,
+        past: u64,
+    ) -> (Vec<u8>, u64) {
+        let (mut output, mut last) = (Vec::new(), 0);
+        loop {
+            // A login shell can take seconds to start on a busy machine.
+            let limit = if last > past { QUIET } else { 40 * QUIET };
+            let Ok(Some(message)) = tokio::time::timeout(limit, incoming.recv()).await else {
+                return (output, last);
+            };
+            if message["type"] == "terminal.output" {
+                output.extend(STANDARD.decode(message["data"].as_str().unwrap()).unwrap());
+                let position = message["position"].as_u64().unwrap_or_default();
+                if position <= last {
+                    return (output, 0);
+                }
+                last = position;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    const QUIET: std::time::Duration = std::time::Duration::from_millis(500);
+
+    /// Less than any window, and more than a shell says when it starts.
+    #[cfg(unix)]
+    const FLOWING: u64 = 100_000;
+
+    /// Kills the shells of a test that fails, which it would wait for.
+    #[cfg(unix)]
+    struct Ended(TerminalRegistry);
+
+    #[cfg(unix)]
+    impl Drop for Ended {
+        fn drop(&mut self) {
+            if let Ok(mut sessions) = self.0.sessions.try_lock() {
+                sessions.drain().for_each(|(_, session)| end(&session));
+            }
+        }
+    }
+
+    /// A shell that never stops printing numbered lines, open and held.
+    #[cfg(unix)]
+    async fn held_terminal(
+        registry: &TerminalRegistry,
+        root: &std::path::Path,
+    ) -> (mpsc::Receiver<serde_json::Value>, Vec<u8>, u64) {
+        let (outgoing, mut incoming) = mpsc::channel(4096);
+        registry
+            .open("held".to_owned(), root, 80, 24, true, outgoing)
+            .await
+            .unwrap();
+        registry
+            .input("held", b"stty -echo; seq 1 100000000\n")
+            .await
+            .unwrap();
+        let (output, last) = output_until_quiet(&mut incoming, FLOWING).await;
+        assert!((500_000..2_000_000).contains(&last), "{last}");
+        (incoming, output, last)
+    }
+
+    /// The numbers from the first line that `seq` printed on, one a line.
+    #[cfg(unix)]
+    fn assert_counts_up(output: &[u8]) {
+        let text = String::from_utf8_lossy(output);
+        let start = text.find("\n1\r\n2\r\n").expect("the first lines") + 1;
+        let lines: Vec<&str> = text[start..].split("\r\n").collect();
+        assert!(lines.len() > 1_000);
+        let is_number = |line: &str| line.chars().all(|digit| digit.is_ascii_digit());
+        for (at, line) in lines.iter().enumerate() {
+            let number = (at + 1).to_string();
+            let is_last = !lines.get(at + 1).is_some_and(|next| is_number(next));
+            if is_last {
+                // Cut by the window, or by the key: the terminal itself drops
+                // what a command it interrupts had not printed yet.
+                assert!(number.starts_with(line) || !is_number(line), "{line}");
+                break;
+            }
+            assert_eq!(*line, number);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn keys_reach_a_shell_whose_output_is_held() {
+        let directory = tempdir().unwrap();
+        let registry = TerminalRegistry::with_limits(None);
+        let _ended = Ended(registry.clone());
+        let (mut incoming, mut output, last) = held_terminal(&registry, directory.path()).await;
+
+        registry.resize("held", 100, 30).await.unwrap();
+        registry.input("held", b"\x03").await.unwrap();
+        tokio::time::sleep(QUIET).await;
+        registry
+            .input("held", b"printf 'EXEORA_%s\\n' stopped\n")
+            .await
+            .unwrap();
+        // Still held: the viewer has shown nothing.
+        assert!(incoming.try_recv().is_err());
+        registry.shown("held", Some(last)).await;
+        let (rest, _) = output_until_quiet(&mut incoming, last).await;
+        // The shell stopped where it was: little came after what was held.
+        assert!(rest.len() < 100_000, "{}", rest.len());
+        output.extend(rest);
+        assert_counts_up(&output);
+        assert!(String::from_utf8_lossy(&output).contains("EXEORA_stopped"));
+        registry.kill_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_held_terminal_ends_when_it_is_closed_and_frees_its_reader() {
+        for all in [false, true] {
+            let directory = tempdir().unwrap();
+            let registry = TerminalRegistry::with_limits(None);
+            let _ended = Ended(registry.clone());
+            let (mut incoming, _, _) = held_terminal(&registry, directory.path()).await;
+            if all {
+                registry.kill_all().await;
+            } else {
+                registry.close("held").await;
+            }
+            // The channel ends once the reader and the waiter let go of it.
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while incoming.recv().await.is_some() {}
+            });
+            ended.await.expect("both threads end");
+            assert_eq!(registry.len().await, 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn held_output_goes_on_after_a_takeover() {
+        let directory = tempdir().unwrap();
+        let registry = TerminalRegistry::with_limits(None);
+        let _ended = Ended(registry.clone());
+        let (mut incoming, mut output, last) = held_terminal(&registry, directory.path()).await;
+
+        // One that answers, under the same or another session.
+        let (outgoing, _unused) = mpsc::channel(8);
+        registry
+            .open("next".to_owned(), directory.path(), 80, 24, true, outgoing)
+            .await
+            .unwrap();
+        // The first viewer's late answer is not for this session any more.
+        registry.shown("held", Some(last)).await;
+        let (more, second) = output_until_quiet(&mut incoming, last + FLOWING).await;
+        assert!(second > last && second - last < 2_000_000, "{second}");
+        output.extend(more);
+        assert_counts_up(&output);
+
+        // One that does not: the output is not numbered and waits for nobody.
+        let (outgoing, _unused) = mpsc::channel(8);
+        registry
+            .open("old".to_owned(), directory.path(), 80, 24, false, outgoing)
+            .await
+            .unwrap();
+        let mut bytes = 0;
+        while bytes < 3_000_000 {
+            let message = incoming.recv().await.unwrap();
+            bytes += message["data"].as_str().map_or(0, str::len);
+            if message["type"] == "terminal.output" && bytes > 100_000 {
+                assert!(message.get("position").is_none());
+            }
+        }
+        registry.kill_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_busy_shell_fills_its_frames_and_loses_nothing() {
+        let directory = tempdir().unwrap();
+        let registry = TerminalRegistry::with_limits(None);
+        let _ended = Ended(registry.clone());
+        let (outgoing, mut incoming) = mpsc::channel(8);
+        registry
+            .open("busy".to_owned(), directory.path(), 80, 24, false, outgoing)
+            .await
+            .unwrap();
+        registry
+            .input(
+                "busy",
+                b"stty -echo; seq 1 100000; printf 'EXEORA_%s\\n' done\n",
+            )
+            .await
+            .unwrap();
+        let (mut output, mut largest, mut frames) = (Vec::new(), 0, 0);
+        while !String::from_utf8_lossy(&output[output.len().saturating_sub(200)..])
+            .contains("EXEORA_done")
+        {
+            let message = tokio::time::timeout(40 * QUIET, incoming.recv())
+                .await
+                .expect("more output")
+                .unwrap();
+            if message["type"] == "terminal.output" {
+                let chunk = STANDARD.decode(message["data"].as_str().unwrap()).unwrap();
+                largest = largest.max(chunk.len());
+                frames += 1;
+                output.extend(chunk);
+            }
+        }
+        assert!(largest <= super::OUTPUT_CHUNK_BYTES);
+        // A terminal hands its output over in pieces of about a kilobyte.
+        #[cfg(target_os = "linux")]
+        assert!(output.len() / frames > 3_000, "{frames}");
+        assert_counts_up(&output);
+        assert!(String::from_utf8_lossy(&output).contains("\n100000\r\n"));
     }
 }

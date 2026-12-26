@@ -211,6 +211,12 @@ export type WorkspaceValue = z.infer<typeof WorkspaceValue>;
 
 const sessionId = z.string().min(1).max(128);
 
+/**
+ * An executor that paces a terminal by what its viewer has shown. The gateway
+ * asks for it in `terminal.open`, and only for a viewer that answers.
+ */
+export const TERMINAL_FLOW_FEATURE = "terminal-flow-v1";
+
 export const TerminalOpenMessage = z.object({
   type: z.literal("terminal.open"),
   sessionId,
@@ -219,6 +225,20 @@ export const TerminalOpenMessage = z.object({
   workspaceSlug: z.string().optional(),
   cols: z.number().int().min(20).max(500),
   rows: z.number().int().min(5).max(300),
+  /** Number the output and wait for `terminal.shown`. Absent means neither. */
+  flow: z.boolean().optional(),
+});
+
+/**
+ * The viewer has shown the output up to `position`, a number it read in a
+ * `terminal.output`. Without one, which only the gateway sends, the viewer is
+ * gone and all that was sent counts as shown. From then on the gateway answers
+ * for what it takes in, until somebody watches again.
+ */
+export const TerminalShownMessage = z.object({
+  type: z.literal("terminal.shown"),
+  sessionId,
+  position: z.number().int().min(0).optional(),
 });
 
 export const TerminalInputMessage = z.object({
@@ -248,6 +268,8 @@ export const TerminalOutputMessage = z.object({
   type: z.literal("terminal.output"),
   sessionId,
   data: z.string().max(128_000),
+  /** Where this output ends, counted by the executor since the shell began. */
+  position: z.number().int().min(0).optional(),
 });
 
 export const TerminalExitMessage = z.object({
@@ -263,6 +285,7 @@ export const TerminalErrorMessage = z.object({
 });
 
 export type TerminalOpenMessage = z.infer<typeof TerminalOpenMessage>;
+export type TerminalShownMessage = z.infer<typeof TerminalShownMessage>;
 export type TerminalInputMessage = z.infer<typeof TerminalInputMessage>;
 export type TerminalResizeMessage = z.infer<typeof TerminalResizeMessage>;
 export type TerminalCloseMessage = z.infer<typeof TerminalCloseMessage>;

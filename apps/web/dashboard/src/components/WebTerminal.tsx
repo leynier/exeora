@@ -13,6 +13,9 @@ import { useToast } from "./toast.js";
 const HEARTBEAT_REQUEST = '{"type":"heartbeat"}';
 const HEARTBEAT_INTERVAL_MS = 30_000;
 const HEARTBEAT_TIMEOUT_MS = 90_000;
+// How much output is drawn before the machine hears of it: often enough to keep
+// it flowing, and typing costs no frames of its own.
+const SHOWN_STEP = 32 * 1024;
 
 export function WebTerminal({
   projectId,
@@ -118,6 +121,9 @@ export function WebTerminal({
       if (!target) throw new Error("The terminal connection URL was invalid.");
       target.searchParams.set("cols", String(term.cols));
       target.searchParams.set("rows", String(term.rows));
+      // This page says what it has drawn, so that the shell keeps to its pace.
+      target.searchParams.set("flow", "1");
+      let shown = 0;
       const ws = new WebSocket(target);
       socket.current = ws;
       let ended = false;
@@ -150,7 +156,18 @@ export function WebTerminal({
           setConnecting(false);
           term.focus();
         } else if (message.type === "terminal.output" && typeof message.data === "string") {
-          term.write(base64Bytes(message.data));
+          const { position } = message;
+          if (typeof position !== "number") {
+            term.write(base64Bytes(message.data));
+            return;
+          }
+          term.write(base64Bytes(message.data), () => {
+            if (position - shown < SHOWN_STEP || ws.readyState !== WebSocket.OPEN) return;
+            shown = position;
+            ws.send(
+              JSON.stringify({ type: "terminal.shown", sessionId: sessionId.current, position }),
+            );
+          });
         } else if (message.type === "terminal.exit") {
           ended = true;
           term.write("\r\n\x1b[90m[process exited]\x1b[0m\r\n");

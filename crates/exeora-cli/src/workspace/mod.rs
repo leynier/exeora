@@ -1,5 +1,6 @@
 pub mod clone;
 mod files;
+mod flow;
 mod git;
 mod ignored;
 mod search;
@@ -82,11 +83,16 @@ impl WorkspaceEngine {
         root: &Path,
         cols: u16,
         rows: u16,
+        flow: bool,
         outgoing: mpsc::Sender<Value>,
     ) -> Result<(), ExeoraError> {
         self.terminals
-            .open(session_id, root, cols, rows, outgoing)
+            .open(session_id, root, cols, rows, flow, outgoing)
             .await
+    }
+
+    pub async fn terminal_shown(&self, session_id: &str, position: Option<u64>) {
+        self.terminals.shown(session_id, position).await;
     }
 
     pub async fn terminal_input(&self, session_id: &str, data: &[u8]) -> Result<(), ExeoraError> {

@@ -13,6 +13,7 @@ import {
   TerminalOpenMessage,
   TerminalOutputMessage,
   TerminalResizeMessage,
+  TerminalShownMessage,
   WorkspaceAction,
   WorkspaceValue,
 } from "./workspace.js";
@@ -423,6 +424,7 @@ export const RelayMessage = z.discriminatedUnion("type", [
   TerminalOpenMessage,
   TerminalInputMessage,
   TerminalResizeMessage,
+  TerminalShownMessage,
   TerminalCloseMessage,
   CloudHookRunMessage,
 ]);
