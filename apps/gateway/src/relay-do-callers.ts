@@ -1,5 +1,5 @@
 import type { ExecutorCapabilities } from "@exeora/protocol";
-import { encodeMessage } from "@exeora/protocol";
+import { encodeMessage, HEARTBEAT_TIMEOUT_MS } from "@exeora/protocol";
 import { type LoggedCall, type LogsSocketState, logEnd } from "./relay-do-logs.js";
 import type { CallerResponse } from "./relay-internal.js";
 
@@ -120,6 +120,30 @@ export function executorSocket(ctx: DurableObjectState): WebSocket | undefined {
       return state?.role === "executor" && state.active !== false;
     })
   );
+}
+
+/**
+ * When a heartbeat was last answered this long ago, the CLI is not there: it
+ * drops a connection whose answers stop for the timeout. Twice that, because on
+ * a slow uplink a heartbeat waits behind the answer being sent, and the largest
+ * one takes two minutes at 64 kbit/s.
+ */
+const EXECUTOR_SILENT_MS = 2 * HEARTBEAT_TIMEOUT_MS;
+
+/**
+ * What to tell a caller of a machine whose connection died without a close, as
+ * when it loses its network, or null when there is no sign of that. A frame
+ * sent to it would be answered by nobody, and waited for until the deadline.
+ *
+ * The runtime answers the heartbeats and keeps the time of the last one. A
+ * connection that has none yet says nothing: it is new, or of a CLI from before
+ * them. Not for a cloud machine, which is silent whenever it sleeps.
+ */
+export function silentExecutor(ctx: DurableObjectState): CallerResponse | null {
+  const executor = executorSocket(ctx);
+  const answered = executor && ctx.getWebSocketAutoResponseTimestamp(executor);
+  if (!answered || Date.now() - answered.getTime() <= EXECUTOR_SILENT_MS) return null;
+  return offline("The machine stopped answering. It may be asleep or without a network.");
 }
 
 /**
