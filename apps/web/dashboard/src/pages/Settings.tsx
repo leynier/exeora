@@ -19,7 +19,7 @@ export function Settings() {
   const me = useMe();
   const user = me.data;
 
-  if (me.isError) {
+  if (me.isLoadingError) {
     return <PageHeader title="Settings" subtitle="Account data is temporarily unavailable." />;
   }
 

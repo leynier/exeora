@@ -54,7 +54,7 @@ export function Overview() {
   // The activity log failing is not a reason to hide what is running: it is
   // kept in a warehouse of its own, and that can be down while every machine
   // is up. Its card and its number say so; the rest of the page stands.
-  if (machines.isError || projects.isError) {
+  if (machines.isLoadingError || projects.isLoadingError) {
     return <PageHeader title="Overview" subtitle="Live account data is temporarily unavailable." />;
   }
 

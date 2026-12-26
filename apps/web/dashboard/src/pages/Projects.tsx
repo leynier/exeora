@@ -41,7 +41,7 @@ export function Projects() {
 
   const rows = projects.data ?? [];
 
-  if (projects.isError || me.isError) {
+  if (projects.isLoadingError || me.isLoadingError) {
     return <PageHeader title="Projects" subtitle="Project data is temporarily unavailable." />;
   }
 

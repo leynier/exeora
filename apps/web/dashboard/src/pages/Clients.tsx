@@ -28,7 +28,9 @@ export function Clients() {
   const nameOf = (projectId: string) =>
     projects.data?.find((project) => project.id === projectId)?.name ?? "removed project";
 
-  if (clients.isError || projects.isError) {
+  // Who has access is never shown from an answer that could not be renewed. The
+  // projects only give the names, so an earlier list of them will do.
+  if (clients.isError || projects.isLoadingError) {
     return <PageHeader title="Clients" subtitle="Authorization data is temporarily unavailable." />;
   }
 

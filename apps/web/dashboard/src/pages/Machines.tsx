@@ -34,7 +34,7 @@ export function Machines() {
     machines: machines.data ?? [],
   });
 
-  if (machines.isError || projects.isError) {
+  if (machines.isLoadingError || projects.isLoadingError) {
     return <PageHeader title="Machines" subtitle="Machine data is temporarily unavailable." />;
   }
 
