@@ -585,8 +585,7 @@ fn fold_path(path: &Path) -> PathBuf {
 ///
 /// `str::to_lowercase` is contextual and 1:1 for most letters, so `ß.txt` and
 /// `ss.txt`, or `ΟΣ.txt` and `οσ.txt`, would claim as two files on APFS/NTFS.
-#[cfg(any(windows, target_os = "macos", test))]
-fn fold_name(name: &str) -> String {
+pub(crate) fn fold_name(name: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     let nfkc: String = name.nfkc().collect();
     caseless::default_case_fold_str(&nfkc)

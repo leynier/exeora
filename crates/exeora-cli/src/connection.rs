@@ -1770,7 +1770,9 @@ async fn spawn_workspace_call(
             )
             .await
         } else {
-            workspace.execute(&target.root, action, cancel).await
+            workspace
+                .execute_before(expires_at, &target.root, action, cancel)
+                .await
         };
         in_flight.lock().await.remove(&request_id);
         let _ = outgoing.send(workspace_result_frame(&request_id, started, result));
@@ -3685,6 +3687,50 @@ done
         // The detach that did not happen stops nothing.
         assert_eq!(machine.engine.running_processes().await, 1);
         machine.engine.kill_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_save_nobody_waits_for_any_more_is_not_done_after_a_slow_action() {
+        let mut machine = SlowGit::new().await;
+        let action = json!({ "action": "branch_create", "name": "slow" });
+        machine.dashboard("req_slow", action).await;
+        machine.until_git_waits().await;
+        let save = |path: &str| json!({ "action": "file_write", "path": path, "content": "x" });
+        machine.dashboard("req_cancelled", save("one.txt")).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        machine.in_flight.lock().await["req_cancelled"]
+            .cancel
+            .cancel();
+        let (cancelled, waiting) = machine.answer().await;
+        assert_eq!(cancelled["requestId"], "req_cancelled");
+        assert_eq!(cancelled["result"]["error"]["code"], "CANCELLED");
+        assert!(waiting);
+
+        machine.expires_at = Some(crate::protocol::now_ms() + 100);
+        machine.dashboard("req_expired", save("two.txt")).await;
+        machine.expires_at = None;
+        machine.dashboard("req_later", save("three.txt")).await;
+        let (expired, waiting) = machine.answer().await;
+        assert_eq!(expired["requestId"], "req_expired");
+        assert_eq!(expired["result"]["error"]["code"], "TOOL_TIMEOUT");
+        assert!(waiting);
+
+        machine.let_git_go_on();
+        for id in ["req_slow", "req_later"] {
+            let (answer, _) = machine.answer().await;
+            assert_eq!(answer["requestId"], id);
+            assert_eq!(answer["result"]["ok"], true, "{answer}");
+        }
+        let there = ["one.txt", "two.txt", "three.txt"].map(|name| {
+            machine
+                .directory
+                .path()
+                .join("repository")
+                .join(name)
+                .exists()
+        });
+        assert_eq!(there, [false, false, true]);
     }
 
     #[cfg(unix)]

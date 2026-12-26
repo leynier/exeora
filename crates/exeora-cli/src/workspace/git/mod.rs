@@ -1,7 +1,7 @@
 //! The `git` binary, driven for the dashboard's Source Control tab.
 //!
-//! This file holds the struct, the lock and the dispatch; each family of
-//! actions has a module of its own. `run.rs` is the one door to the binary.
+//! This file holds the struct and the dispatch; each family of actions has a
+//! module of its own. `run.rs` is the one door to the binary.
 
 mod branch;
 mod branches;
@@ -27,11 +27,10 @@ pub(crate) use run::{
 use crate::error::ExeoraError;
 use serde_json::Value;
 use std::path::Path;
-use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-/// Actions that read and never take the lock (nor any optional index lock),
-/// so the dashboard's status poll never queues behind a slow push or pull.
+/// Actions that read and never take a turn (nor any optional index lock), so
+/// the dashboard's status poll never queues behind a slow push or pull.
 const READS: &[&str] = &[
     "status",
     "diff",
@@ -47,8 +46,6 @@ const READS: &[&str] = &[
 ];
 
 pub struct GitWorkspace {
-    /// Held by every mutation of the checkout, including the Explorer's.
-    pub(crate) operation: Mutex<()>,
     /// Comparisons of branches with their upstreams, for the next status.
     compared: branches::Compared,
 }
@@ -56,7 +53,6 @@ pub struct GitWorkspace {
 impl GitWorkspace {
     pub fn new() -> Self {
         Self {
-            operation: Mutex::new(()),
             compared: branches::Compared::default(),
         }
     }
@@ -65,6 +61,8 @@ impl GitWorkspace {
         READS.contains(&name)
     }
 
+    /// An action that is not a read runs in a turn of its own, which the
+    /// engine takes for it.
     pub async fn execute(
         &self,
         root: &Path,
@@ -75,11 +73,6 @@ impl GitWorkspace {
             .get("action")
             .and_then(Value::as_str)
             .ok_or_else(|| invalid("A workspace action is required."))?;
-        let _guard = if Self::is_read(name) {
-            None
-        } else {
-            Some(self.operation.lock().await)
-        };
         match name {
             "status" => self.status(root, &cancel).await,
             "unpublished" => self.unpublished(root, &cancel).await,

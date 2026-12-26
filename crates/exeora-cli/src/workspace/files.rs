@@ -97,7 +97,6 @@ pub(super) async fn execute(
         "tree" => tree(git, root, &action, &cancel).await,
         "file_read" => blocking(root, action, read).await,
         _ => {
-            let _guard = git.operation.lock().await;
             let (stdout, stderr) = match name.as_str() {
                 "file_write" => return blocking(root, action, write).await,
                 "file_create" => blocking(root, action, create).await?,

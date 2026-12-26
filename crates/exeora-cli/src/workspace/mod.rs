@@ -4,6 +4,7 @@ mod git;
 mod ignored;
 mod search;
 mod terminal;
+mod turns;
 
 pub(crate) use terminal::send_control;
 
@@ -15,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 pub struct WorkspaceEngine {
     git: git::GitWorkspace,
+    turns: turns::Turns,
     terminals: terminal::TerminalRegistry,
 }
 
@@ -27,6 +29,7 @@ impl WorkspaceEngine {
     pub fn with_limits(limits: Option<Arc<crate::cgroup::CommandLimits>>) -> Self {
         Self {
             git: git::GitWorkspace::new(),
+            turns: turns::Turns::new(),
             terminals: terminal::TerminalRegistry::with_limits(limits),
         }
     }
@@ -42,13 +45,32 @@ impl WorkspaceEngine {
         action: Value,
         cancel: CancellationToken,
     ) -> Result<Value, ExeoraError> {
-        // The Explorer and search work on the same checkout and under the
-        // same lock as git; they are only routed to their own code here.
+        self.execute_before(None, root, action, cancel).await
+    }
+
+    /// An action that changes nothing if its turn does not come before
+    /// `expires_at`.
+    pub async fn execute_before(
+        &self,
+        expires_at: Option<u64>,
+        root: &Path,
+        action: Value,
+        cancel: CancellationToken,
+    ) -> Result<Value, ExeoraError> {
+        // The Explorer and search work on the same checkout and take the same
+        // turns as git; they are only routed to their own code here.
         let name = action.get("action").and_then(Value::as_str).unwrap_or("");
+        let reads =
+            git::GitWorkspace::is_read(name) || matches!(name, "tree" | "file_read" | "search");
+        let _turn = if reads {
+            None
+        } else {
+            Some(self.turns.take(root, &action, expires_at, &cancel).await?)
+        };
         if files::handles(name) {
             files::execute(&self.git, root, action, cancel).await
         } else if search::handles(name) {
-            search::execute(&self.git, root, action, cancel).await
+            search::execute(root, action, cancel).await
         } else {
             self.git.execute(root, action, cancel).await
         }
