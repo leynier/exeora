@@ -5,6 +5,7 @@ pub(crate) mod path;
 mod processes;
 mod skills;
 
+pub(crate) use patch::fold_name;
 pub use processes::ProcessRegistry;
 pub(crate) use processes::{ScriptOutcome, ScriptSpec, run_script};
 

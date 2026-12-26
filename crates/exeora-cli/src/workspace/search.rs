@@ -3,7 +3,7 @@
 
 use super::{
     files::{hex, is_protected, project_path, write_atomically},
-    git::{GitWorkspace, invalid},
+    git::invalid,
 };
 use crate::error::{ErrorCode, ExeoraError};
 use grep_matcher::{Captures, Matcher};
@@ -30,7 +30,6 @@ pub(super) fn handles(name: &str) -> bool {
 }
 
 pub(super) async fn execute(
-    git: &GitWorkspace,
     root: &Path,
     action: Value,
     cancel: CancellationToken,
@@ -44,7 +43,6 @@ pub(super) async fn execute(
             .map_err(|error| ExeoraError::tool(format!("Search failed: {error}")))?;
     }
     let args: ReplaceArgs = parse(action)?;
-    let _guard = git.operation.lock().await;
     tokio::task::spawn_blocking(move || replace(&root, args))
         .await
         .map_err(|error| ExeoraError::tool(format!("Replace failed: {error}")))?
