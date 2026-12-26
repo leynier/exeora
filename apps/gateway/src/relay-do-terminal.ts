@@ -17,8 +17,8 @@ import {
 } from "./relay-do-callers.js";
 import {
   destroyTerminalSession,
-  flushAllDetached,
-  flushDetachedSession,
+  flushAllTerminalOutput,
+  flushTerminalOutput,
   forgetStoredTerminal,
   lastTerminalActivity,
   listStoredTerminals,
@@ -26,17 +26,16 @@ import {
   liveTerminalForTarget,
   persistDetachedTerminal,
   putStoredTerminal,
-  recordSocketReplay,
+  recordTerminalOutput,
   scheduleWorkspaceAlarm,
-  seedSocketReplay,
   storedTerminalByTarget,
   TERMINAL_IDLE_MS,
   TERMINAL_MAX_DURATION_MS,
   TERMINAL_TICKET_MS,
   TERMINAL_TICKET_PREFIX,
   terminalTargetKey,
-  touchDetachedSession,
 } from "./relay-do-terminal-sessions.js";
+import { catchUp, hasCaughtUp, sendReplay, showOutput } from "./relay-do-terminal-viewer.js";
 
 type TerminalExecutorMessage =
   | TerminalOpenedMessage
@@ -90,7 +89,7 @@ export async function acceptTerminalSocket(
   if (previous) await detachViewer(ctx, previous, "The terminal was attached in another window.");
 
   const pending = await storedTerminalByTarget(ctx, targetKey);
-  if (pending) await flushDetachedSession(ctx, pending.sessionId);
+  if (pending) await flushTerminalOutput(ctx, pending.sessionId);
   const stored = await storedTerminalByTarget(ctx, targetKey);
   const id = stored?.sessionId ?? requestedId;
   const now = Date.now();
@@ -122,17 +121,14 @@ export async function acceptTerminalSocket(
   };
   session.lastActivityAt = now;
   await putStoredTerminal(ctx, session);
-  seedSocketReplay(server, session);
 
   if (stored) {
     try {
       server.send(encodeMessage({ type: "terminal.opened", sessionId: id }));
-      for (const data of session.replay) {
-        server.send(encodeMessage({ type: "terminal.output", sessionId: id, data }));
-      }
     } catch {
       // The browser dropped during attach; the PTY stays for retry.
     }
+    sendReplay(server, id, session.replay);
   }
   // Also on reattach: the CLI attaches to the shell it has for this root and
   // resizes it, and starts a fresh one when a stale row outlived its PTY.
@@ -158,33 +154,72 @@ export async function acceptTerminalSocket(
 export function forwardTerminalMessage(
   ctx: DurableObjectState,
   message: TerminalExecutorMessage,
-): void {
+): Promise<void> | undefined {
+  return message.type === "terminal.output"
+    ? forwardOutput(ctx, message)
+    : forwardState(ctx, message);
+}
+
+function forwardOutput(
+  ctx: DurableObjectState,
+  message: TerminalOutputMessage,
+): Promise<void> | undefined {
+  const { sessionId, data } = message;
+  const caller = callerSocket(ctx, "terminal", sessionId);
+  const attached = caller ? attachmentOf(caller) : null;
+  if (!caller || attached?.role !== "terminal") return recordTerminalOutput(ctx, sessionId, data);
+  const state = showOutput(ctx, caller, { ...attached, lastActivityAt: Date.now() }, message);
+  caller.serializeAttachment(state);
+  const saved = recordTerminalOutput(ctx, sessionId, data);
+  return state.missed ? afterMissing(ctx, caller, state, !attached.missed, saved) : saved;
+}
+
+/** Looks after a viewer that was not sent the last output, now or later. */
+async function afterMissing(
+  ctx: DurableObjectState,
+  caller: WebSocket,
+  state: TerminalCallerState,
+  first: boolean,
+  saved: Promise<void> | undefined,
+): Promise<void> {
+  await saved;
+  if (hasCaughtUp(ctx, caller)) caller.serializeAttachment(await catchUp(ctx, caller, state));
+  // Output may end here, and nothing else would look at the viewer again.
+  else if (first) await scheduleWorkspaceAlarm(ctx);
+}
+
+async function forwardState(
+  ctx: DurableObjectState,
+  message: Exclude<TerminalExecutorMessage, TerminalOutputMessage>,
+): Promise<void> {
   const caller = callerSocket(ctx, "terminal", message.sessionId);
-  if (caller) {
+  const attached = caller ? attachmentOf(caller) : null;
+  let state = attached?.role === "terminal" ? attached : null;
+  if (caller && state) state = { ...state, lastActivityAt: Date.now() };
+
+  const ended = message.type === "terminal.exit" || message.type === "terminal.error";
+  if (caller && state) {
+    // The end of what it printed comes before the news that it is over.
+    if (ended && state.missed) state = await catchUp(ctx, caller, state);
+    caller.serializeAttachment(ended ? { ...state, settled: true } : state);
     try {
       caller.send(encodeMessage(message));
     } catch {
       // The browser is gone; keep the PTY until they reconnect or the session expires.
     }
-    const state = attachmentOf(caller);
-    if (state?.role === "terminal") {
-      caller.serializeAttachment({
-        ...state,
-        lastActivityAt: Date.now(),
-        ...(message.type === "terminal.exit" || message.type === "terminal.error"
-          ? { settled: true }
-          : {}),
-      } satisfies TerminalCallerState);
-    }
-    if (message.type === "terminal.output") recordSocketReplay(caller, message.data);
-  } else if (message.type === "terminal.output") {
-    void touchDetachedSession(ctx, message.sessionId, message.data);
   }
+  if (!ended) return;
+  if (message.type === "terminal.error") await destroyTerminalSession(ctx, message.sessionId);
+  else await forgetStoredTerminal(ctx, message.sessionId);
+  caller?.close(message.type === "terminal.exit" ? 1000 : 1011, message.type);
+}
 
-  if (message.type === "terminal.exit" || message.type === "terminal.error") {
-    void forgetStoredTerminal(ctx, message.sessionId);
-    if (message.type === "terminal.error") void destroyTerminalSession(ctx, message.sessionId);
-    caller?.close(message.type === "terminal.exit" ? 1000 : 1011, message.type);
+/** Goes on with every viewer that was behind and has read what waited for it. */
+async function catchUpViewers(ctx: DurableObjectState): Promise<void> {
+  for (const socket of ctx.getWebSockets("terminal")) {
+    const state = attachmentOf(socket);
+    if (state?.role !== "terminal" || state.settled || !state.missed) continue;
+    if (hasCaughtUp(ctx, socket)) socket.serializeAttachment(await catchUp(ctx, socket, state));
   }
 }
 
@@ -310,7 +345,8 @@ export async function consumeTerminalTicket(
 }
 
 export async function expireWorkspaceSessions(ctx: DurableObjectState): Promise<void> {
-  await flushAllDetached(ctx);
+  await flushAllTerminalOutput(ctx);
+  await catchUpViewers(ctx);
   const now = Date.now();
   const tickets = await ctx.storage.list<{ expiresAt: number }>({
     prefix: TERMINAL_TICKET_PREFIX,
@@ -360,7 +396,7 @@ async function detachViewer(
   const state = attachmentOf(socket);
   if (state?.role !== "terminal") return;
   socket.serializeAttachment({ ...state, settled: true } satisfies TerminalCallerState);
-  await persistDetachedTerminal(ctx, socket, state);
+  await persistDetachedTerminal(ctx, state);
   try {
     // Browser-only frame: the viewer stops without treating the shell as gone.
     socket.send(JSON.stringify({ type: "terminal.detached", sessionId: state.id, message }));

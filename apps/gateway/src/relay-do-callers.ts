@@ -1,6 +1,7 @@
 import type { ExecutorCapabilities } from "@exeora/protocol";
 import { encodeMessage } from "@exeora/protocol";
 import { type LoggedCall, type LogsSocketState, logEnd } from "./relay-do-logs.js";
+import { type MissedOutput, tellMissed } from "./relay-do-terminal-viewer.js";
 import type { CallerResponse } from "./relay-internal.js";
 
 /**
@@ -64,6 +65,8 @@ export interface TerminalCallerState {
   settled: boolean;
   startedAt: number;
   lastActivityAt: number;
+  /** Set while the viewer is too far behind to be sent more output. */
+  missed?: MissedOutput;
 }
 
 export interface ApprovalCallerState {
@@ -243,6 +246,7 @@ export function failTerminalViewers(ctx: DurableObjectState, reason: string): vo
     const state = attachmentOf(socket);
     if (state?.role !== "terminal") continue;
     socket.serializeAttachment({ ...state, settled: true } satisfies SocketState);
+    if (state.missed && !state.settled) tellMissed(socket, state.id, state.missed.bytes);
     try {
       socket.send(JSON.stringify({ type: "terminal.error", sessionId: state.id, message: reason }));
     } catch {

@@ -144,6 +144,14 @@ jobs:
       - name: Test
         run: bun run test
 
+      # The test pool brings an older workerd, which does not tell how much
+      # waits in a socket. The limit of terminal output needs it.
+      - name: Test the terminal limit on wrangler's runtime
+        run: |
+          MINIFLARE_WORKERD_PATH="$(bun scripts/wrangler-workerd.ts)"
+          export MINIFLARE_WORKERD_PATH
+          bunx vitest run --project gateway apps/gateway/src/relay-do-terminal-viewer.workers.test.ts
+
       # Runs even after a failure above, so one run reports both halves.
       - name: Wait for the CLI check
         wait: check-cli

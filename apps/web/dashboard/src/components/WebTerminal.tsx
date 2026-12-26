@@ -278,7 +278,7 @@ export function WebTerminal({
       <ConfirmDialog
         open={confirming}
         title="Open a remote shell?"
-        body={`Commands run directly on the machine that holds ${targetLabel}. Exeora does not record keystrokes, commands, or terminal output.`}
+        body={`Commands run directly on the machine that holds ${targetLabel}. Exeora does not record keystrokes or commands. It keeps the last 32 KB of output until the terminal ends, to show it again when you reopen it.`}
         confirmLabel="Open terminal"
         onConfirm={openTerminal}
         onCancel={() => setConfirming(false)}
