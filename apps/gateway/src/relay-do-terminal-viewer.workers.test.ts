@@ -1,6 +1,6 @@
 import { evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { BASELINE_CAPABILITIES, encodeMessage } from "@exeora/protocol";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, inject, it, vi } from "vitest";
 import { attachFakeExecutor, eventually, freshRelay, relay } from "./relay-do-fixtures.js";
 import { MACHINE_QUEUE_LIMIT, VIEWER_QUEUE_LIMIT } from "./relay-do-terminal-viewer.js";
 
@@ -75,6 +75,18 @@ const isBehind = (id: string) =>
   );
 
 const line = (n: number) => `${String(n).padStart(6, "0")}${"x".repeat(1_018)}\n`;
+
+// The first one here, since it is said once for the whole file.
+it("says once in the log when the runtime does not tell what waits", async () => {
+  Reflect.deleteProperty(WebSocket.prototype, "bufferedAmount");
+  const said = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const cli = await machine();
+  const viewer = await watch("v0");
+  for (let n = 0; n < 3; n += 1) cli.print("v0", "x");
+  await eventually(() => expect(viewer.screen()).toBe("xxx"));
+  expect(said.mock.calls.filter(([text]) => String(text).includes("limit is off"))).toHaveLength(1);
+  said.mockRestore();
+});
 
 describe("a viewer that is behind", () => {
   it("is told how much it missed, sees the end of it, and goes on", async () => {
@@ -212,8 +224,9 @@ describe("what the relay keeps of a terminal", () => {
   });
 });
 
-// Runs where the runtime tells how much waits in a socket.
-describe.skipIf(!native)("the queue of a real socket", () => {
+// Runs where the runtime tells how much waits in a socket, which the one that
+// wrangler installs has to do. CI runs this file with that one as well.
+describe.skipIf(!native && !inject("wranglerRuntime"))("the queue of a real socket", () => {
   it("stays within the limits, for one viewer and for many", async () => {
     const cli = await machine();
     const sockets = new Map<string, WebSocket>();

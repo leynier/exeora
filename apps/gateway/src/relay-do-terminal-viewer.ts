@@ -28,10 +28,18 @@ export interface MissedOutput {
   since: number;
 }
 
+/** Said once by each process, since it would be true of every frame. */
+let saidMissing = false;
+
 /** What was sent to a socket and has not left yet. */
 function queuedBytes(socket: WebSocket): number {
   // Newer than the generated types, and absent from older runtimes.
-  return (socket as WebSocket & { bufferedAmount?: number }).bufferedAmount ?? 0;
+  const { bufferedAmount } = socket as WebSocket & { bufferedAmount?: number };
+  if (bufferedAmount === undefined && !saidMissing) {
+    saidMissing = true;
+    console.error("terminal output limit is off: the runtime has no WebSocket.bufferedAmount");
+  }
+  return bufferedAmount ?? 0;
 }
 
 /**

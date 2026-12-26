@@ -74,5 +74,7 @@ export default defineConfig({
     // Several of them build a whole MCP server or a site. On a CI machine that
     // compiles the CLI beside them, one of 20 ms has taken more than 5 s.
     testTimeout: 20_000,
+    // Set by the CI step that runs a file on wrangler's own workerd.
+    provide: { wranglerRuntime: process.env.MINIFLARE_WORKERD_PATH !== undefined },
   },
 });
