@@ -1,8 +1,8 @@
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, isNotNull } from "drizzle-orm";
 import { Hono } from "hono";
 import { db, schema } from "../db/client.js";
 import "../env.js";
-import { forgetOAuthClient, revokeClient } from "./ops.js";
+import { forgetOAuthClient, REVOKE_INCOMPLETE, revokeClient, revokeGrantsFor } from "./ops.js";
 import type { ApiEnv } from "./router.js";
 
 /**
@@ -40,11 +40,14 @@ clients.get("/api/clients", async (c) => {
  *
  * The grants are what actually carry access, so they go too. A client may hold
  * several for the same project, one per time it was authorized, and every one
- * of them has to be found by the project id we recorded in its metadata.
+ * of them has to be found by the project id we recorded in its metadata. When
+ * one could not be removed the answer says so, and asking again finishes it.
  */
 clients.delete("/api/clients/:id", async (c) => {
-  const ok = await revokeClient(c.env, c.get("userId"), c.req.param("id"));
-  return ok ? c.json({ ok: true }) : c.json({ error: "not_found" }, 404);
+  const outcome = await revokeClient(c.env, c.get("userId"), c.req.param("id"));
+  if (outcome === "not_found") return c.json({ error: "not_found" }, 404);
+  if (outcome === "incomplete") return c.json(REVOKE_INCOMPLETE, 503);
+  return c.json({ ok: true });
 });
 
 /**
@@ -70,14 +73,31 @@ clients.delete("/api/clients/:id/permanently", async (c) => {
   if (!client) return c.json({ error: "not_found" }, 404);
   if (client.revokedAt === null) return c.json({ error: "not_revoked" }, 409);
 
+  // The row goes last, once nothing it stands for is left.
+  if (
+    client.endpoint === "project" &&
+    !(await revokeGrantsFor(c.env, userId, client.projectId, client.clientId))
+  ) {
+    return c.json(
+      {
+        error: "revoke_incomplete",
+        message:
+          "The client was not deleted and stays blocked, because its sign-in could not be fully removed. Try again",
+      },
+      503,
+    );
+  }
+
   // The calls this client made stay in the archive. Deleting a client used to
   // delete them too, back when they were D1 rows; the deletion queue erases by
   // account or by project, and a client is neither. What goes here is the
   // record of who the client was, not the record of what happened.
-  await db(c.env)
+  const deleted = await db(c.env)
     .delete(schema.projectClients)
-    .where(eq(schema.projectClients.id, client.id))
+    // Still revoked: it may have been authorized again in the meantime.
+    .where(and(eq(schema.projectClients.id, client.id), isNotNull(schema.projectClients.revokedAt)))
     .run();
+  if (deleted.meta.changes === 0) return c.json({ error: "not_revoked" }, 409);
 
   await forgetOAuthClient(c.env, client.clientId);
 

@@ -138,22 +138,34 @@ export async function permanentlyDeleteDevice(
 }
 
 /**
+ * How a revocation ended. `incomplete` is a client that is blocked while some
+ * of its grants are still stored, so revoking it again has work left to do.
+ */
+export type Revocation = "done" | "incomplete" | "not_found";
+
+/** What a person reads when a client was revoked and its grants were not all removed. */
+export const REVOKE_INCOMPLETE = {
+  error: "revoke_incomplete",
+  message: "The client is blocked, but its sign-in could not be fully removed. Try again",
+};
+
+/**
  * Soft-revokes a project client row and drops the grants it was carrying.
  *
- * Returns false when the row is missing or belongs to someone else.
+ * `not_found` when the row is missing or belongs to someone else.
  */
 export async function revokeClient(
   env: Env,
   userId: string,
   clientRowId: string,
-): Promise<boolean> {
+): Promise<Revocation> {
   const client = await db(env)
     .select()
     .from(schema.projectClients)
     .where(and(eq(schema.projectClients.id, clientRowId), eq(schema.projectClients.userId, userId)))
     .get();
 
-  if (!client) return false;
+  if (!client) return "not_found";
 
   await db(env)
     .update(schema.projectClients)
@@ -161,8 +173,7 @@ export async function revokeClient(
     .where(eq(schema.projectClients.id, client.id))
     .run();
 
-  await revokeGrantsAfter(env, userId, client);
-  return true;
+  return (await revokeGrantsAfter(env, userId, client)) ? "done" : "incomplete";
 }
 
 /**
@@ -173,15 +184,17 @@ export async function revokeClient(
  * revoking that project revokes the grant. An account grant names `/mcp`, which
  * every project on that connection shares, so taking one project away must
  * leave it alone; only the last one closes it.
+ *
+ * False when a project's grants could not all be removed. An account row is
+ * itself the access, so revoking it is enough whatever becomes of the grant.
  */
 export async function revokeGrantsAfter(
   env: Env,
   userId: string,
   client: typeof schema.projectClients.$inferSelect,
-): Promise<void> {
+): Promise<boolean> {
   if (client.endpoint === "project") {
-    await revokeGrantsFor(env, userId, client.projectId, client.clientId);
-    return;
+    return revokeGrantsFor(env, userId, client.projectId, client.clientId);
   }
 
   // One project taken away by hand: "all of them" is no longer what this
@@ -201,11 +214,12 @@ export async function revokeGrantsAfter(
     )
     .all();
 
-  if (remaining.length > 0) return;
+  if (remaining.length > 0) return true;
 
   // Same ending as emptying the list from the account view: with nothing left
   // to reach, the token goes too.
   await revokeAccountGrants(env, userId, client.clientId);
+  return true;
 }
 
 /** Drops the grants a client holds for the account endpoint, and only those. */
@@ -224,14 +238,14 @@ export async function revokeAccountGrants(
   );
 }
 
-/** Drops every grant this user holds for one client on one project. */
+/** Drops every grant this user holds for one client on one project. False when some are left. */
 export async function revokeGrantsFor(
   env: Env,
   userId: string,
   projectId: string,
   clientId: string,
-): Promise<void> {
-  await revokeGrants(
+): Promise<boolean> {
+  return revokeGrants(
     env,
     userId,
     (grant) =>
@@ -246,12 +260,18 @@ export async function revokeGrantsFor(
  * The walk is the same whether one client on one project is being revoked or
  * the whole account is going away, and it is the part with the cursor to get
  * right, so it lives once. Only the predicate differs.
+ *
+ * True only when every grant it picked is known to be gone. One that cannot be
+ * removed does not keep the others: the walk goes on, and what is left is
+ * found again by the next one.
  */
 export async function revokeGrants(
   env: Env,
   userId: string,
   matches: (grant: { clientId: string; metadata: unknown }) => boolean,
-): Promise<void> {
+): Promise<boolean> {
+  let complete = true;
+
   try {
     let cursor: string | undefined;
 
@@ -262,16 +282,21 @@ export async function revokeGrants(
 
       for (const grant of page.items) {
         if (!matches(grant)) continue;
-        await env.OAUTH_PROVIDER.revokeGrant(grant.id, userId);
+        try {
+          await env.OAUTH_PROVIDER.revokeGrant(grant.id, userId);
+        } catch {
+          complete = false;
+        }
       }
 
       cursor = page.cursor;
     } while (cursor);
   } catch {
-    // The row is already marked revoked and the MCP endpoint reads that on
-    // every call, so access is closed either way. Failing the request here
-    // would only make the user think it was not.
+    // The list itself could not be read to its end.
+    complete = false;
   }
+
+  return complete;
 }
 
 /**

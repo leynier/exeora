@@ -10,7 +10,7 @@ import { deviceOnline, isDeviceOnline, presenceCutoff } from "../presence.js";
 import { queryWarehouseCalls } from "../warehouse-calls.js";
 import { toClientView } from "./clients.js";
 import { toDeviceView } from "./devices.js";
-import { deleteAccount, revokeClient } from "./ops.js";
+import { deleteAccount, REVOKE_INCOMPLETE, revokeClient } from "./ops.js";
 
 /**
  * Administration panel API.
@@ -306,8 +306,10 @@ admin.delete("/api/admin/users/:userId/clients/:id", async (c) => {
   const userId = c.req.param("userId");
   if (refuseSelf(c, userId)) return c.json({ error: "use_own_settings" }, 400);
 
-  const ok = await revokeClient(c.env, userId, c.req.param("id"));
-  return ok ? c.json({ ok: true }) : c.json({ error: "not_found" }, 404);
+  const outcome = await revokeClient(c.env, userId, c.req.param("id"));
+  if (outcome === "not_found") return c.json({ error: "not_found" }, 404);
+  if (outcome === "incomplete") return c.json(REVOKE_INCOMPLETE, 503);
+  return c.json({ ok: true });
 });
 
 admin.delete("/api/admin/users/:id", async (c) => {
