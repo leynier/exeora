@@ -28,8 +28,12 @@ pub(crate) fn directory(path: &Path) -> io::Result<()> {
 /// Makes the directory a private file goes in and leaves one that exists as
 /// it is. Answers with where it is, without links.
 pub(crate) fn make_way(path: &Path) -> io::Result<PathBuf> {
+    make_way_with(path, |place| fs::create_dir_all(place))
+}
+
+fn make_way_with(path: &Path, make: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<PathBuf> {
     let place = resolve(path)?;
-    fs::create_dir_all(&place)?;
+    make(&place)?;
     // Whatever came into being meanwhile has to pass as well.
     let made = resolve(path)?;
     if made != place {
@@ -172,9 +176,9 @@ fn restrict(_path: &Path, _mode: u32) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    use super::remove;
     use super::{directory, read, write};
+    #[cfg(unix)]
+    use super::{make_way_with, remove};
 
     #[test]
     fn replaces_a_file_whole_and_leaves_nothing_beside_it() {
@@ -270,6 +274,34 @@ mod tests {
         std::fs::write(home.path().join("elsewhere"), b"token").unwrap();
         symlink(home.path().join("elsewhere"), real.join("state.json")).unwrap();
         assert!(read(&path, 16).is_err());
+    }
+
+    /// The way is looked at again once the folder is there.
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_way_that_changes_while_the_folder_is_made() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let place = tempfile::tempdir().unwrap();
+        let root = place.path().canonicalize().unwrap();
+        let (one, two, link) = (root.join("one"), root.join("two"), root.join("link"));
+        std::fs::create_dir(&one).unwrap();
+        std::fs::create_dir(&two).unwrap();
+        symlink(&one, &link).unwrap();
+        let folder = link.join("exeora");
+        let make = |place: &std::path::Path| std::fs::create_dir_all(place);
+
+        assert_eq!(make_way_with(&folder, make).unwrap(), one.join("exeora"));
+        let moved = make_way_with(&folder, |place| {
+            make(place)?;
+            std::fs::remove_file(&link)?;
+            symlink(&two, &link)
+        });
+        assert!(moved.unwrap_err().to_string().contains("changed while"));
+        let opened = make_way_with(&folder, |place| {
+            make(place)?;
+            std::fs::set_permissions(&two, std::fs::Permissions::from_mode(0o757))
+        });
+        assert!(opened.unwrap_err().to_string().contains("can write in"));
     }
 
     /// Nothing is made on the other side of a link that leads nowhere.

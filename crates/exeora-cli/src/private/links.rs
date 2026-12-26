@@ -1,8 +1,8 @@
 //! Which links may lead to private files.
 //!
 //! A link is followed when nobody but the person and the system can change
-//! where it leads: they made it, nobody else can replace it, and nobody else
-//! can replace the folders behind it.
+//! where it leads: they made it, and nobody else can replace it or any folder
+//! on the way, before it or behind it.
 
 use std::{
     fmt, fs, io,
@@ -49,6 +49,7 @@ fn resolve_for(path: &Path, account: &Account) -> io::Result<PathBuf> {
     let mut rest = parts(path);
     let mut links = 0;
     while let Some(part) = rest.pop() {
+        let holder = current.clone();
         if part == Path::new("..") {
             // Nothing before it is a link any more, so this is its parent.
             if current.as_os_str().is_empty() || current.ends_with("..") {
@@ -56,11 +57,13 @@ fn resolve_for(path: &Path, account: &Account) -> io::Result<PathBuf> {
             } else {
                 current.pop();
             }
-            continue;
+            if links == 0 {
+                continue;
+            }
+        } else {
+            current.push(&part);
         }
-        let holder = current.clone();
-        current.push(&part);
-        match fs::symlink_metadata(&current) {
+        match fs::symlink_metadata(or_here(&current)) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 links += 1;
                 account.may_follow(&current, &metadata, &holder)?;
@@ -97,15 +100,24 @@ fn resolve_for(path: &Path, account: &Account) -> io::Result<PathBuf> {
                     "private directory path contains a non-directory",
                 ));
             }
-            // A plain path is taken as it is, as ever. Behind a link every
-            // folder counts, since the path does not show where it leads.
-            Ok(metadata) if links > 0 => account.may_use(&current, &metadata)?,
+            // A plain path is taken as it is, as ever. With a link every folder
+            // counts, since the path does not show where it leads.
+            Ok(metadata) if links > 0 => account.may_use(or_here(&current), &metadata)?,
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
     }
     Ok(current)
+}
+
+/// The folder a relative path starts from has no name in it.
+fn or_here(folder: &Path) -> &Path {
+    if folder.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        folder
+    }
 }
 
 /// The parts of a path from the last to the first. Pushing the root of an
@@ -136,8 +148,8 @@ impl Account {
         metadata.uid() == 0 || metadata.uid() == self.0
     }
 
-    /// `holder` is the folder the link is in: who can write there can put
-    /// another link in its place.
+    /// `holder` is the folder the link is in, without links: who can write
+    /// there, or in one above it, can put another link in its place.
     fn may_follow(&self, link: &Path, metadata: &fs::Metadata, holder: &Path) -> io::Result<()> {
         if !self.owns(metadata) {
             return Err(refused(format!(
@@ -146,12 +158,10 @@ impl Account {
                 link.display()
             )));
         }
-        let holder = if holder.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            holder
-        };
-        self.may_use(holder, &fs::symlink_metadata(holder)?)
+        for folder in or_here(holder).canonicalize()?.ancestors() {
+            self.may_use(folder, &fs::symlink_metadata(folder)?)?;
+        }
+        Ok(())
     }
 
     fn may_use(&self, folder: &Path, metadata: &fs::Metadata) -> io::Result<()> {
@@ -163,12 +173,7 @@ impl Account {
                 folder.display()
             )));
         }
-        let mode = metadata.mode();
-        // Where the sticky bit is set, as in /tmp, only the owner of an entry
-        // can replace it. A group with the number of the owner is the private
-        // group many systems give each account.
-        let shared = mode & 0o002 != 0 || (mode & 0o020 != 0 && metadata.gid() != metadata.uid());
-        if shared && mode & 0o1000 == 0 {
+        if others_can_replace(metadata.mode(), metadata.uid(), metadata.gid()) {
             return Err(refused(format!(
                 "Other accounts can write in {0}, so Exeora keeps no private files behind a link \
                  that goes through it. Take that permission away with `chmod go-w {0}`, or link \
@@ -178,6 +183,16 @@ impl Account {
         }
         Ok(())
     }
+}
+
+/// Whether somebody who does not own a folder can replace what is in it. Where
+/// the sticky bit is set, as in /tmp, only the owner of an entry can. A group
+/// with the number of the owner is the private one many systems give each
+/// account.
+#[cfg(unix)]
+fn others_can_replace(mode: u32, owner: u32, group: u32) -> bool {
+    let shared = mode & 0o002 != 0 || (mode & 0o020 != 0 && group != owner);
+    shared && mode & 0o1000 == 0
 }
 
 /// Who made a link is not looked up here, so none is followed.
@@ -249,13 +264,22 @@ mod tests {
 
     #[test]
     fn refuses_what_another_account_made() {
-        let (_place, home, _) = linked();
-        let me = Account::current();
-        if me.0 == 0 {
-            return;
+        use std::os::unix::fs::{chown, lchown};
+        let (_place, home, target) = linked();
+        // What root owns counts as anybody's own, so root gives it away first.
+        let owner = match Account::current().0 {
+            0 => 1,
+            me => me,
+        };
+        if owner != Account::current().0 {
+            lchown(home.join("link"), Some(owner), None).unwrap();
+            for folder in [&home, &target] {
+                chown(folder, Some(owner), None).unwrap();
+            }
         }
+        assert!(resolve_for(&home.join("link"), &Account(owner)).is_ok());
         // Seen by somebody else, all of it is another account's.
-        let other = Account(me.0 + 1);
+        let other = Account(owner + 1);
         let error = resolve_for(&home.join("link/exeora"), &other).unwrap_err();
         let expected = format!(
             "{} is a link that another account made",
@@ -301,13 +325,57 @@ mod tests {
     }
 
     #[test]
+    fn refuses_a_link_below_a_folder_that_others_can_change() {
+        let (_place, home, target) = linked();
+        let deep = home.join("one/two");
+        fs::create_dir_all(&deep).unwrap();
+        symlink(&target, deep.join("link")).unwrap();
+        for folder in [&deep, &home.join("one"), &home] {
+            chmod(folder, 0o757);
+            let refused = message(&deep.join("link/exeora"));
+            let expected = format!("can write in {},", folder.display());
+            assert!(refused.contains(&expected), "{refused}");
+            // Without a link it is taken as ever.
+            assert!(resolve(&deep.join("exeora")).is_ok());
+            chmod(folder, 0o755);
+        }
+        assert_eq!(resolve(&deep.join("link")).unwrap(), target);
+    }
+
+    #[test]
+    fn refuses_a_way_up_through_a_folder_that_others_can_change() {
+        let (_place, home, target) = linked();
+        fs::create_dir_all(home.join("one/two")).unwrap();
+        symlink("../../../disk/config", home.join("one/two/up")).unwrap();
+        symlink(home.join("one/two/.."), home.join("back")).unwrap();
+        let (up, back) = (home.join("one/two/up"), home.join("back"));
+        assert_eq!(resolve(&up).unwrap(), target);
+        assert_eq!(resolve(&back).unwrap(), home.join("one"));
+        for way in [&up, &back] {
+            chmod(&home.join("one"), 0o757);
+            let refused = message(way);
+            let expected = format!("can write in {},", home.join("one").display());
+            assert!(refused.contains(&expected), "{refused}");
+            chmod(&home.join("one"), 0o755);
+        }
+    }
+
+    #[test]
     fn a_group_counts_as_others_unless_it_is_the_private_one() {
-        use std::os::unix::fs::MetadataExt;
-        let (_place, home, _) = linked();
-        chmod(&home, 0o775);
-        let metadata = fs::symlink_metadata(&home).unwrap();
-        let private = metadata.gid() == metadata.uid();
-        assert_eq!(resolve(&home.join("link")).is_ok(), private);
+        for (mode, owner, group, expected) in [
+            (0o755, 1000, 50, false),
+            (0o775, 1000, 1000, false),
+            (0o775, 1000, 50, true),
+            (0o775, 0, 50, true),
+            (0o770, 1000, 50, true),
+            (0o757, 1000, 1000, true),
+            // Nobody can replace what is not theirs in a folder like /tmp.
+            (0o1777, 0, 0, false),
+            (0o1775, 1000, 50, false),
+        ] {
+            let found = others_can_replace(mode, owner, group);
+            assert_eq!(found, expected, "{mode:o} {owner} {group}");
+        }
     }
 
     #[test]
