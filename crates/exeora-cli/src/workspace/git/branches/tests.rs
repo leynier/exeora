@@ -136,7 +136,7 @@ async fn lists_every_kind_of_branch_as_before() {
         ("elsewhere", "other/main"),
         ("local", "main"),
         ("ñandú-日本", "origin/main"),
-        ("it's-\"quoted\"", "origin/main"),
+        (QUOTED, "origin/main"),
         ("deep/er/name", "origin/main"),
     ] {
         git(&clone, &["branch", "-q", "--track", name, upstream]);
@@ -414,6 +414,13 @@ async fn a_reftable_repository_reads_as_before() {
     }
 }
 
+/// Windows takes no double quote in the name of a file, which a branch is.
+const QUOTED: &str = if cfg!(windows) {
+    "it's-quoted"
+} else {
+    "it's-\"quoted\""
+};
+
 /// `count` branches with long names that track one another's first commit.
 fn many(root: &Path, count: usize) {
     init(root);
@@ -442,6 +449,10 @@ fn many(root: &Path, count: usize) {
 }
 
 #[tokio::test]
+// The listing it compares with asks git about each branch, which on Windows
+// can take longer than the five minutes a command has. Nothing in what is
+// tested depends on the system.
+#[cfg_attr(windows, ignore = "git needs minutes for so many branches")]
 async fn no_branch_is_lost_or_added_past_the_output_caps() {
     let dir = tempdir().unwrap();
     // The listing passes the usual cap and what is made from it does not.

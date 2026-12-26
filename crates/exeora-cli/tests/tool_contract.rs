@@ -148,7 +148,7 @@ async fn command_tools_capture_output_and_time_out() {
         &engine,
         &root,
         ToolName::RunCommand,
-        json!({"command":"printf exeora"}),
+        json!({"command": if cfg!(windows) { "<nul set /p =exeora& exit 0" } else { "printf exeora" }}),
     )
     .await;
     assert_eq!(output["stdout"], "exeora");
@@ -159,7 +159,10 @@ async fn command_tools_capture_output_and_time_out() {
         &engine,
         &root,
         ToolName::RunCommand,
-        json!({"command":"sleep 2", "timeoutMs": 1000}),
+        json!({
+            "command": if cfg!(windows) { "ping -n 4 127.0.0.1" } else { "sleep 2" },
+            "timeoutMs": 1000,
+        }),
     )
     .await;
     assert_eq!(timeout["timedOut"], true);

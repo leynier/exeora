@@ -5,6 +5,11 @@ on:
   # release-cli.yml and release-extension.yml call this before publishing.
   # deploy.yml calls it before applying migrations or shipping the Worker.
   workflow_call:
+    inputs:
+      cli-platforms:
+        description: Run the CLI's tests on macOS and Windows too.
+        type: boolean
+        default: true
 
 # Not on push to main. Pull requests run this file, and the release and deploy
 # workflows call it. Running this file both on push and from Deploy used to
@@ -143,11 +148,17 @@ jobs:
       - name: Wait for the CLI check
         wait: check-cli
 
+  # Skipped where the caller ships no CLI: a macOS runner can take longer to get
+  # than all the rest, and the pull request has been through here.
   cli-platforms:
+    if: github.event_name == 'pull_request' || inputs.cli-platforms
     strategy:
+      # Each system says what it finds, whatever happens on the other.
+      fail-fast: false
       matrix:
         os: [macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -164,12 +175,10 @@ jobs:
         run: brew untap --force aws/tap || true
 
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
-        with:
-          components: clippy
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.os }}
 
-      - name: Check native CLI
-        run: cargo check --locked -p exeora-cli --all-targets
+      - name: Test native CLI
+        run: cargo test --locked -p exeora-cli --no-fail-fast
