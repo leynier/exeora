@@ -9,6 +9,9 @@ export default defineConfig({
   // prefix or the SPA shell will request them from the landing's root.
   base: "/dashboard/",
   plugins: [react(), tailwind()],
+  // The diff worker shares its chunks. In the default format it would carry
+  // every grammar in one file of 11 MB.
+  worker: { format: "es" },
   build: {
     outDir: "../public/dashboard",
     emptyOutDir: true,

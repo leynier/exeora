@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { splitPatch } from "./patchSplit.js";
+import { isLargePatch, splitPatch, widestLines } from "./patchSplit.js";
 
 describe("splitPatch", () => {
   it("cuts at every file header and names each file", () => {
@@ -28,5 +28,39 @@ describe("splitPatch", () => {
     expect(
       splitPatch("commit abc\n\n    message\n\ndiff --git a/x b/x\n+1").map((f) => f.path),
     ).toEqual(["x"]);
+  });
+});
+
+describe("isLargePatch", () => {
+  const lines = (count: number) => Array.from({ length: count }, () => "+x").join("\n");
+
+  it("draws everyday patches whole, and those of 1,000 lines a part at a time", () => {
+    expect(isLargePatch("")).toBe(false);
+    expect(isLargePatch(lines(999))).toBe(false);
+    expect(isLargePatch(lines(1_000))).toBe(true);
+  });
+
+  it("keeps a patch around the limit the way it is drawn", () => {
+    expect(isLargePatch(lines(999), true)).toBe(true);
+    expect(isLargePatch(lines(500), true)).toBe(true);
+    expect(isLargePatch(lines(499), true)).toBe(false);
+  });
+});
+
+describe("widestLines", () => {
+  it("measures the lines of each side, not the headers", () => {
+    const patch = [
+      `diff --git a/${"long".repeat(50)} b/x`,
+      `--- a/${"long".repeat(50)}`,
+      "+++ b/x",
+      "@@ -1,3 +1,3 @@ function withALongNameThatIsNotALine()",
+      " both",
+      "-old line",
+      "+\ta new line",
+      "\\ No newline at end of file",
+    ].join("\n");
+    expect(widestLines(patch)).toEqual({ old: 8, new: 12 });
+    expect(widestLines(`${patch}\n-${"x".repeat(5_000)}`)).toEqual({ old: 1_000, new: 12 });
+    expect(widestLines("")).toEqual({ old: 0, new: 0 });
   });
 });
