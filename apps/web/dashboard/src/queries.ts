@@ -93,7 +93,16 @@ const LIVE = 15_000;
  */
 const URGENT = 3_000;
 
-export const useMe = () => useQuery({ queryKey: keys.me, queryFn: api.me });
+/**
+ * Asked once, and again only after it failed: nothing else asks for it, so a
+ * page that needs it would wait for the person to reload.
+ */
+export const useMe = () =>
+  useQuery({
+    queryKey: keys.me,
+    queryFn: api.me,
+    refetchInterval: (query) => (query.state.status === "error" ? LIVE : false),
+  });
 
 export const useExtension = () => useQuery({ queryKey: keys.extension, queryFn: api.extension });
 

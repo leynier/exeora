@@ -150,7 +150,7 @@ export function Activity() {
           </div>
         }
       >
-        {calls.isError ? null : calls.isLoading ? (
+        {calls.isLoadingError ? null : calls.isLoading ? (
           <SkeletonRows count={5} />
         ) : rows.length === 0 ? (
           <EmptyState title={filtering ? "Nothing matches those filters" : "Nothing yet"}>

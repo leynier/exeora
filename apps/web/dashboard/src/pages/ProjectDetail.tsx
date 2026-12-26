@@ -62,7 +62,7 @@ export function ProjectDetail() {
 
   // The shell shows the failure and the way to retry it. What must not happen
   // here is a list that failed to load being read as a project that is gone.
-  if (projects.isError) {
+  if (projects.isLoadingError) {
     return <PageHeader title="Project" subtitle="Project data is temporarily unavailable." />;
   }
 

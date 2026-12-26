@@ -341,17 +341,16 @@ function WorkspaceScreen() {
       }
     : null;
 
-  /**
-   * What stands in for every view: the project has no root to open, or the
-   * workspace asked for is not there. The views stay in the frame so the
-   * terminal and the git client say the same thing under the same buttons.
-   */
+  const unlisted = workspaces.isError ? (
+    <ErrorBanner error={workspaces.error} onRetry={() => workspaces.refetch()} />
+  ) : null;
+  // Stands in for every view, inside their frame: no root to open, or no such workspace.
   const blocked: ReactNode | null = !project ? null : noRoot ? (
     <NoRoot project={project} />
   ) : workspaces.isLoading ? (
     <Skeleton className="h-full w-full" />
-  ) : workspaces.isError ? (
-    <ErrorBanner error={workspaces.error} onRetry={() => workspaces.refetch()} />
+  ) : workspaces.isLoadingError ? (
+    unlisted
   ) : !targetReady ? (
     <EmptyState title="That workspace is unavailable">
       {otherRoot
@@ -447,6 +446,7 @@ function WorkspaceScreen() {
           <CommentsHeaderButton />
         </header>
 
+        {blocked ? null : unlisted}
         {!project || !ctx ? (
           <div className="border-border bg-surface flex-1 rounded-xl border">
             <EmptyState title={projects.data?.length ? "Select a project" : "No projects yet"}>
