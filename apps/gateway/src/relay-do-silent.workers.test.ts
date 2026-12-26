@@ -43,14 +43,21 @@ async function beat({ socket }: Executor) {
   await answered;
 }
 
-/** Moves every heartbeat answered so far, and only those, this far back. */
+/** Lets this much time pass for the relay, without a heartbeat. */
 async function quietFor(ms: number) {
   await runInDurableObject(relay(), (_instance: DeviceRelay, state) => {
     const until = Date.now();
     const answered = state.getWebSocketAutoResponseTimestamp.bind(state);
+    // The relay's own note of that time moves with it.
+    for (const socket of state.getWebSockets("executor")) {
+      const kept = socket.deserializeAttachment();
+      if (!kept?.sent?.sinceAnswerAt) continue;
+      const sinceAnswerAt = kept.sent.sinceAnswerAt - ms;
+      socket.serializeAttachment({ ...kept, sent: { ...kept.sent, sinceAnswerAt } });
+    }
     state.getWebSocketAutoResponseTimestamp = (socket) => {
       const at = answered(socket);
-      return at && at.getTime() <= until ? new Date(until - ms) : at;
+      return at && at.getTime() <= until ? new Date(at.getTime() - ms) : at;
     };
   });
 }
@@ -79,6 +86,8 @@ describe("a machine that stopped answering", () => {
       const error = await failureOf(call);
       expect(error).toMatchObject({ code: "LOCAL_EXECUTOR_OFFLINE" });
       expect(String(error)).toContain("stopped answering");
+      // An AI client reads this, and would otherwise ask again and again.
+      expect(String(error)).toContain("Trying again will not help until it is back.");
     }
 
     // A round trip through the same socket: anything sent before it has arrived.
@@ -129,6 +138,76 @@ describe("a machine that may still be there", () => {
 
     await expect(read()).resolves.toEqual({ echoed: { path: "readme.md" } });
     await expect(status()).resolves.toMatchObject({ kind: "status" });
+  });
+
+  /** Starts a call that writes this many bytes, and is never answered. */
+  const writing = (id: string, bytes: number, signal: AbortSignal) =>
+    failureOf(() =>
+      callRelayTool(relay(), {
+        requestId: `req_${id}`,
+        projectId: "prj_test",
+        tool: "write_file",
+        args: { path: "large.txt", content: "é".repeat(bytes / 2) },
+        signal,
+      }),
+    );
+
+  it.each([false, true])(
+    "is called while large files may still be on their way to it, a heartbeat after them: %s",
+    async (heartbeatAfter) => {
+      const executor = await attachFakeExecutor({ silent: true });
+      const stop = new AbortController();
+      const calls: Promise<unknown>[] = [];
+      const write = async (bytes: number) => {
+        const before = executor.seen.length;
+        calls.push(writing(`write_${before}`, bytes, stop.signal));
+        await eventually(() => expect(executor.seen).toHaveLength(before + 1));
+      };
+      await beat(executor);
+      // At 128 kbit/s these three keep a heartbeat waiting for 206 s, measured.
+      // At 64 kbit/s, the slowest link, their 5.7 MB take 713 s.
+      for (let file = 0; file < 3; file += 1) await write(1_900_000);
+      // The runtime can take one more heartbeat before the files have left.
+      if (heartbeatAfter) {
+        await beat(executor);
+        await write(2);
+      }
+
+      await quietFor(880_000);
+      await write(2);
+      await quietFor(20_000);
+      expect(await failureOf(read)).toMatchObject({ code: "LOCAL_EXECUTOR_OFFLINE" });
+
+      stop.abort();
+      await Promise.all(calls);
+    },
+  );
+
+  it("gets no extra time for files that have left, nor for small calls", async () => {
+    const executor = await attachFakeExecutor({ silent: true });
+    const stop = new AbortController();
+    const calls: Promise<unknown>[] = [];
+    const write = async (bytes: number) => {
+      const before = executor.seen.length;
+      calls.push(writing(`write_${before}`, bytes, stop.signal));
+      await eventually(() => expect(executor.seen).toHaveLength(before + 1));
+    };
+    await write(1_900_000);
+    for (let round = 0; round < 2; round += 1) {
+      await beat(executor);
+      await write(2);
+    }
+
+    // Somebody who keeps trying does not start the clock again.
+    for (let round = 0; round < 3; round += 1) {
+      await quietFor(55_000);
+      await write(2);
+    }
+    await quietFor(20_000);
+    expect(await failureOf(read)).toMatchObject({ code: "LOCAL_EXECUTOR_OFFLINE" });
+
+    stop.abort();
+    await Promise.all(calls);
   });
 
   it("is called when it never sent one", async () => {

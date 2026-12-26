@@ -13,6 +13,7 @@ import {
   callerSocket,
   callerTag,
   executorSocket,
+  sendToExecutor,
   type TerminalCallerState,
 } from "./relay-do-callers.js";
 import {
@@ -223,7 +224,7 @@ export function handleTerminalCallerMessage(
     return;
   }
   try {
-    executor.send(encodeMessage(message));
+    sendToExecutor(ctx, executor, message);
   } catch {
     socket.close(1011, "executor offline");
     return;
