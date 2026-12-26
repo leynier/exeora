@@ -96,7 +96,7 @@ import Doc from "../../layouts/Doc.astro";
     A <a href="#scripts">script</a> that fails is not one of these. It leaves the instance ready, with a warning.
   </p>
 
-  <h2>Sleeping and waking</h2>
+  <h2 id="waking">Sleeping and waking</h2>
 
   <p>
     An instance sleeps a minute or so after it stops working. Its disk keeps everything: the checkout, uncommitted changes, whatever a terminal left behind. The gateway wakes it before the next call it routes there, which costs the first call after a pause about a second, and the CLI keeps it awake as long as a call is in flight, a command started with <code>start_command</code> is running, or a terminal is open. Nothing keeps an instance awake for being looked at, except an open Source Control or terminal tab, which polls it.
@@ -104,6 +104,10 @@ import Doc from "../../layouts/Doc.astro";
 
   <p>
     A cold start, after a longer sleep, restarts the CLI rather than resuming it. Background processes and terminal sessions are gone then, the way they are after a laptop reboots; files are not. A call that arrives while an instance is still coming up is answered with <code>EXECUTOR_WAKING</code>, and is worth sending again.
+  </p>
+
+  <p>
+    No wake moves the files: they are on the commit and the branch they were left on. A cold start also runs <code>git fetch</code>, which updates <code>origin/*</code> and nothing else, and commands do not wait for it. Until it ends, <code>origin/*</code> is what it was before the sleep. <code>~/.exeora/origin-fetch</code> says how it went, in one word: <code>running</code>, <code>done</code> or <code>failed</code>. It fails when the git host has not finished answering after 4 minutes, and gives way to any <code>git fetch</code>, <code>git pull</code> or <code>git push</code> you run meanwhile. A short sleep fetches nothing, and leaves that word as it was. When you need what the remote has now, run <code>git fetch origin</code>. An instance set up before this was added has no such file, and waits for the fetch before its first command.
   </p>
 
   <p>
@@ -164,6 +168,10 @@ import Doc from "../../layouts/Doc.astro";
 
   <p>
     <code>EXEORA_HOOK</code> is <code>install</code> or <code>resume</code>, and <code>EXEORA_HOOK_SOURCE</code> is <code>dashboard</code> or <code>repository</code>. For the resume script <code>EXEORA_RESUME_KIND</code> is <code>warm</code> after a sleep that froze the processes and <code>cold</code> after one that ended them.
+  </p>
+
+  <p>
+    A resume script can start before the <a href="#waking">fetch of a cold start</a> has ended. One that reads <code>origin/*</code> runs <code>git fetch origin</code> first, which it needs after a short sleep in any case.
   </p>
 
   <p>

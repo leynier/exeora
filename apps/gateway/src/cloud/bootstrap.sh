@@ -187,7 +187,9 @@ fi
 # A cold wake runs this again from the top, so it clones only once and never
 # touches a checkout that holds another repository. The branch is set up in
 # a second step with a marker of its own, so a run that cloned and then died
-# finishes the job next time instead of serving whatever the clone left.
+# finishes the job next time instead of serving whatever the clone left. Once
+# it is set up the CLI does not wait for the fetch: that moves `origin/*` and
+# never the branch or the files, so it runs beside the CLI.
 cat > "$HOME/.exeora/run.sh" <<'__EXEORA_RUN__'
 #!/bin/bash
 set -euo pipefail
@@ -205,9 +207,104 @@ hold() {
     -d '{"expire":"5m"}' http://sprite/v1/tasks/exeora-setup >/dev/null 2>&1 || true
 }
 hold
-( while sleep 120; do hold; done ) &
+( while sleep 120; do hold; done ) >/dev/null 2>&1 &
 HOLDER=$!
 trap 'kill "$HOLDER" 2>/dev/null || true' EXIT
+# Whether `origin/*` is what the remote had at this start, in one word for
+# whoever needs to know: `running`, `done` or `failed`. Written before the CLI
+# runs, so nothing it starts can read the word of an earlier start: one that
+# cannot be written, on a full disk, leaves no word at all.
+FETCHED="$HOME/.exeora/origin-fetch"
+fetched() {
+  { printf '%s\n' "$1" > "$FETCHED.tmp" && mv -f "$FETCHED.tmp" "$FETCHED"; } 2>/dev/null \
+    || rm -f "$FETCHED" "$FETCHED.tmp" || true
+}
+fetched running
+# In seconds, for a fetch beside the CLI. Less than the five minutes of the
+# hold asked for right before it starts, which is all that keeps the machine
+# awake for it: nothing here refreshes that hold.
+FETCH_LIMIT=240
+# Whether git is talking to a remote for anybody else, from a folder of this
+# home. Two fetches at once end with one of them refused, because the other
+# moved a ref it had already read.
+others() {
+  local dir name state group
+  for dir in /proc/[0-9]*; do
+    name=""
+    { read -r name < "$dir/comm"; } 2>/dev/null
+    # git-remote-https too: the kernel keeps fifteen characters of a name.
+    [ "$name" = git-remote-http ] || continue
+    { read -r _ _ state _ group _ < "$dir/stat"; } 2>/dev/null || continue
+    if [ "$state" = Z ] || [ "$group" = "$fetch" ]; then continue; fi
+    case "$(readlink "$dir/cwd")" in "$home"/*) return 0 ;; esac
+  done
+  return 1
+}
+# Ends the fetch with everything it started. Told to end, git takes its locks
+# away itself. The pack it was receiving it leaves behind, so that goes here,
+# by the name the fetch itself had open.
+stop_fetch() {
+  [ -n "$fetch" ] || return 0
+  local dir group file partial=()
+  for dir in /proc/[0-9]*; do
+    group=""
+    { read -r _ _ _ _ group _ < "$dir/stat"; } 2>/dev/null
+    [ "$group" = "$fetch" ] || continue
+    for file in "$dir"/fd/*; do
+      file="$(readlink "$file")"
+      case "$file" in */objects/pack/tmp_pack_*) partial+=("$file") ;; esac
+    done
+  done
+  kill -TERM -- "-$fetch" 2>/dev/null
+  for _ in {1..25}; do
+    kill -0 -- "-$fetch" 2>/dev/null || break
+    sleep 0.2
+  done
+  kill -KILL -- "-$fetch" 2>/dev/null
+  wait "$fetch" 2>/dev/null
+  [ "${#partial[@]}" -eq 0 ] || rm -f -- "${partial[@]}"
+  fetch=""
+}
+# The fetch beside the CLI. It gives way to any other one and starts over
+# after it, and ends with the service: this is a child of the pid the CLI
+# takes over, so another parent means that the CLI is gone. FETCH_HEAD is left
+# to whoever runs git here, since a `git pull` reads its own back from it, and
+# so is git's housekeeping, which would go on in the background.
+fetch_beside() {
+  set +e
+  local me="$BASHPID" home fetch="" parent
+  home="$(cd "$HOME" && pwd -P)"
+  local limit=$((SECONDS + FETCH_LIMIT))
+  trap 'stop_fetch; exit 0' TERM INT HUP
+  while :; do
+    parent=""
+    read -r _ _ _ parent _ < "/proc/$me/stat"
+    if [ "$parent" != "$$" ]; then
+      stop_fetch
+      return
+    fi
+    if [ "$SECONDS" -ge "$limit" ]; then break; fi
+    if [ -n "$fetch" ] && ! kill -0 "$fetch" 2>/dev/null; then
+      wait "$fetch" || break
+      echo "run: fetch done" >&2
+      fetched "done"
+      return
+    fi
+    if others; then
+      stop_fetch
+    elif [ -z "$fetch" ]; then
+      # A process group of its own, to be ended as a whole.
+      set -m
+      git -C "$WS" fetch --prune --no-write-fetch-head --no-auto-gc origin </dev/null &
+      fetch=$!
+      set +m
+    fi
+    sleep 0.2
+  done
+  stop_fetch
+  echo "run: fetch failed, continuing with the local checkout" >&2
+  fetched failed
+}
 # A repository by what it is on its host, however its address was written:
 # no scheme, no user, no trailing slash or `.git`, and in one case.
 identity() {
@@ -240,6 +337,7 @@ else
     git -C "$WS" remote set-url origin "$REPO"
   fi
 fi
+BESIDE=""
 if [ ! -f "$READY" ]; then
   git -C "$WS" fetch --prune origin
   # The exact remote-tracking ref, just fetched: a pattern would also match
@@ -265,8 +363,9 @@ if [ ! -f "$READY" ]; then
     git -C "$WS" config "branch.$BRANCH.merge" "refs/heads/$BRANCH"
   fi
   touch "$READY"
+  fetched "done"
 else
-  git -C "$WS" fetch --prune origin || echo "run: fetch failed, continuing with the local checkout" >&2
+  BESIDE=1
 fi
 # A repository that keeps files in LFS pushes them through a hook of its own,
 # which git-lfs puts in the checkout and nowhere else. Without it a push sends
@@ -280,6 +379,10 @@ fi
 kill "$HOLDER" 2>/dev/null || true
 trap - EXIT
 hold
+if [ -n "$BESIDE" ]; then
+  echo "run: fetching beside the CLI, origin/* may be behind the remote until it is done" >&2
+  fetch_beside &
+fi
 exec "$HOME/.local/bin/exeora" --json connect --cloud
 __EXEORA_RUN__
 chmod 700 "$HOME/.exeora/run.sh"

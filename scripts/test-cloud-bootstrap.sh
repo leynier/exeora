@@ -18,6 +18,7 @@ fail() { printf 'test-cloud-bootstrap: %s\n' "$*" >&2; exit 1; }
 # download: an `exeora` that answers --version and records how it was run.
 # As a credential helper it answers with a token that is not one, and records
 # what it was asked and as whom, which is all the real one needs to be given.
+# As the service it ends at once, or stays up for as long as a file says.
 cat > "$root/installer.sh" <<'EOF_INSTALLER'
 mkdir -p "$EXEORA_INSTALL_DIR"
 {
@@ -31,7 +32,9 @@ mkdir -p "$EXEORA_INSTALL_DIR"
   echo '  gh-shim)'
   echo '    printf "%s\n" "$@" "token-file=${EXEORA_MACHINE_TOKEN_FILE:-}" "gateway=${EXEORA_GATEWAY_URL:-}" > "$HOME/.exeora/gh-args"'
   echo '    exit 0 ;;'
-  echo '  *) printf "%s\n" "$@" > "$HOME/.exeora/connect-args" ;;'
+  echo '  *) printf "%s\n" "$@" > "$HOME/.exeora/connect-args"'
+  echo '    echo "$$" > "$HOME/.exeora/connect-pid"'
+  echo '    while [ -e "$HOME/.exeora/stay" ]; do sleep 0.1; done ;;'
   echo 'esac'
 } > "$EXEORA_INSTALL_DIR/exeora"
 chmod +x "$EXEORA_INSTALL_DIR/exeora"
@@ -315,6 +318,160 @@ printf '#!/bin/sh\necho mine\n' > "$home_k/.local/bin/gh"
 PAYLOAD_CLI_VERSION=0.18.1 bootstrap "$home_k" "$(PAYLOAD_CLI_VERSION=0.18.1 payload main "" "$TOKEN")" >/dev/null
 [ "$(cat "$home_k/.local/bin/gh")" = "$(printf '#!/bin/sh\necho mine')" ] || fail "somebody's own gh was removed"
 
+# A checkout that is ready does not wait for the git host: the CLI starts and
+# the fetch runs beside it. Here the CLI stays up, and git reaches the
+# repository through a script, so that a host can be one that never answers.
+home_o="$root/machine-o"
+ws="$home_o/workspace"
+bootstrap "$home_o" "$(payload feature/existing "" "$TOKEN")" >/dev/null
+run_service "$home_o"
+[ "$(cat "$home_o/.exeora/origin-fetch")" = "done" ] || fail "a first start did not say that its fetch is done"
+until_true() { # what it waits for, then the command
+  local what="$1"
+  shift
+  for _ in $(seq 100); do
+    if "$@"; then return 0; fi
+    sleep 0.1
+  done
+  fail "$what: $(cat "$home_o/log" 2>/dev/null)"
+}
+said() { [ "$(cat "$home_o/.exeora/origin-fetch")" = "$1" ]; }
+gone() { ! kill -0 "$1" 2>/dev/null; }
+hosts() { [ "$(wc -l < "$root/host-pids")" = "$1" ]; }
+no_locks() { [ -z "$(find "$ws/.git" -name '*.lock')" ]; }
+# The CLI, and nothing else of the service: no fetch and nobody watching one.
+alone() { [ "$(pgrep -f "$home_o/.exeora/run.sh|$root/host-" | wc -l)" = 0 ]; }
+wake() {
+  rm -f "$home_o/.exeora/connect-pid"
+  : > "$root/host-pids"
+  touch "$home_o/.exeora/stay"
+  HOME="$home_o" PATH="$fake_bin:$PATH" bash "$home_o/.exeora/run.sh" > "$home_o/log" 2>&1 &
+  service=$!
+  until_true "the CLI waited for the git host" test -s "$home_o/.exeora/connect-pid"
+  [ "$(cat "$home_o/.exeora/connect-pid")" = "$service" ] || fail "the CLI did not keep the pid of the service"
+}
+rest() {
+  rm -f "$home_o/.exeora/stay"
+  wait "$service" || true
+  until_true "something outlived the service" alone
+}
+cat > "$root/host-silent" <<EOF_HOST
+#!/bin/sh
+echo "\$\$" >> "$root/host-pids"
+exec sleep 300
+EOF_HOST
+# Sends the start of a pack and then nothing.
+cat > "$root/host-halfway" <<EOF_HOST
+#!/bin/sh
+echo "\$\$" >> "$root/host-pids"
+git-upload-pack "\$@" | { head -c 2000000; exec sleep 300; }
+EOF_HOST
+chmod +x "$root/host-silent" "$root/host-halfway"
+
+# What the wake moves, and what it does not. A branch deleted there goes too.
+git -C "$seed" push -q "$origin" main:refs/heads/short-lived
+HOME="$home_o" git -C "$ws" fetch -q origin
+git -C "$seed" push -q "$origin" :refs/heads/short-lived
+git -C "$seed" checkout -q feature/existing
+head -c 4000000 /dev/urandom > "$seed/large"
+git -C "$seed" add large
+git -C "$seed" -c user.name=seed -c user.email=seed@example.test commit -q -m newer
+git -C "$seed" push -q "$origin" feature/existing
+newer="$(git -C "$seed" rev-parse HEAD)"
+echo mine > "$ws/uncommitted"
+echo theirs > "$ws/.git/FETCH_HEAD"
+
+# A host that never answers: the CLI is up, and who asks is told that
+# `origin/*` is still what it was.
+git -C "$ws" config remote.origin.uploadpack "$root/host-silent"
+wake
+until_true "the fetch did not start" hosts 1
+said running || fail "a fetch that goes on was not called that"
+grep -q "origin/\* may be behind" "$home_o/log" || fail "the log does not say that the fetch goes on"
+[ "$(git -C "$ws" rev-parse origin/feature/existing)" = "$existing_commit" ] || fail "a silent host moved origin"
+# The service is told to end, by its pid alone: the fetch ends with it.
+kill -TERM "$service"
+wait "$service" 2>/dev/null || true
+until_true "the fetch outlived the service" gone "$(cat "$root/host-pids")"
+until_true "something outlived the service" alone
+no_locks || fail "a lock was left by a stopped fetch"
+# Or it dies without a word.
+wake
+until_true "the fetch did not start" hosts 1
+kill -KILL "$service"
+wait "$service" 2>/dev/null || true
+until_true "the fetch outlived a killed service" gone "$(cat "$root/host-pids")"
+until_true "something outlived a killed service" alone
+
+# The fetch has a limit of its own, and ends there with the CLI still up. The
+# part of a pack it had received goes with it, and nobody else's does.
+[ "$(sed -n 's/^FETCH_LIMIT=//p' "$home_o/.exeora/run.sh")" -lt 300 ] || fail "the fetch can outlast the hold of five minutes"
+sed -i 's/^FETCH_LIMIT=.*/FETCH_LIMIT=4/' "$home_o/.exeora/run.sh"
+git -C "$ws" config remote.origin.uploadpack "$root/host-halfway"
+git -C "$ws" config fetch.unpackLimit 1
+touch "$ws/.git/objects/pack/tmp_pack_other"
+held="$(wc -l < "$root/hold-calls")"
+wake
+partial() { [ "$(find "$ws/.git/objects/pack" -name 'tmp_pack_*' | wc -l)" = "$1" ]; }
+until_true "no pack was on its way" partial 2
+until_true "the fetch went past its limit" said failed
+partial 1 || fail "part of a pack was left behind"
+[ -e "$ws/.git/objects/pack/tmp_pack_other" ] || fail "somebody else's pack was removed"
+until_true "the fetch was still there after its limit" alone
+gone "$service" && fail "the CLI ended with the fetch"
+grep -q "fetch failed, continuing with the local checkout" "$home_o/log" || fail "the log does not say that the fetch failed"
+no_locks || fail "a lock was left by a fetch past its limit"
+rest
+rm "$ws/.git/objects/pack/tmp_pack_other"
+
+# Somebody else's fetch comes first, whether it was there before or came
+# later: two at once end with one of them refused. This stands in for theirs.
+git -C "$ws" config remote.origin.uploadpack "$root/host-silent"
+printf '#!/bin/sh\nwhile :; do sleep 0.1; done\n' > "$root/git-remote-https"
+chmod +x "$root/git-remote-https"
+sed -i 's/^FETCH_LIMIT=.*/FETCH_LIMIT=60/' "$home_o/.exeora/run.sh"
+(cd "$ws" && exec "$root/git-remote-https") &
+theirs=$!
+wake
+sleep 1
+hosts 0 || fail "a fetch started beside somebody else's"
+said running || fail "a fetch that waits was not called running"
+kill "$theirs"
+until_true "the fetch did not start after somebody else's" hosts 1
+(cd "$ws" && exec "$root/git-remote-https") &
+theirs=$!
+until_true "the fetch did not give way" gone "$(cat "$root/host-pids")"
+hosts 1 || fail "a fetch started again beside somebody else's"
+git -C "$ws" config --unset remote.origin.uploadpack
+kill "$theirs"
+
+# And then it does what the fetch of a wake always did, to `origin/*` alone.
+until_true "the fetch did not end" said "done"
+[ "$(git -C "$ws" rev-parse origin/feature/existing)" = "$newer" ] || fail "origin was not brought up to date"
+git -C "$ws" show-ref --quiet refs/remotes/origin/short-lived && fail "a branch deleted on the remote was kept"
+[ "$(git -C "$ws" rev-parse HEAD)" = "$existing_commit" ] || fail "the fetch moved the checkout"
+[ "$(git -C "$ws" branch --show-current)" = "feature/existing" ] || fail "the fetch changed the branch"
+[ "$(cat "$ws/uncommitted")" = mine ] || fail "the fetch touched the files"
+[ "$(cat "$ws/.git/FETCH_HEAD")" = theirs ] || fail "the fetch wrote over the FETCH_HEAD of somebody else"
+until_true "something of the fetch stayed" alone
+gone "$service" && fail "the CLI ended with the fetch"
+# One hold as each wake begins and one as the CLI takes over, as ever.
+[ "$(wc -l < "$root/hold-calls")" = "$((held + 4))" ] || fail "a fetch beside the CLI held the machine for longer"
+rest
+
+# A word that cannot be written is not left as an earlier start wrote it.
+mkdir "$home_o/.exeora/origin-fetch.tmp"
+run_service "$home_o" >/dev/null 2>&1
+[ ! -e "$home_o/.exeora/origin-fetch" ] || fail "the word of an earlier start was kept: $(cat "$home_o/.exeora/origin-fetch")"
+until_true "something outlived the service" alone
+rmdir "$home_o/.exeora/origin-fetch.tmp"
+
+# A checkout that is not ready still waits, and does not start without it.
+rm "$ws/.git/exeora-checkout-ready" "$home_o/.exeora/connect-args"
+git -C "$ws" config remote.origin.uploadpack false
+if run_service "$home_o" >/dev/null 2>&1; then fail "a checkout that is not ready started without its fetch"; fi
+[ ! -e "$home_o/.exeora/connect-args" ] || fail "the CLI ran in a checkout that is not ready"
+
 # A payload that fails validation writes nothing and exits with node's code.
 home_d="$root/machine-d"
 if bootstrap "$home_d" "$(payload main "" "not-a-token")" >/dev/null 2>&1; then
@@ -322,5 +479,12 @@ if bootstrap "$home_d" "$(payload main "" "not-a-token")" >/dev/null 2>&1; then
 fi
 [ ! -e "$home_d/.config/exeora/machine-token" ] || fail "token written from an invalid payload"
 [ ! -e "$home_d/.exeora/run.sh" ] || fail "run.sh written from an invalid payload"
+
+# What was still being stopped is given a moment, so that nothing writes here
+# while it is removed.
+for _ in $(seq 50); do
+  pgrep -f "$root/machine-.*/run.sh" >/dev/null || break
+  sleep 0.1
+done
 
 echo "cloud bootstrap: ok"
