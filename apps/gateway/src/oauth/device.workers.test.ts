@@ -48,6 +48,30 @@ describe("device-code login", () => {
     expect(created.interval).toBe(DEVICE_INTERVAL_SECONDS);
   });
 
+  it("tries another code when the first one is taken", async () => {
+    await env.OAUTH_KV.put("cli_client_id", "cli");
+    let taken = 1;
+    const DB = new Proxy(env.DB, {
+      get(target, name) {
+        if (name !== "prepare") return Reflect.get(target, name).bind?.(target);
+        return (query: string) => {
+          if (!query.startsWith("insert into") || taken-- <= 0) return target.prepare(query);
+          const said = "D1_ERROR: UNIQUE constraint failed: oauth_device_grants.user_code_hash";
+          return { bind: () => ({ run: () => Promise.reject(new Error(said)) }) };
+        };
+      },
+    });
+    const created = await createDeviceGrant({ ...bindings, DB } as typeof bindings, {
+      clientId: "cli",
+      codeChallenge: CHALLENGE,
+      codeChallengeMethod: "S256",
+      scope: [...CLI_SCOPES],
+    });
+    expect(taken).toBeLessThan(0);
+    if ("error" in created) throw new Error(created.error);
+    expect(await lookupDeviceGrantByUserCode(bindings, created.userCode)).not.toBeNull();
+  });
+
   it("refuses a client that is not the CLI", async () => {
     await env.OAUTH_KV.put("cli_client_id", "cli");
     const created = await createDeviceGrant(bindings, {
