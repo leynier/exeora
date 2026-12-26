@@ -31,6 +31,7 @@ export function WorkingFileDiff({
   const code = file ? fileStatusCode(file, area) : null;
   return (
     <DiffView
+      subject={`${target.targetKey} ${area} ${path}`}
       patch={diff.data?.patch}
       loading={diff.isLoading}
       binary={diff.data?.binary}
@@ -92,6 +93,7 @@ export function AllChangesDiff({ target, area }: { target: Target; area: DiffAre
   const diff = useDiffAll(target, area);
   return (
     <DiffView
+      subject={`${target.targetKey} ${area} all`}
       patch={diff.data?.patch}
       loading={diff.isLoading}
       truncated={diff.data?.truncated}
@@ -120,6 +122,7 @@ export function CommitFileDiff({
   const diff = useCommitDiff(target, oid, path);
   return (
     <DiffView
+      subject={`${target.targetKey} ${oid} ${path ?? "all"}`}
       patch={diff.data?.patch}
       loading={diff.isLoading}
       binary={diff.data?.binary}

@@ -1486,7 +1486,10 @@ async fn chatgpt_action(
     service
         .handle(action)
         .await
-        .map_err(|_| anyhow!("The ChatGPT command failed."))
+        .map_err(|error| match crate::private::refusal(&error) {
+            Some(reason) => anyhow!(reason),
+            None => anyhow!("The ChatGPT command failed."),
+        })
 }
 
 fn chatgpt_authorize_url(value: &Value, strip_hint: bool) -> Result<(String, Option<u16>)> {
@@ -3029,8 +3032,8 @@ mod tests {
                 slug: slug.to_owned(),
                 name: slug.to_owned(),
                 branch: Some(slug.to_owned()),
-                git_root: PathBuf::from("/work").join(slug),
-                root: PathBuf::from("/work").join(slug),
+                git_root: PathBuf::from(format!("/work/{slug}")),
+                root: PathBuf::from(format!("/work/{slug}")),
                 managed: true,
                 sync_state: state,
             });

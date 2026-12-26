@@ -37,17 +37,22 @@ async function dashboardCsp(page: Page) {
   });
 }
 
-test("renders source control diffs under the dashboard CSP", async ({ page }) => {
-  const policyErrors: string[] = [];
+/** What the browser refused, as the page reports it. */
+function policyErrors(page: Page): string[] {
+  const errors: string[] = [];
   page.on("console", (message) => {
     if (message.type() === "error" && /content security policy/i.test(message.text())) {
-      policyErrors.push(message.text());
+      errors.push(message.text());
     }
   });
   page.on("pageerror", (error) => {
-    if (/content security policy|wasm/i.test(error.message)) policyErrors.push(error.message);
+    if (/content security policy|wasm/i.test(error.message)) errors.push(error.message);
   });
+  return errors;
+}
 
+test("renders source control diffs under the dashboard CSP", async ({ page }) => {
+  const errors = policyErrors(page);
   await dashboardCsp(page);
   await signedIn(page);
   await mockWorkspaceV2(page);
@@ -55,5 +60,24 @@ test("renders source control diffs under the dashboard CSP", async ({ page }) =>
   await page.getByRole("button", { name: /main\.txt/ }).click();
 
   await expect(page.locator(".git-diff")).toContainText("new");
-  expect(policyErrors).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test("colours a large diff in its worker under the dashboard CSP", async ({ page }) => {
+  const errors = policyErrors(page);
+  await dashboardCsp(page);
+  await signedIn(page);
+  await mockWorkspaceV2(page);
+  const lines = Array.from({ length: 2_000 }, (_, n) => `+const value${n} = "text"; // ${n}`);
+  const patch = `diff --git a/a.ts b/a.ts\n--- /dev/null\n+++ b/a.ts\n@@ -0,0 +1,2000 @@\n${lines.join("\n")}`;
+  await page.route("**/workspace/diff?*", (route) =>
+    route.fulfill({ json: { kind: "diff", path: "main.txt", area: "working", patch } }),
+  );
+  await openWorkspace(page, `/dashboard/workspace?project=${project.id}`);
+  await page.getByRole("button", { name: /main\.txt/ }).click();
+
+  const text = page.locator(".git-diff [data-line] span").filter({ hasText: /^.?"?text"?$/ });
+  await expect(text.first()).toBeVisible();
+  expect(page.workers()).toHaveLength(1);
+  expect(errors).toEqual([]);
 });

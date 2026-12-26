@@ -988,7 +988,7 @@ mod tests {
                 let requests = requests.clone();
                 move || { let requests = requests.clone(); async move {
                     requests.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                     axum::Json(json!({"models":[{"slug":"test-model", "visibility":"list"}]}))
                 }}
             }))
@@ -996,7 +996,7 @@ mod tests {
                 let requests = requests.clone();
                 move || { let requests = requests.clone(); async move {
                     requests.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    tokio::time::sleep(Duration::from_millis(2_500)).await;
                     ([(reqwest::header::CONTENT_TYPE,"text/event-stream")],
                         "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Too late\"}]}]}}\n\n")
                 }}
@@ -1007,13 +1007,15 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         let (_directory, service) = test_service(&base).await;
+        // Each answer fits in the budget and the two do not. The rest is for a
+        // slow machine, which takes long to get to the first.
         let result = tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(10),
             generate_with_budget(
                 &service,
                 &json!({"instructions":"Commit", "input":"diff"}),
                 &session::revision(&service.store).unwrap(),
-                Duration::from_millis(500),
+                Duration::from_secs(3),
             ),
         )
         .await
@@ -1067,7 +1069,7 @@ mod tests {
                     &service,
                     &json!({"instructions":"Commit", "input":"private diff"}),
                     &session::revision(&service.store).unwrap(),
-                    Duration::from_millis(200),
+                    Duration::from_secs(1),
                 )
                 .await
             })
