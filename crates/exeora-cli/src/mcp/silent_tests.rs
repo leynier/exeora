@@ -337,3 +337,69 @@ async fn an_http_server_that_is_waking_up_is_waited_for() {
         manager.shutdown().await;
     }
 }
+
+/// It ignored the question, and then refused `initialize` with what it was
+/// sent or said nothing for ever. The words of the last text are the value of
+/// a header, which shows that it goes the way of all the others.
+#[tokio::test]
+async fn what_is_said_of_a_silent_http_server_holds_nothing_it_was_sent() {
+    for (repeats, key, says) in [
+        (
+            true,
+            "header-t0ken",
+            "cannot /s/\u{2026}/mcp?key=\u{2026} with \u{2026}",
+        ),
+        (
+            false,
+            "operation timed out",
+            "MCP \u{2026} after 30 seconds",
+        ),
+    ] {
+        let asked = Arc::new(SyncMutex::new(Vec::<String>::new()));
+        let log = asked.clone();
+        let answer = move |request: axum::extract::Request| {
+            let log = log.clone();
+            async move {
+                let key = request.headers()["x-key"].to_str().unwrap().to_owned();
+                let text = format!("cannot {} with {key}", request.uri());
+                let body = axum::body::to_bytes(request.into_body(), 100_000).await;
+                let message: Value = serde_json::from_slice(&body.unwrap()).unwrap();
+                let method = message["method"].as_str().unwrap().to_owned();
+                log.lock().unwrap().push(method.clone());
+                if !repeats || method == "server/discover" {
+                    std::future::pending::<()>().await;
+                }
+                (axum::http::StatusCode::BAD_REQUEST, text)
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let app = Router::new().fallback(answer);
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let directory = tempdir().unwrap();
+        let server = McpServerConfig {
+            url: Some(format!("http://{at}/s/path-t0ken/mcp?key=query-t0ken")),
+            headers: BTreeMap::from([("X-Key".to_owned(), key.to_owned())]),
+            ..Default::default()
+        };
+        let manager = manager(directory.path(), server);
+        let (messages, ()) = tokio::join!(manager.discover(), async {
+            silence(|| asked.lock().unwrap().len() == 1).await;
+            while asked.lock().unwrap().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            if !repeats {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(20)).await;
+                tokio::time::resume();
+            }
+        });
+        assert_eq!(*asked.lock().unwrap(), ["server/discover", "initialize"]);
+        assert_eq!(messages.len(), 1);
+        let text = &messages[0];
+        assert!(text.contains(says), "{text}");
+        for part in ["path-t0ken", "query-t0ken", key] {
+            assert!(!text.contains(part), "{text}");
+        }
+    }
+}
