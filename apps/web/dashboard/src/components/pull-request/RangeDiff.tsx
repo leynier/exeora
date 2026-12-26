@@ -9,6 +9,7 @@ export function RangeDiff({ target, base }: { target: Target; base: string }) {
       subject={`${target.targetKey} ${base}`}
       patch={diff.data?.patch}
       loading={diff.isLoading}
+      failed={diff.isLoadingError ? diff : undefined}
       truncated={diff.data?.truncated}
       note={
         diff.data

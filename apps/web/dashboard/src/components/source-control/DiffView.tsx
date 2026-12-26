@@ -7,7 +7,7 @@ import type { DiffArea } from "../../api-types-workspace.js";
 import { useWide } from "../../hooks/useBreakpoint.js";
 import { useCommentCompose } from "../comments/annotations.js";
 import { diffSelection, type LineRange, patchNames } from "../comments/diffSelection.js";
-import { EmptyState, Skeleton } from "../ui.js";
+import { EmptyState, ErrorBanner, Skeleton } from "../ui.js";
 import { type DiffStyle, workspacePrefs } from "../workspace/workspacePrefs.js";
 import { LargeDiffArea, LargeDiffNotice, LargePatchDiff, loadColours } from "./LargeDiff.js";
 import { type FilePatch, isLargePatch, splitPatch } from "./patchSplit.js";
@@ -24,6 +24,7 @@ export function DiffView({
   subject,
   patch,
   loading = false,
+  failed,
   binary = false,
   truncated = false,
   note,
@@ -36,6 +37,8 @@ export function DiffView({
   subject: string;
   patch: string | undefined;
   loading?: boolean;
+  /** The request, when it failed and there is no patch: that is not an empty diff. */
+  failed?: { error: unknown; refetch: () => unknown } | undefined;
   binary?: boolean;
   truncated?: boolean;
   /** One more line for the banner, such as untracked files left out. */
@@ -196,6 +199,14 @@ export function DiffView({
           </div>
         ) : loading ? (
           <Skeleton className="m-5 h-64 w-[calc(100%-2.5rem)]" />
+        ) : failed ? (
+          <div className="p-4">
+            <ErrorBanner
+              error={failed.error}
+              title="Could not load this diff"
+              onRetry={() => void failed.refetch()}
+            />
+          </div>
         ) : (
           <EmptyState title={emptyTitle}>{emptyBody}</EmptyState>
         )}

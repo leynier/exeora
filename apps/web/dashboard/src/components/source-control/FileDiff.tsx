@@ -33,7 +33,10 @@ export function WorkingFileDiff({
     <DiffView
       subject={`${target.targetKey} ${area} ${path}`}
       patch={diff.data?.patch}
-      loading={diff.isLoading}
+      // Not asked for until the changes are known, and while they are not there is
+      // nothing to say about this file; the list says what is wrong.
+      loading={diff.isLoading || !status}
+      failed={diff.isLoadingError ? diff : undefined}
       binary={diff.data?.binary}
       truncated={diff.data?.truncated}
       comment={{ area, commit: null }}
@@ -96,6 +99,7 @@ export function AllChangesDiff({ target, area }: { target: Target; area: DiffAre
       subject={`${target.targetKey} ${area} all`}
       patch={diff.data?.patch}
       loading={diff.isLoading}
+      failed={diff.isLoadingError ? diff : undefined}
       truncated={diff.data?.truncated}
       comment={{ area, commit: null }}
       note={
@@ -125,6 +129,7 @@ export function CommitFileDiff({
       subject={`${target.targetKey} ${oid} ${path ?? "all"}`}
       patch={diff.data?.patch}
       loading={diff.isLoading}
+      failed={diff.isLoadingError ? diff : undefined}
       binary={diff.data?.binary}
       truncated={diff.data?.truncated}
       comment={{ area: null, commit: oid }}
