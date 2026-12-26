@@ -52,6 +52,21 @@ struct Discovered {
     failures: HashMap<ServerKey, (String, Instant)>,
 }
 
+impl Discovered {
+    /// What one project publishes of what its servers listed, and how many
+    /// tools had to be left out.
+    fn catalog(&self, entry: &ProjectServers) -> (Vec<McpToolDescriptor>, usize) {
+        let tools = entry
+            .servers
+            .keys()
+            .filter_map(|name| self.tools.get(&(entry.project.id.clone(), name.clone())))
+            .flatten()
+            .cloned()
+            .collect();
+        publishable_catalog(tools)
+    }
+}
+
 /// What changed when the projects of a running connection were read again.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ProjectChanges {
@@ -295,18 +310,7 @@ impl McpManager {
         let catalogs = projects
             .iter()
             .map(|entry| {
-                let tools = entry
-                    .servers
-                    .keys()
-                    .filter_map(|name| {
-                        discovered
-                            .tools
-                            .get(&(entry.project.id.clone(), name.clone()))
-                    })
-                    .flatten()
-                    .cloned()
-                    .collect();
-                let (tools, omitted) = publishable_catalog(tools);
+                let (tools, omitted) = discovered.catalog(entry);
                 if omitted > 0 {
                     warnings.push(format!(
                         "{} has more MCP tools than one project can publish; {omitted} were left out.",
@@ -320,12 +324,18 @@ impl McpManager {
     }
 
     /// The published descriptor of one upstream tool, if this project offers it.
+    ///
+    /// Builds the catalog of this project and of no other. Names and budgets
+    /// are settled within one project, so it is the catalog `catalogs` makes.
+    /// It is made anew each time: a call asks once to apply the policy and
+    /// again when it runs, and the project may have changed in between.
     pub fn tool(&self, project_id: &str, server: &str, name: &str) -> Option<McpToolDescriptor> {
-        let (catalogs, _) = self.catalogs();
-        catalogs
-            .into_iter()
-            .find(|(id, _)| id == project_id)?
-            .1
+        let projects = self.projects();
+        let entry = projects
+            .iter()
+            .find(|entry| entry.project.id == project_id)?;
+        let (tools, _) = self.discovered().catalog(entry);
+        tools
             .into_iter()
             .find(|tool| tool.server == server && tool.name == name)
     }
@@ -515,6 +525,9 @@ async fn bounded<T>(duration: Duration, future: impl Future<Output = Result<T>>)
         )
     })?
 }
+
+#[cfg(test)]
+mod catalog_tests;
 
 #[cfg(test)]
 mod tests {
