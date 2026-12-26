@@ -14,6 +14,11 @@ import {
   sweep,
 } from "./audit-outbox-fixtures.js";
 
+/** Enough to meet every kind of step. Each costs a few round trips to D1. */
+const STEPS = 36;
+/** A slow runner takes ten times what a desktop does, about 2 s for one case. */
+const SLOW_D1 = 30_000;
+
 /** Mulberry32: the same scenario for both versions, and on every run. */
 function random(seed: number) {
   let state = seed;
@@ -58,18 +63,20 @@ async function play(seed: number, version: "previous" | "current", bad: number):
     const pick = next();
     if (roll < 0.45) {
       // A burst, so that many rows share a millisecond.
-      for (let i = 0; i < 1 + Math.floor(pick * 12); i += 1) {
+      const burst = Array.from({ length: 1 + Math.floor(pick * 12) }, () => {
         const id = `call_${started.size}`;
         started.add(id);
         if (refused.size < bad && next() < 0.1) refused.add(id);
         open.push({ id, startedAt: Date.now() });
-        await env.DB.prepare(
-          `INSERT INTO audit_outbox (id, user_id, project_id, tool, endpoint, next_attempt_at, created_at)
-           VALUES (?1, ?2, ?3, 'grep', 'project', ?4, ?4)`,
-        )
-          .bind(id, `usr_${started.size % 3}`, `prj_${started.size % 9}`, Date.now())
-          .run();
-      }
+        return { id, user: `usr_${started.size % 3}`, project: `prj_${started.size % 9}` };
+      });
+      await env.DB.prepare(
+        `INSERT INTO audit_outbox (id, user_id, project_id, tool, endpoint, next_attempt_at, created_at)
+         SELECT value ->> 'id', value ->> 'user', value ->> 'project', 'grep', 'project', ?2, ?2
+           FROM json_each(?1)`,
+      )
+        .bind(JSON.stringify(burst), Date.now())
+        .run();
     } else if (roll < 0.8) {
       for (const handle of open.splice(0, Math.ceil(pick * 10))) {
         const outcome = pick < 0.5 ? { status: "ok" as const } : { status: "error" as const };
@@ -105,16 +112,22 @@ async function play(seed: number, version: "previous" | "current", bad: number):
     vi.setSystemTime(Date.now() + Math.floor(next() * 3 * MINUTE));
   };
 
-  for (let index = 0; index < 60; index += 1) {
+  for (let index = 0; index < STEPS; index += 1) {
     await step();
     if (index % 3 === 0) await runSweep().catch(() => undefined);
   }
 
-  // The stream is back for good.
+  // The stream is back for good. Two rounds more than it takes, so that a row
+  // delivered again would show, or until nothing arrived for over an hour, the
+  // longest a row backs off.
   up = true;
-  for (let index = 0; index < 90; index += 1) {
+  for (let round = 0, done = 0, quiet = 0; round < 90 && done < 2 && quiet < 14; round += 1) {
     vi.setSystemTime(Date.now() + 5 * MINUTE);
+    const arrived = accepted.length;
     await runSweep().catch(() => undefined);
+    quiet = accepted.length > arrived ? 0 : quiet + 1;
+    const waiting = await rows("accepted_at IS NULL");
+    done = waiting.every((row) => refused.has(row.id)) ? done + 1 : 0;
   }
 
   const sends = new Map<string, number>();
@@ -146,42 +159,56 @@ afterEach(() => {
 
 const survivors = ({ started, deleted }: Outcome) => [...started].filter((id) => !deleted.has(id));
 
-it.each([1, 2, 3, 4, 5, 6])("delivers what the previous flush did, seed %i", async (seed) => {
-  const before = await play(seed, "previous", 0);
-  const after = await play(seed, "current", 0);
-  expect(after.started).toEqual(before.started);
+// These seeds were picked because each one alone notices the faults that were
+// planted in the sweep to test this test.
+it.each([5, 8, 9, 17, 20, 21])(
+  "delivers what the previous flush did, seed %i",
+  async (seed) => {
+    const before = await play(seed, "previous", 0);
+    const after = await play(seed, "current", 0);
+    expect(after.started).toEqual(before.started);
 
-  for (const outcome of [before, after]) {
-    // Nothing lost: what was not deleted while waiting arrived, and stayed on
-    // record until its grace ended.
-    expect(survivors(outcome).filter((id) => !outcome.payloads.has(id))).toEqual([]);
-    expect(outcome.left.filter((row) => row.accepted_at === null)).toEqual([]);
-    expect(outcome.left.map((row) => row.id).sort()).toEqual(survivors(outcome).sort());
-  }
-  for (const id of survivors(after)) {
-    const [was, is] = [before.payloads.get(id), after.payloads.get(id)];
-    // A call still open after 15 minutes is delivered as incomplete, and what
-    // it reports later only counts while that row waits. It waits less now.
-    if (is?.error_code === "AUDIT_INCOMPLETE") {
-      expect(was).toMatchObject({ id, error_code: "AUDIT_INCOMPLETE", created_at: is.created_at });
-    } else {
-      expect(is).toEqual(was);
+    for (const outcome of [before, after]) {
+      // Nothing lost: what was not deleted while waiting arrived, and stayed on
+      // record until its grace ended.
+      expect(survivors(outcome).filter((id) => !outcome.payloads.has(id))).toEqual([]);
+      expect(outcome.left.filter((row) => row.accepted_at === null)).toEqual([]);
+      expect(outcome.left.map((row) => row.id).sort()).toEqual(survivors(outcome).sort());
     }
-  }
-});
+    for (const id of survivors(after)) {
+      const [was, is] = [before.payloads.get(id), after.payloads.get(id)];
+      // A call still open after 15 minutes is delivered as incomplete, and what
+      // it reports later only counts while that row waits. It waits less now.
+      if (is?.error_code === "AUDIT_INCOMPLETE") {
+        expect(was).toMatchObject({
+          id,
+          error_code: "AUDIT_INCOMPLETE",
+          created_at: is.created_at,
+        });
+      } else {
+        expect(is).toEqual(was);
+      }
+    }
+  },
+  SLOW_D1,
+);
 
-it.each([11, 12, 13])("holds back only the refused rows, seed %i", async (seed) => {
-  const before = await play(seed, "previous", 3);
-  const after = await play(seed, "current", 3);
-  const missing = survivors(after).filter((id) => !after.payloads.has(id));
-  expect(after.left.filter((row) => row.accepted_at === null).map((row) => row.id)).toEqual(
-    missing,
-  );
-  expect(missing.length).toBeLessThanOrEqual(3);
-  const missed = survivors(before).filter((id) => !before.payloads.has(id));
-  expect(missed.length).toBeGreaterThanOrEqual(missing.length);
-  for (const row of after.left) {
-    if (row.accepted_at !== null) continue;
-    expect(row.next_attempt_at).toBeLessThanOrEqual(Date.now() + HOUR);
-  }
-});
+it.each([11, 12, 13])(
+  "holds back only the refused rows, seed %i",
+  async (seed) => {
+    const before = await play(seed, "previous", 3);
+    const after = await play(seed, "current", 3);
+    const missing = survivors(after).filter((id) => !after.payloads.has(id));
+    expect(after.left.filter((row) => row.accepted_at === null).map((row) => row.id)).toEqual(
+      missing,
+    );
+    expect(missing.length).toBeLessThanOrEqual(3);
+    const missed = survivors(before).filter((id) => !before.payloads.has(id));
+    expect(missed.length).toBeGreaterThanOrEqual(missing.length);
+    for (const row of after.left) {
+      if (row.accepted_at !== null) continue;
+      expect(row.next_attempt_at).toBeLessThanOrEqual(Date.now() + HOUR);
+    }
+  },
+  SLOW_D1,
+);
