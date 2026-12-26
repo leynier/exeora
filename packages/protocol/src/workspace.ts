@@ -232,8 +232,7 @@ export const TerminalOpenMessage = z.object({
 /**
  * The viewer has shown the output up to `position`, a number it read in a
  * `terminal.output`. Without one, which only the gateway sends, the viewer is
- * gone and all that was sent counts as shown. From then on the gateway answers
- * for what it takes in, until somebody watches again.
+ * gone and is not waited for until somebody watches again.
  */
 export const TerminalShownMessage = z.object({
   type: z.literal("terminal.shown"),

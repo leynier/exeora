@@ -40,14 +40,9 @@ const SPEED_STEP: u64 = 256 * 1024;
 /// without the viewer, until it has caught up.
 const VIEWER_SILENCE: Duration = Duration::from_secs(10);
 
-/// The pause after each window for a viewer that is silent, the smallest one.
-/// It leaves a command megabytes a second.
+/// The pause after each window for a viewer that is silent or gone, the smallest
+/// one. It leaves a command megabytes a second.
 const SILENT_PAUSE: Duration = Duration::from_millis(50);
-
-/// With nobody watching the relay takes this much in, and then there is a pause
-/// before the next one: half the time that it needed, up to this.
-const ALONE_PAUSE_MAX: Duration = Duration::from_millis(50);
-const ALONE_WINDOW: u64 = 1024 * 1024;
 
 pub(crate) struct Flow {
     state: Mutex<State>,
@@ -62,8 +57,6 @@ struct State {
     over: bool,
     /// The viewer was silent for too long. Holds until it has caught up.
     silent: bool,
-    /// The viewer left, and the relay answers for what it takes in.
-    alone: bool,
     sent: u64,
     /// What the viewer said it has shown.
     shown: u64,
@@ -81,9 +74,14 @@ impl State {
         self.sent - self.done >= self.window
     }
 
-    /// Whether the relay is still busy with the window that nobody watches.
-    fn is_taking_in(&self) -> bool {
-        self.alone && self.sent - self.done >= ANSWER_SLACK
+    /// Waits for nothing that was sent until now.
+    fn start(&mut self, silent: bool, window: u64) {
+        self.silent = silent;
+        self.window = window;
+        self.shown = self.sent;
+        self.done = self.sent;
+        self.timed = None;
+        self.speed = None;
     }
 
     /// Fits the window to a viewer that has just shown up to `position`.
@@ -119,7 +117,6 @@ impl Flow {
                 on,
                 over: false,
                 silent: false,
-                alone: false,
                 sent: 0,
                 shown: 0,
                 done: 0,
@@ -138,32 +135,30 @@ impl Flow {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    /// A viewer took the terminal over. What was on its way to another one is
-    /// not waited for.
+    /// Nobody is watching any more. The shell goes on as with a silent viewer:
+    /// it waits for nobody, and leaves the relay time to take its output in, so
+    /// that whoever comes next gets in at once.
+    pub(crate) fn leave(&self) {
+        let mut state = self.state();
+        if state.on {
+            state.start(true, WINDOW_MIN);
+            self.changed.notify_all();
+        }
+    }
+
+    /// Another viewer took the terminal over. What was on its way is not waited
+    /// for.
     pub(crate) fn watch(&self, on: bool) {
         let mut state = self.state();
         state.on = on;
-        state.alone = false;
-        state.window = WINDOW_START;
-        self.let_go(state);
-    }
-
-    /// Nobody is watching. What went out is not waited for; the relay answers
-    /// for what comes.
-    pub(crate) fn leave(&self) {
-        let mut state = self.state();
-        state.alone = true;
-        state.window = ALONE_WINDOW;
-        self.let_go(state);
-    }
-
-    fn let_go(&self, mut state: MutexGuard<'_, State>) {
-        state.silent = false;
-        state.shown = state.sent;
-        state.done = state.sent;
-        state.timed = None;
-        state.speed = None;
+        state.start(false, WINDOW_START);
         self.changed.notify_all();
+    }
+
+    /// Whether somebody asked for a pace.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn is_on(&self) -> bool {
+        self.state().on
     }
 
     /// The shell is over, or about to be: what it still prints goes out.
@@ -181,9 +176,7 @@ impl Flow {
         }
         state.shown = position;
         state.done = state.done.max(position);
-        if !state.alone {
-            state.follow(position);
-        }
+        state.follow(position);
         if state.sent - position < state.window {
             state.silent = false;
         }
@@ -193,10 +186,8 @@ impl Flow {
     /// Waits until the viewer is close enough behind for more output.
     pub(crate) fn wait_for_room(&self) {
         let mut state = self.state();
-        let started = Instant::now();
-        let waits = state.is_full();
         let mut heard = (state.shown, Instant::now());
-        while state.on && !state.over && (state.is_full() || waits && state.is_taking_in()) {
+        while state.on && !state.over && state.is_full() {
             if state.silent {
                 state.done = state.sent;
                 drop(state);
@@ -216,10 +207,6 @@ impl Flow {
             if state.shown != heard.0 {
                 heard = (state.shown, Instant::now());
             }
-        }
-        if waits && state.alone && state.on && !state.over {
-            drop(state);
-            std::thread::sleep((started.elapsed() / 2).min(ALONE_PAUSE_MAX));
         }
     }
 
@@ -243,9 +230,7 @@ impl Flow {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ALONE_WINDOW, Flow, SILENT_PAUSE, SPEED_STEP, WINDOW_MAX, WINDOW_MIN, WINDOW_START,
-    };
+    use super::{Flow, SILENT_PAUSE, SPEED_STEP, WINDOW_MAX, WINDOW_MIN, WINDOW_START};
     use std::{
         sync::{Arc, mpsc},
         thread,
@@ -256,11 +241,13 @@ mod tests {
 
     /// Sends until the window is full and returns the last position.
     fn fill(flow: &Flow) -> u64 {
-        let mut last = 0;
-        while !flow.state().is_full() {
-            last = flow.send(FRAME).expect("a position");
+        for _ in 0..1_000 {
+            let last = flow.send(FRAME).expect("a position");
+            if flow.state().is_full() {
+                return last;
+            }
         }
-        last
+        panic!("the window never fills");
     }
 
     /// Whether a reader that starts to wait now is let go within the time.
@@ -274,12 +261,32 @@ mod tests {
         waited.recv_timeout(within).is_ok()
     }
 
+    /// A reader that waits already.
+    fn waiting(flow: &Arc<Flow>) -> thread::JoinHandle<()> {
+        let flow = flow.clone();
+        let reader = thread::spawn(move || flow.wait_for_room());
+        thread::sleep(SOON);
+        assert!(!reader.is_finished());
+        reader
+    }
+
+    /// Long before the reader would look again by itself.
+    fn goes_on_now(reader: thread::JoinHandle<()>) {
+        let started = Instant::now();
+        while !reader.is_finished() {
+            assert!(started.elapsed() < LATER, "nobody told the reader");
+            thread::sleep(Duration::from_millis(1));
+        }
+        reader.join().expect("the reader");
+    }
+
     const SOON: Duration = Duration::from_millis(100);
     const LATER: Duration = Duration::from_secs(5);
 
     #[test]
     fn without_a_viewer_that_answers_nothing_waits_or_is_numbered() {
         let flow = Arc::new(Flow::new(false));
+        flow.leave();
         for _ in 0..1_000 {
             flow.wait_for_room();
             assert_eq!(flow.send(FRAME), None);
@@ -291,9 +298,9 @@ mod tests {
         let flow = Arc::new(Flow::new(true));
         let last = fill(&flow);
         assert!(last >= WINDOW_START && last < WINDOW_START + 2 * FRAME as u64);
-        assert!(!goes_on(&flow, SOON));
+        let reader = waiting(&flow);
         flow.shown(last);
-        assert!(goes_on(&flow, LATER));
+        goes_on_now(reader);
     }
 
     #[test]
@@ -337,28 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn after_the_viewer_left_the_relay_is_waited_for() {
-        let flow = Arc::new(Flow::new(true));
-        fill(&flow);
-        flow.leave();
-        assert!(goes_on(&flow, LATER));
-        let last = fill(&flow);
-        let waiting = {
-            let flow = flow.clone();
-            thread::spawn(move || flow.wait_for_room())
-        };
-        thread::sleep(SOON);
-        assert!(!waiting.is_finished());
-        // Half of the window is still on its way.
-        flow.shown(last - ALONE_WINDOW / 2);
-        thread::sleep(SOON);
-        assert!(!waiting.is_finished());
-        flow.shown(last - 10);
-        waiting.join().expect("the reader");
-    }
-
-    #[test]
-    fn a_viewer_that_leaves_takes_over_or_ends_lets_the_reader_go() {
+    fn a_takeover_and_the_end_let_the_reader_go() {
         for let_go in [
             (|flow| flow.watch(false)) as fn(&Flow),
             |flow| flow.leave(),
@@ -367,14 +353,9 @@ mod tests {
         ] {
             let flow = Arc::new(Flow::new(true));
             fill(&flow);
-            let waiting = {
-                let flow = flow.clone();
-                thread::spawn(move || flow.wait_for_room())
-            };
-            thread::sleep(SOON);
-            assert!(!waiting.is_finished());
+            let reader = waiting(&flow);
             let_go(&flow);
-            waiting.join().expect("the reader");
+            goes_on_now(reader);
         }
         // Whoever comes after the end, nothing waits again.
         let flow = Arc::new(Flow::new(true));
@@ -444,5 +425,130 @@ mod tests {
             flow.shown(last);
         }
         assert_eq!(flow.state().window, WINDOW_MIN);
+    }
+
+    /// Mulberry32: the same play on every run.
+    fn random(state: &mut u32) -> u32 {
+        *state = state.wrapping_add(0x6d2b_79f5);
+        let mut t = (*state ^ (*state >> 15)).wrapping_mul(1 | *state);
+        t = t.wrapping_add((t ^ (t >> 7)).wrapping_mul(61 | t)) ^ t;
+        t ^ (t >> 14)
+    }
+
+    /// Answers that are lost, late, repeated, out of order or invented, viewers
+    /// that vanish, leave and take over: a shell may wait, and never for ever.
+    #[test]
+    fn whatever_a_viewer_does_the_shell_reaches_its_end() {
+        const SILENCE: Duration = Duration::from_millis(20);
+        const FRAMES: u64 = 1_500;
+        let play = |seed: u32| {
+            let flow = Arc::new(Flow::with_silence(true, SILENCE));
+            let reader = {
+                let flow = flow.clone();
+                thread::spawn(move || {
+                    for _ in 0..FRAMES {
+                        flow.wait_for_room();
+                        let state = flow.state();
+                        // What waits for a viewer has an end, whatever it said.
+                        assert!(!state.on || state.sent - state.done < state.window);
+                        drop(state);
+                        flow.send(FRAME);
+                    }
+                })
+            };
+            let mut state = seed;
+            let started = Instant::now();
+            while !reader.is_finished() {
+                assert!(started.elapsed() < 6 * LATER, "seed {seed} waits for ever");
+                let (roll, value) = (random(&mut state) % 100, u64::from(random(&mut state)));
+                let (sent, shown) = {
+                    let state = flow.state();
+                    (state.sent, state.shown)
+                };
+                match roll {
+                    0..60 => flow.shown(shown + value % (sent - shown + 1)),
+                    60..75 => flow.shown(shown.saturating_sub(value % 100_000)),
+                    75..80 => flow.shown(sent + 1 + value),
+                    80..82 => flow.watch(true),
+                    82 if value % 2 == 0 => flow.watch(false),
+                    82 => flow.leave(),
+                    // Says nothing, sometimes for longer than is waited for.
+                    83..85 => thread::sleep(2 * SILENCE),
+                    _ => thread::sleep(Duration::from_micros(value % 500)),
+                }
+                if roll == 82 {
+                    thread::sleep(Duration::from_micros(value % 500));
+                    flow.watch(true);
+                }
+            }
+            reader.join().expect("the reader");
+            assert_eq!(flow.state().sent, FRAMES * (FRAME as u64 + 128));
+        };
+        // At once, since most of the time is waiting.
+        thread::scope(|scope| {
+            for seed in 1..=8 {
+                scope.spawn(move || play(seed));
+            }
+        });
+    }
+
+    #[test]
+    fn a_viewer_that_vanished_is_waited_for_once() {
+        const SILENCE: Duration = Duration::from_millis(200);
+        let flow = Arc::new(Flow::with_silence(true, SILENCE));
+        let (done, went) = mpsc::channel();
+        let shell = flow.clone();
+        let started = Instant::now();
+        thread::spawn(move || {
+            for _ in 0..100 {
+                shell.wait_for_room();
+                shell.send(FRAME);
+            }
+            let _ = done.send(());
+        });
+        // One wait, and then a pause for each of its smallest windows.
+        went.recv_timeout(LATER).expect("the shell goes on");
+        assert!(started.elapsed() >= SILENCE);
+        assert!(flow.state().silent);
+    }
+
+    #[test]
+    fn a_viewer_that_does_not_answer_is_not_waited_for() {
+        let flow = Arc::new(Flow::new(true));
+        fill(&flow);
+        flow.watch(false);
+        let started = Instant::now();
+        for _ in 0..1_000 {
+            flow.wait_for_room();
+            assert_eq!(flow.send(FRAME), None);
+            assert!(started.elapsed() < LATER);
+        }
+        // Whoever comes next waits for nothing that was sent before.
+        flow.watch(true);
+        assert!(goes_on(&flow, LATER));
+        fill(&flow);
+        assert!(!goes_on(&flow, SOON));
+    }
+
+    #[test]
+    fn with_nobody_watching_the_shell_goes_on_at_a_bounded_rate() {
+        const WINDOWS: u32 = 20;
+        let flow = Arc::new(Flow::new(true));
+        flow.leave();
+        let started = Instant::now();
+        let mut sent = 0;
+        while sent < u64::from(WINDOWS) * WINDOW_MIN {
+            flow.wait_for_room();
+            flow.send(FRAME);
+            sent += FRAME as u64;
+        }
+        let took = started.elapsed();
+        // Pauses, and not one wait for an answer.
+        assert!(took >= (WINDOWS - 2) * SILENT_PAUSE, "{took:?}");
+        assert!(took < LATER, "{took:?}");
+        // Whoever comes next is waited for again.
+        flow.watch(true);
+        fill(&flow);
+        assert!(!goes_on(&flow, SOON));
     }
 }

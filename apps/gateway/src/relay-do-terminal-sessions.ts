@@ -2,7 +2,6 @@ import { encodeMessage } from "@exeora/protocol";
 import { touchDevice } from "./presence.js";
 import {
   attachmentOf,
-  callerTag,
   executorSocket,
   failCallers,
   failTerminalViewers,
@@ -20,9 +19,6 @@ const MAX_REPLAY_BYTES = 32 * 1024;
 // Below the roughly ten idle seconds after which a hibernatable object leaves
 // memory, so the trailing flush alarm fires before buffered output could go.
 const OUTPUT_SAVE_MS = 5_000;
-// How often the relay answers for output that nobody watches, in the CLI's
-// count: well within what the CLI sends before it waits.
-const ANSWER_STEP = 32 * 1024;
 
 export type StoredTerminalSession = {
   sessionId: string;
@@ -52,8 +48,6 @@ const WHILE_PRINTING: WriteOptions = { allowUnconfirmed: true };
 
 type OutputBuffers = {
   lastSave: Map<string, number>;
-  /** Up to where the relay answered for output that nobody watches. */
-  answered: Map<string, number>;
   /** Sessions with output not stored yet, written at most once per window. */
   unsaved: Map<string, StoredTerminalSession>;
 };
@@ -64,7 +58,7 @@ const buffersByObject = new WeakMap<DurableObjectState, OutputBuffers>();
 function outputBuffers(ctx: DurableObjectState): OutputBuffers {
   let buffers = buffersByObject.get(ctx);
   if (!buffers) {
-    buffers = { lastSave: new Map(), answered: new Map(), unsaved: new Map() };
+    buffers = { lastSave: new Map(), unsaved: new Map() };
     buffersByObject.set(ctx, buffers);
   }
   return buffers;
@@ -121,7 +115,6 @@ export async function forgetStoredTerminal(
 ): Promise<void> {
   const buffers = outputBuffers(ctx);
   buffers.lastSave.delete(sessionId);
-  buffers.answered.delete(sessionId);
   buffers.unsaved.delete(sessionId);
   const session = await storedTerminalById(ctx, sessionId);
   if (session) await ctx.storage.delete(`${TERMINAL_SESSION_PREFIX}${session.targetKey}`);
@@ -151,18 +144,7 @@ export function sendExecutorTerminalClose(ctx: DurableObjectState, sessionId: st
   }
 }
 
-/** Says that a viewer that paced its shell is gone, unless another took over. */
-function sayViewerLeft(ctx: DurableObjectState, gone: WebSocket, sessionId: string): void {
-  const watched = ctx.getWebSockets(callerTag("terminal", sessionId)).some((socket) => {
-    const state = attachmentOf(socket);
-    return socket !== gone && state?.role === "terminal" && !state.settled;
-  });
-  if (watched) return;
-  // A new shell of the same session counts from the beginning again.
-  outputBuffers(ctx).answered.delete(sessionId);
-  sendExecutorTerminalShown(ctx, sessionId);
-}
-
+/** Tells the CLI what a viewer has shown or, without a position, that it left. */
 export function sendExecutorTerminalShown(
   ctx: DurableObjectState,
   sessionId: string,
@@ -173,19 +155,6 @@ export function sendExecutorTerminalShown(
   } catch {
     // Executor is already gone.
   }
-}
-
-/** Keeps a shell that nobody watches to the pace at which the relay takes it in. */
-export function answerForNobody(
-  ctx: DurableObjectState,
-  sessionId: string,
-  position: number | undefined,
-): void {
-  if (position === undefined) return;
-  const { answered } = outputBuffers(ctx);
-  if (position - (answered.get(sessionId) ?? 0) < ANSWER_STEP) return;
-  answered.set(sessionId, position);
-  sendExecutorTerminalShown(ctx, sessionId, position);
 }
 
 export async function destroyTerminalSession(
@@ -218,10 +187,9 @@ export function liveTerminalForSession(
 
 export async function persistDetachedTerminal(
   ctx: DurableObjectState,
-  socket: WebSocket,
   state: TerminalCallerState,
 ): Promise<void> {
-  if (state.flow) sayViewerLeft(ctx, socket, state.id);
+  if (state.flow) sendExecutorTerminalShown(ctx, state.id);
   const stored = (await terminalSession(ctx, state.id)) ?? {
     sessionId: state.id,
     projectId: state.projectId,

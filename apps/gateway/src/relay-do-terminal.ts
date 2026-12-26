@@ -19,7 +19,6 @@ import {
   type TerminalCallerState,
 } from "./relay-do-callers.js";
 import {
-  answerForNobody,
   destroyTerminalSession,
   flushAllTerminalOutput,
   flushTerminalOutput,
@@ -175,20 +174,15 @@ function forwardOutput(
   ctx: DurableObjectState,
   message: TerminalOutputMessage,
 ): Promise<void> | undefined {
-  const { sessionId, data, position } = message;
+  const { sessionId, data } = message;
   const caller = callerSocket(ctx, "terminal", sessionId);
   const attached = caller ? attachmentOf(caller) : null;
   if (!caller || attached?.role !== "terminal") {
-    const saved = recordTerminalOutput(ctx, sessionId, data);
-    answerForNobody(ctx, sessionId, position);
-    return saved;
+    return recordTerminalOutput(ctx, sessionId, data);
   }
   const state = showOutput(ctx, caller, { ...attached, lastActivityAt: Date.now() }, message);
   caller.serializeAttachment(state);
   const saved = recordTerminalOutput(ctx, sessionId, data);
-  // A viewer that does not answer may have taken over from one that did,
-  // while this was still on its way.
-  if (!state.flow) answerForNobody(ctx, sessionId, position);
   return state.missed ? afterMissing(ctx, caller, state, !attached.missed, saved) : saved;
 }
 
@@ -423,7 +417,7 @@ async function detachViewer(
   const state = attachmentOf(socket);
   if (state?.role !== "terminal") return;
   socket.serializeAttachment({ ...state, settled: true } satisfies TerminalCallerState);
-  await persistDetachedTerminal(ctx, socket, state);
+  await persistDetachedTerminal(ctx, state);
   try {
     // Browser-only frame: the viewer stops without treating the shell as gone.
     socket.send(JSON.stringify({ type: "terminal.detached", sessionId: state.id, message }));
