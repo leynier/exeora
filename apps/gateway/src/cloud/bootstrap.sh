@@ -240,12 +240,18 @@ others() {
   done
   return 1
 }
-# Ends the fetch with everything it started. Told to end, git takes its locks
-# away itself. The pack it was receiving it leaves behind, so that goes here,
-# by the name the fetch itself had open.
+# Ends the fetch with everything it started. Only what talks to the host is
+# told to end. Without it git gives up by itself, or finishes the refs it is
+# writing: told to end right then, it can leave a lock that makes every later
+# fetch of that branch fail. The pack it was receiving it leaves behind, so
+# that goes here, by the name the fetch itself had open.
+#
+# A git that is still there five seconds later is killed, and may leave a lock
+# then. No lock is ever removed here, whoever left it: nothing says for sure
+# that no other program holds it. Git names the file when it is in the way.
 stop_fetch() {
   [ -n "$fetch" ] || return 0
-  local dir group file partial=()
+  local dir name group file partial=() hosts=()
   for dir in /proc/[0-9]*; do
     group=""
     { read -r _ _ _ _ group _ < "$dir/stat"; } 2>/dev/null
@@ -254,8 +260,11 @@ stop_fetch() {
       file="$(readlink "$file")"
       case "$file" in */objects/pack/tmp_pack_*) partial+=("$file") ;; esac
     done
+    name=""
+    { read -r name < "$dir/comm"; } 2>/dev/null
+    [ "$name" = git ] || hosts+=("${dir#/proc/}")
   done
-  kill -TERM -- "-$fetch" 2>/dev/null
+  [ "${#hosts[@]}" -eq 0 ] || kill -TERM "${hosts[@]}" 2>/dev/null
   for _ in {1..25}; do
     kill -0 -- "-$fetch" 2>/dev/null || break
     sleep 0.2
@@ -265,39 +274,55 @@ stop_fetch() {
   [ "${#partial[@]}" -eq 0 ] || rm -f -- "${partial[@]}"
   fetch=""
 }
+# Whether what git said is worth another try: a ref that moved meanwhile, or
+# the network. Not a login that was refused, whatever else it says: a host may
+# shut out who comes back with it. Nor anything that is not known here.
+worth_another() {
+  if grep -Eqi 'authentication failed|access denied|permission denied|could not read (username|password)|error: 40[0-9]' "$1"; then
+    return 1
+  fi
+  grep -Eqi 'incorrect old value|cannot lock ref|unable to update local ref|local refs could not be updated|could not resolve|failed to connect|could not connect|connection (refused|reset|timed out|was closed)|timed out|early eof|hung up unexpectedly|unexpected disconnect|empty reply|(recv|send) failure|error: 5[0-9][0-9]' "$1"
+}
 # The fetch beside the CLI. It gives way to any other one and starts over
 # after it, and ends with the service: this is a child of the pid the CLI
 # takes over, so another parent means that the CLI is gone. FETCH_HEAD is left
 # to whoever runs git here, since a `git pull` reads its own back from it, and
 # so is git's housekeeping, which would go on in the background.
 #
-# One that is refused is tried again: somebody else's can have moved a ref that
-# this one had read. For the same reason it looks for others more often in the
-# first seconds, when most fetches are at work. Each look reads every process,
-# so it does not go on like that for a host that is slow.
+# Somebody else's can have moved a ref that this one had read, and then it is
+# tried again, as after an error of the network. For the same reason it looks
+# for others more often in the first seconds, when most fetches are at work.
+# Each look reads every process, so it does not go on like that for a host
+# that is slow.
 fetch_beside() {
   set +e
+  local said="$HOME/.exeora/origin-fetch.err"
   local me="$BASHPID" home fetch="" parent
   home="$(cd "$HOME" && pwd -P)"
   local limit=$((SECONDS + FETCH_LIMIT)) soon=$((SECONDS + 10)) tries=3 again=0
-  trap 'stop_fetch; exit 0' TERM INT HUP
+  trap 'stop_fetch; rm -f "$said"; exit 0' TERM INT HUP
   while :; do
     parent=""
     read -r _ _ _ parent _ < "/proc/$me/stat"
     if [ "$parent" != "$$" ]; then
       stop_fetch
+      rm -f "$said"
       return
     fi
     if [ "$SECONDS" -ge "$limit" ]; then break; fi
     if [ -n "$fetch" ] && ! kill -0 "$fetch" 2>/dev/null; then
-      if wait "$fetch"; then
+      wait "$fetch"
+      local status=$?
+      fetch=""
+      cat "$said" >&2
+      if [ "$status" -eq 0 ]; then
+        rm -f "$said"
         echo "run: fetch done" >&2
         fetched "done"
         return
       fi
-      fetch=""
       tries=$((tries - 1))
-      if [ "$tries" -eq 0 ]; then break; fi
+      if [ "$tries" -eq 0 ] || ! worth_another "$said"; then break; fi
       again=$((SECONDS + 2))
     fi
     if others; then
@@ -305,13 +330,15 @@ fetch_beside() {
     elif [ -z "$fetch" ] && [ "$SECONDS" -ge "$again" ]; then
       # A process group of its own, to be ended as a whole.
       set -m
-      git -C "$WS" fetch --prune --no-write-fetch-head --no-auto-gc origin </dev/null &
+      LC_ALL=C git -C "$WS" fetch --prune --no-write-fetch-head --no-auto-gc origin \
+        </dev/null 2>"$said" &
       fetch=$!
       set +m
     fi
     if [ "$SECONDS" -lt "$soon" ]; then sleep 0.05; else sleep 0.2; fi
   done
   stop_fetch
+  rm -f "$said"
   echo "run: fetch failed, continuing with the local checkout" >&2
   fetched failed
 }

@@ -354,6 +354,7 @@ rest() {
   rm -f "$home_o/.exeora/stay"
   wait "$service" || true
   until_true "something outlived the service" alone
+  [ ! -e "$home_o/.exeora/origin-fetch.err" ] || fail "what git said was left behind"
 }
 cat > "$root/host-silent" <<EOF_HOST
 #!/bin/sh
@@ -459,16 +460,20 @@ gone "$service" && fail "the CLI ended with the fetch"
 [ "$(wc -l < "$root/hold-calls")" = "$((held + 4))" ] || fail "a fetch beside the CLI held the machine for longer"
 rest
 
-# One that is refused is tried again, three times in all, before it is called
-# failed. The host counts how often it was asked and refuses the first ones.
+# After an error of the network it is tried again, three times in all, before it
+# is called failed. The host counts how often it was asked and drops the first.
 cat > "$root/host-refuses" <<EOF_HOST
 #!/bin/sh
 echo "\$\$" >> "$root/host-pids"
-[ "\$(wc -l < "$root/host-pids")" -gt "\$(cat "$root/refusals")" ] || exit 1
+if [ "\$(wc -l < "$root/host-pids")" -le "\$(cat "$root/refusals")" ]; then
+  cat "$root/refusal" >&2
+  exit 1
+fi
 exec git-upload-pack "\$@"
 EOF_HOST
 chmod +x "$root/host-refuses"
 git -C "$ws" config remote.origin.uploadpack "$root/host-refuses"
+echo "fatal: unable to access: Connection reset by peer" > "$root/refusal"
 echo 2 > "$root/refusals"
 wake
 until_true "a fetch that was refused twice was given up" said "done"
@@ -481,7 +486,71 @@ hosts 3 || fail "a fetch that is always refused was tried $(wc -l < "$root/host-
 until_true "something of a refused fetch stayed" alone
 gone "$service" && fail "the CLI ended with a refused fetch"
 rest
+# What is not known to pass by itself is not tried again.
+echo "fatal: something else" > "$root/refusal"
+wake
+until_true "a fetch that failed for good was not called failed" said failed
+hosts 1 || fail "a fetch that failed for good was tried again"
+rest
 git -C "$ws" config --unset remote.origin.uploadpack
+
+# A login that is refused is sent once: a host may shut out who insists. This
+# one refuses every login and counts those it was sent.
+cat > "$root/login-host.mjs" <<'EOF_HOST'
+import { appendFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+const root = process.argv[2];
+const server = createServer((request, response) => {
+  if (request.headers.authorization) appendFileSync(`${root}/logins`, "one\n");
+  response.writeHead(401, { "WWW-Authenticate": 'Basic realm="git"' }).end();
+});
+server.listen(0, "127.0.0.1", () => writeFileSync(`${root}/login-port`, `${server.address().port}`));
+EOF_HOST
+: > "$root/logins"
+node "$root/login-host.mjs" "$root" &
+login_host=$!
+until_true "the host for the login did not start" test -s "$root/login-port"
+login="http://127.0.0.1:$(cat "$root/login-port")/"
+HOME="$home_o" git config --global --unset "url.$origin.insteadOf"
+HOME="$home_o" git config --global "url.$login.insteadOf" "$REPO_URL"
+git -C "$ws" config credential.helper '!printf "username=a\npassword=b\n" #'
+wake
+until_true "a refused login was not called failed" said failed
+[ "$(wc -l < "$root/logins")" = 1 ] || fail "a refused login was sent $(wc -l < "$root/logins") times"
+rest
+kill "$login_host"
+HOME="$home_o" git config --global --unset "url.$login.insteadOf"
+HOME="$home_o" git config --global "url.$origin.insteadOf" "$REPO_URL"
+git -C "$ws" config --unset credential.helper
+
+# Stopped while it writes the refs of many branches, git is left to finish them
+# and leaves no lock: one would make every later fetch of that branch fail. So
+# many that they take longer than noticing somebody else's fetch, which stops
+# this one, and time enough to finish them on a slow machine.
+for number in $(seq 12000); do echo "create refs/heads/many/$number $existing_commit"; done \
+  | git -C "$origin" update-ref --stdin
+sed -i 's/{1\.\.25}/{1..150}/' "$home_o/.exeora/run.sh"
+many="$ws/.git/refs/remotes/origin/many"
+for round in 1 2 3; do
+  git -C "$ws" for-each-ref --format='delete %(refname)' refs/remotes/origin/many | git -C "$ws" update-ref --stdin
+  rm -rf "$many"
+  wake
+  limit=$((SECONDS + 20))
+  until [ -d "$many" ]; do
+    [ "$SECONDS" -lt "$limit" ] || fail "the branches did not arrive"
+  done
+  (cd "$ws" && exec "$root/git-remote-https") &
+  theirs=$!
+  sleep 0.3
+  rm -f "$home_o/.exeora/stay"
+  wait "$service" || true
+  kill "$theirs"
+  until_true "something outlived the service" alone
+  [ ! -e "$home_o/.exeora/origin-fetch.err" ] || fail "what git said was left behind by a stopped fetch"
+  no_locks || fail "round $round left a lock: $(find "$ws/.git" -name '*.lock' | head -3)"
+  [ "$(find "$many" -type f | wc -l)" = 12000 ] || fail "round $round: git was stopped while it wrote refs"
+done
+HOME="$home_o" git -C "$ws" fetch -q origin || fail "a fetch did not work after the stopped ones"
 
 # A word that cannot be written is not left as an earlier start wrote it.
 mkdir "$home_o/.exeora/origin-fetch.tmp"
