@@ -166,6 +166,15 @@ fn is_work_frame(kind: Option<&str>) -> bool {
     )
 }
 
+/// Whether a frame answers one call, by its id. Its order among the others
+/// means nothing, while that of catalogs and of the states of a script does.
+fn is_answer(frame: &Value) -> bool {
+    matches!(
+        frame["type"].as_str(),
+        Some("tool.result" | "mcp.result" | "workspace.result")
+    )
+}
+
 /// The tools that start something, and so wait for a script of the project
 /// that is making the checkout ready. Every other tool tells the truth about
 /// a checkout in any state, and goes straight through.
@@ -739,7 +748,11 @@ async fn connect_once(
                 }
             }
             Some(outgoing) = out_rx.recv(), if relay.has_room() => {
-                relay.send_result(outgoing.to_string());
+                if is_answer(&outgoing) {
+                    relay.send_result(outgoing.to_string());
+                } else {
+                    relay.send_in_order(outgoing.to_string());
+                }
             }
             Some(outgoing) = terminal_rx.recv(), if relay.has_terminal_room() => {
                 relay.send_terminal(outgoing.to_string());

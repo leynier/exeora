@@ -1,5 +1,6 @@
 use super::{
-    CLOSE_LIMIT, Counted, DIAL_SILENCE, Event, QUEUE_LIMIT, Relay, handshake, reach, silent,
+    AHEAD_LIMIT, CLOSE_LIMIT, Counted, DIAL_SILENCE, Event, QUEUE_LIMIT, Relay, SMALL_RESULT,
+    handshake, reach, silent,
 };
 use futures_util::{SinkExt, StreamExt};
 use std::{io::ErrorKind, time::Duration};
@@ -167,6 +168,121 @@ async fn every_frame_arrives_once_in_order_and_heartbeats_do_not_wait_for_them()
     assert!(terminal.is_some_and(|at| at < 5), "{terminal:?}");
     frames.retain(|frame| !["hello", "beat", "terminal"].contains(&frame.as_str()));
     assert_eq!(frames, results);
+}
+
+/// The first character of each frame, in the order in which they leave.
+fn order(relay: &mut Relay<DuplexStream>) -> String {
+    let mut order = String::new();
+    while let Some(frame) = relay.take() {
+        order.push_str(&frame[..1]);
+    }
+    assert_eq!(relay.results_bytes, 0);
+    order
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_small_answer_goes_before_large_ones_and_nothing_else() {
+    let (mut relay, _far) = relay(1024).await;
+    let large = |name: &str| name.repeat(SMALL_RESULT + 1);
+    relay.send_result(large("A"));
+    relay.send_result(large("B"));
+    relay.send_result("c".to_owned());
+    relay.send_result("d".to_owned());
+    // The states of a script and the catalogs keep their place, large or not.
+    relay.send_in_order(large("E"));
+    relay.send_result(large("F"));
+    relay.send_result("g".to_owned());
+    relay.send_in_order("h".to_owned());
+    relay.send_result("i".to_owned());
+    assert_eq!(order(&mut relay), "cdABEgFhi");
+}
+
+#[tokio::test(start_paused = true)]
+async fn small_answers_that_never_end_do_not_keep_a_large_one() {
+    let (mut relay, _far) = relay(1024).await;
+    relay.send_result("L".repeat(SMALL_RESULT + 1));
+    let small = "s".repeat(1024);
+    let before = AHEAD_LIMIT / small.len();
+    for turn in 0..before {
+        relay.send_result(small.clone());
+        assert_eq!(relay.take().as_deref(), Some(small.as_str()), "{turn}");
+    }
+    // Enough went before it: from here on they wait for it.
+    relay.send_result(small.clone());
+    relay.send_result("L".repeat(SMALL_RESULT + 1));
+    assert_eq!(
+        relay.take().map(|frame| frame.len()),
+        Some(SMALL_RESULT + 1)
+    );
+    // And go before the next one again.
+    relay.send_result(small.clone());
+    assert_eq!(order(&mut relay), "ssL");
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_a_terminal_prints_keeps_its_order_among_answers_of_any_size() {
+    let (mut relay, far) = relay(4096).await;
+    let mut far = server(far).await;
+    let reading = tokio::spawn(async move {
+        let mut frames = Vec::new();
+        while let Some(Ok(Message::Text(text))) = far.next().await {
+            frames.push(text[..text.len().min(8)].to_owned());
+        }
+        frames
+    });
+    let (mut printed, mut sent) = (0, 0);
+    while sent < 60 {
+        if printed < 30 && relay.has_terminal_room() {
+            relay.send_terminal(format!("t{printed:02}"));
+            let size = if printed % 3 == 0 {
+                SMALL_RESULT + 1
+            } else {
+                10
+            };
+            relay.send_result("r".repeat(size));
+            printed += 1;
+        }
+        assert!(matches!(relay.next().await, Ok(Event::Sent)));
+        sent += 1;
+    }
+    relay.close().await;
+    let frames = reading.await.expect("the frames");
+    let of_terminal: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame.starts_with('t'))
+        .collect();
+    let expected: Vec<_> = (0..30).map(|line| format!("t{line:02}")).collect();
+    assert_eq!(of_terminal, expected.iter().collect::<Vec<_>>());
+    assert_eq!(frames.len(), 60);
+}
+
+/// The time a small answer takes on a path of 64 kB a second, behind five
+/// large ones, of which one is on its way.
+#[tokio::test(start_paused = true)]
+async fn on_a_slow_path_a_small_answer_waits_for_one_large_one_at_most() {
+    let (mut relay, mut far) = relay(1024).await;
+    for _ in 0..5 {
+        relay.send_result("x".repeat(640_000));
+    }
+    let reading = tokio::spawn(async move {
+        let mut piece = [0; 6_400];
+        while far.read_exact(&mut piece).await.is_ok() {
+            sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let _ = timeout(Duration::from_secs(1), relay.next()).await;
+    let started = Instant::now();
+    relay.send_result("small".to_owned());
+    while relay.results.iter().any(|waiting| waiting.frame == "small") || relay.results.len() == 5 {
+        assert!(matches!(relay.next().await, Ok(Event::Sent)));
+        assert!(!relay.is_silent());
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(11),
+        "{:?}",
+        started.elapsed()
+    );
+    reading.abort();
 }
 
 #[tokio::test(start_paused = true)]
