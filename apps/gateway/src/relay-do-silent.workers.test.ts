@@ -95,6 +95,21 @@ describe("a machine that stopped answering", () => {
     expect([executor.seen, executor.workspaceSeen]).toEqual([[], []]);
   });
 
+  it("gets no terminal, until it is back", async () => {
+    const cli = { ...CLI, features: [...CLI.features, "terminal-v1"] };
+    const ticket = () =>
+      relay().createTerminalTicket("prj_test", undefined, undefined, "https://exeora.dev");
+    const executor = await attachFakeExecutor({ capabilities: cli });
+    await beat(executor);
+    expect(await ticket()).toEqual(expect.any(String));
+
+    await quietFor(GONE_MS);
+    expect(await ticket()).toBeNull();
+
+    await beat(executor);
+    expect(await ticket()).toEqual(expect.any(String));
+  });
+
   it("still has its question shown, and is called if it is back when that is answered", async () => {
     await beat(await attachFakeExecutor({ capabilities: CLI }));
     await quietFor(GONE_MS);
