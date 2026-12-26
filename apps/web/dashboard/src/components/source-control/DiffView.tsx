@@ -2,14 +2,15 @@ import { IconButton } from "@exeora/design/react";
 import type { FileDiffOptions } from "@pierre/diffs";
 import { PatchDiff } from "@pierre/diffs/react";
 import { Columns2, MessageSquarePlus, Rows2 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { DiffArea } from "../../api-types-workspace.js";
 import { useWide } from "../../hooks/useBreakpoint.js";
 import { useCommentCompose } from "../comments/annotations.js";
 import { diffSelection, type LineRange, patchNames } from "../comments/diffSelection.js";
 import { EmptyState, Skeleton } from "../ui.js";
 import { type DiffStyle, workspacePrefs } from "../workspace/workspacePrefs.js";
-import { type FilePatch, splitPatch } from "./patchSplit.js";
+import { LargeDiffArea, LargeDiffNotice, LargePatchDiff, loadColours } from "./LargeDiff.js";
+import { type FilePatch, isLargePatch, splitPatch } from "./patchSplit.js";
 
 /**
  * A patch on screen.
@@ -20,6 +21,7 @@ import { type FilePatch, splitPatch } from "./patchSplit.js";
  * left as a patch that looks whole.
  */
 export function DiffView({
+  subject,
   patch,
   loading = false,
   binary = false,
@@ -30,6 +32,8 @@ export function DiffView({
   toolbar,
   comment,
 }: {
+  /** Which diff this is, whatever its patch says at the moment. */
+  subject: string;
   patch: string | undefined;
   loading?: boolean;
   binary?: boolean;
@@ -52,6 +56,34 @@ export function DiffView({
   const diffStyle: DiffStyle = wide ? style : "unified";
   // The renderer takes one file at a time; an aggregate patch is many.
   const files = useMemo(() => (patch ? splitPatch(patch) : []), [patch]);
+  // A patch that grows or shrinks past the limit is drawn the other way, from
+  // the same place.
+  const [large, setLarge] = useState(false);
+  const nowLarge = patch === undefined ? large : isLargePatch(patch, large);
+  if (nowLarge !== large) setLarge(nowLarge);
+  // Drawn whole all the same when the person asks, until another diff opens.
+  const [asked, setAsked] = useState<{ subject: string; drawn: boolean } | null>(null);
+  const answer = asked?.subject === subject ? asked : null;
+  const partly = large && !answer?.drawn;
+  const showWhole = async () => {
+    setAsked({ subject, drawn: false });
+    // What it needs comes first, and the notice gets on screen: from then on
+    // the page does not answer until every line is there.
+    await loadColours(files.map((file) => file.path));
+    await new Promise((painted) => requestAnimationFrame(() => setTimeout(painted)));
+    setAsked((now) => (now?.subject === subject ? { subject, drawn: true } : now));
+  };
+  const area = useRef<HTMLDivElement>(null);
+  const scrolled = useRef(0);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the area is a new element when this changes
+  useLayoutEffect(() => {
+    const scroller = area.current?.lastElementChild;
+    scroller?.scrollTo({ top: scrolled.current });
+    // The button that was pressed is gone; the keyboard goes on in the diff.
+    if (answer?.drawn && scroller instanceof HTMLElement) scroller.focus({ preventScroll: true });
+  }, [partly]);
+  const Area = partly ? LargeDiffArea : WholeDiffArea;
+  const Patch = partly ? LargePatchDiff : WholePatchDiff;
   // Lines picked in one file of the patch, for a comment.
   const compose = useCommentCompose();
   const commenting = compose && comment ? comment : null;
@@ -98,7 +130,13 @@ export function DiffView({
       : note;
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div
+      ref={area}
+      className="flex min-h-0 flex-1 flex-col"
+      onScrollCapture={({ target, currentTarget: { lastElementChild: scroller } }) => {
+        if (scroller && target === scroller) scrolled.current = scroller.scrollTop;
+      }}
+    >
       {wide || toolbar || commenting ? (
         <div className="border-border-subtle flex shrink-0 items-center justify-end gap-1 border-b px-2 py-1">
           {toolbar}
@@ -128,14 +166,16 @@ export function DiffView({
           {banner}
         </p>
       ) : null}
-      <div className="min-h-0 flex-1 overflow-auto">
+      {partly && patch ? (
+        <LargeDiffNotice patch={patch} drawing={answer !== null} onShowWhole={showWhole} />
+      ) : null}
+      <Area className="min-h-0 flex-1 overflow-auto">
         {files.length === 1 && files[0] ? (
           <div className="git-diff h-full">
-            <PatchDiff
+            <Patch
               // Pierre keeps its layout once mounted; a style change is a new diff.
               key={diffStyle}
               patch={files[0].patch}
-              disableWorkerPool
               options={optionsFor(files[0])}
             />
           </div>
@@ -146,12 +186,7 @@ export function DiffView({
                 <h3 className="border-border-subtle bg-surface text-title-md sticky top-0 z-10 border-y px-4 py-1.5 font-mono text-xs">
                   {file.path}
                 </h3>
-                <PatchDiff
-                  key={diffStyle}
-                  patch={file.patch}
-                  disableWorkerPool
-                  options={optionsFor(file)}
-                />
+                <Patch key={diffStyle} patch={file.patch} options={optionsFor(file)} />
               </section>
             ))}
           </div>
@@ -160,7 +195,19 @@ export function DiffView({
         ) : (
           <EmptyState title={emptyTitle}>{emptyBody}</EmptyState>
         )}
-      </div>
+      </Area>
     </div>
   );
+}
+
+function WholeDiffArea({ className, children }: { className: string; children: ReactNode }) {
+  return (
+    <div tabIndex={-1} className={`${className} outline-none`}>
+      {children}
+    </div>
+  );
+}
+
+function WholePatchDiff(props: { patch: string; options: FileDiffOptions<undefined, undefined> }) {
+  return <PatchDiff {...props} disableWorkerPool />;
 }
