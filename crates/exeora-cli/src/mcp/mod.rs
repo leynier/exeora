@@ -1,4 +1,5 @@
 mod config;
+mod error_text;
 mod names;
 mod transport;
 
@@ -263,7 +264,10 @@ impl McpManager {
         };
 
         let outcomes = join_all(pending.into_iter().map(|(entry, name, server)| async move {
-            let result = self.list_tools(&entry.project, name, server).await;
+            let result = self
+                .list_tools(&entry.project, name, server)
+                .await
+                .map_err(|error| error_text::shown(&error, name, server));
             ((entry.project.id.clone(), name.clone()), entry, result)
         }))
         .await;
@@ -371,7 +375,11 @@ impl McpManager {
             _ => bail!("MCP tool arguments must be an object"),
         };
 
-        let client = self.client_for(project, root, server_name, server).await?;
+        let shown = |error| error_text::shown(&error, server_name, server);
+        let client = self
+            .client_for(project, root, server_name, server)
+            .await
+            .map_err(shown)?;
         let result = bounded(MCP_TOOL_CALL_TIMEOUT, async {
             client
                 .call_tool(CallToolRequestParams::new(tool_name.to_owned()).with_arguments(args))
@@ -379,7 +387,8 @@ impl McpManager {
                 .map_err(anyhow::Error::from)
         })
         .await
-        .with_context(|| format!("MCP tool `{server_name}/{tool_name}` failed"))?;
+        .with_context(|| format!("MCP tool `{server_name}/{tool_name}` failed"))
+        .map_err(shown)?;
         serde_json::to_value(result).context("Could not encode the MCP tool result")
     }
 
