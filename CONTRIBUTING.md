@@ -133,7 +133,7 @@ git commit -am "release: cli v0.8.4" && git tag cli-v0.8.4
 git push && git push --tags
 ```
 
-The tag triggers `.github/workflows/release-cli.yml`, which runs the same CI, builds native Linux, macOS Intel, macOS Apple Silicon and Windows binaries, checks that the tag agrees with the manifest, then publishes the crates.io package and attaches the binaries plus checksums to a GitHub release. Publishing waits for every native build because a crates.io version cannot be rolled back. crates.io uses `CARGO_REGISTRY_TOKEN`.
+The tag triggers `.github/workflows/release-cli.yml`, which runs the same CI, builds native Linux, macOS Intel, macOS Apple Silicon and Windows binaries, checks that the tag agrees with the manifest, then publishes the crates.io package and attaches the binaries plus checksums to a GitHub release. The builds run beside the checks. Publishing waits for every check and every native build because a crates.io version cannot be rolled back. crates.io uses `CARGO_REGISTRY_TOKEN`.
 
 Linux binaries are linked against glibc 2.31 (Ubuntu 20.04 LTS) with `cargo zigbuild`, so they also run on 22.04 and later. Linking on the GitHub runner's own glibc would otherwise produce a binary that refuses to start on those machines.
 
