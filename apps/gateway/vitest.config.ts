@@ -71,5 +71,8 @@ export default defineConfig({
     name: "gateway",
     include: ["src/**/*.workers.test.ts"],
     setupFiles: ["./test-setup.ts"],
+    // Several of them build a whole MCP server or a site. On a CI machine that
+    // compiles the CLI beside them, one of 20 ms has taken more than 5 s.
+    testTimeout: 20_000,
   },
 });
