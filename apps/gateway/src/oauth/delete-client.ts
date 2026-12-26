@@ -3,9 +3,6 @@ import { getOAuthApi } from "@cloudflare/workers-oauth-provider";
 /** The most keys KV answers in one read. */
 const BULK_KEYS = 100;
 
-/** Keys read ahead at once. A few batches, so their values never crowd the isolate's memory. */
-const AHEAD_KEYS = 5 * BULK_KEYS;
-
 /** The options the provider insists on. No request is ever routed through this instance. */
 const unrouted = { fetch: () => new Response(null, { status: 404 }) };
 const OPTIONS = {
@@ -29,49 +26,50 @@ export async function deleteOAuthClient(
   env: Pick<Env, "OAUTH_KV">,
   clientId: string,
 ): Promise<void> {
-  await getOAuthApi(OPTIONS, { OAUTH_KV: readAhead(env.OAUTH_KV) }).deleteClient(clientId);
+  const kv = passingOver(env.OAUTH_KV, clientId);
+  await getOAuthApi(OPTIONS, { OAUTH_KV: kv }).deleteClient(clientId);
 }
 
 /**
  * A KV namespace that, asked for one key it has listed, reads that key's
- * neighbours in the listing too, in bulk, and answers for them from there.
+ * neighbours in the listing too, in bulk, to pass over the grants of other
+ * clients without a read for each.
  *
- * It knows nothing about how the provider names its keys, and whatever a bulk
- * read cannot answer goes to the namespace as it would have: a batch over
- * KV's size limit or that failed, a value that is not JSON, another type.
+ * A bulk read only ever rules a grant out, and only when it plainly names
+ * another client. Everything else is read from the namespace on its own, at
+ * the moment the provider asks: this client's grants, so none is revoked on a
+ * value read earlier, and whatever leaves a doubt, such as a key without a
+ * value, a value that is not a grant, or a bulk read that failed.
  *
- * For one deletion only. Each value is handed out once, and an instance that
- * outlived the call would answer with grants that have since changed.
+ * For one deletion only: an instance that outlived the call would answer with
+ * grants that have since changed.
  */
-function readAhead(kv: KVNamespace): KVNamespace {
+function passingOver(kv: KVNamespace, clientId: string): KVNamespace {
   /** Listed and not read yet: each key, with the ones to read along with it. */
   const listed = new Map<string, string[]>();
-  const values = new Map<string, string | null>();
+  /** Grants of other clients, until the provider asks for them. */
+  const others = new Map<string, unknown>();
 
   const list = async (options?: KVNamespaceListOptions) => {
     const result = await kv.list(options);
     const page = result.keys.map((key) => key.name);
-    for (let start = 0; start < page.length; start += AHEAD_KEYS) {
-      const together = page.slice(start, start + AHEAD_KEYS);
-      for (const name of together) listed.set(name, together);
+    for (let start = 0; start < page.length; start += BULK_KEYS) {
+      const together = page.slice(start, start + BULK_KEYS);
+      // A key with no neighbours costs one read either way.
+      if (together.length > 1) for (const name of together) listed.set(name, together);
     }
     return result;
   };
 
   const readTogether = async (names: string[]) => {
-    const batches: Promise<void>[] = [];
-    for (let start = 0; start < names.length; start += BULK_KEYS) {
-      batches.push(readBatch(names.slice(start, start + BULK_KEYS)));
-    }
-    await Promise.all(batches);
-  };
-
-  const readBatch = async (names: string[]) => {
     for (const name of names) listed.delete(name);
     try {
-      for (const [name, value] of await kv.get(names, "text")) values.set(name, value);
+      for (const [name, value] of await kv.get(names, "text")) {
+        const grant = parsed(value);
+        if (namesAnotherClient(grant, clientId)) others.set(name, grant);
+      }
     } catch {
-      // Left out of `values`, so each of these keys is read on its own.
+      // Over KV's size limit, or failed: each of these keys is read on its own.
     }
   };
 
@@ -79,16 +77,9 @@ function readAhead(kv: KVNamespace): KVNamespace {
     const together = listed.get(name);
     if (together) await readTogether(together);
 
-    const value = values.get(name);
-    values.delete(name);
-    if (value !== undefined && options?.type === "json") {
-      try {
-        return value === null ? null : JSON.parse(value);
-      } catch {
-        // Not JSON: the namespace's own read decides how that fails.
-      }
-    }
-    return kv.get(name, options);
+    const other = others.get(name);
+    others.delete(name);
+    return other !== undefined && options?.type === "json" ? other : kv.get(name, options);
   };
 
   return new Proxy(kv, {
@@ -99,4 +90,17 @@ function readAhead(kv: KVNamespace): KVNamespace {
       return typeof member === "function" ? member.bind(target) : member;
     },
   });
+}
+
+function parsed(value: string | null): unknown {
+  try {
+    return value === null ? null : JSON.parse(value);
+  } catch {
+    return null;
+  }
+}
+
+function namesAnotherClient(grant: unknown, clientId: string): boolean {
+  const named = (grant as { clientId?: unknown } | null)?.clientId;
+  return typeof named === "string" && named !== clientId;
 }
