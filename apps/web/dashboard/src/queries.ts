@@ -86,6 +86,9 @@ export function refreshPlaces(client: QueryClient, projectId?: string): Promise<
 /** Presence goes stale on its own, so it is polled rather than left to a reload. */
 const LIVE = 15_000;
 
+/** The activity log is history, and new calls reach it minutes later. */
+const HISTORY = 60_000;
+
 /**
  * A pending approval has an AI client waiting on the other side of it, and it
  * expires in ninety seconds, so fifteen would spend a fifth of its life not
@@ -315,13 +318,16 @@ export const useApprovals = () =>
  * The most recent page of the audit log, for the places that want a glance at
  * it rather than the whole thing: the overview's summary and a project's own
  * recent activity.
+ *
+ * Asked for only by the pages that show it, and slowly: each time is a paid
+ * query over the archive, and a call takes some minutes to get there.
  */
 export const useToolCalls = (filters: ToolCallFilters = {}) =>
   useQuery({
     queryKey: keys.calls(filters),
     queryFn: () => api.toolCalls(filters),
     select: (page) => page.items,
-    refetchInterval: LIVE,
+    refetchInterval: HISTORY,
   });
 
 /**
