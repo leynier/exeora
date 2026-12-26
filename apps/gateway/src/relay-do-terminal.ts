@@ -1,5 +1,6 @@
 import {
   encodeMessage,
+  TERMINAL_FLOW_FEATURE,
   TerminalCloseMessage,
   type TerminalErrorMessage,
   type TerminalExitMessage,
@@ -7,6 +8,7 @@ import {
   type TerminalOpenedMessage,
   type TerminalOutputMessage,
   TerminalResizeMessage,
+  TerminalShownMessage,
 } from "@exeora/protocol";
 import {
   attachmentOf,
@@ -17,6 +19,7 @@ import {
   type TerminalCallerState,
 } from "./relay-do-callers.js";
 import {
+  answerForNobody,
   destroyTerminalSession,
   flushAllTerminalOutput,
   flushTerminalOutput,
@@ -29,6 +32,7 @@ import {
   putStoredTerminal,
   recordTerminalOutput,
   scheduleWorkspaceAlarm,
+  sendExecutorTerminalShown,
   storedTerminalByTarget,
   TERMINAL_IDLE_MS,
   TERMINAL_MAX_DURATION_MS,
@@ -83,6 +87,10 @@ export async function acceptTerminalSocket(
     return new Response("The connected CLI does not support web terminals.", { status: 409 });
   }
 
+  const flow =
+    url.searchParams.get("flow") === "1" &&
+    executorState.capabilities.features.includes(TERMINAL_FLOW_FEATURE);
+
   const targetKey = terminalTargetKey(projectId, workspaceId);
   // The newest viewer wins. A second tab, or a socket left half-open by a
   // sleeping laptop, would otherwise lock the terminal until it expired.
@@ -106,6 +114,7 @@ export async function acceptTerminalSocket(
     settled: false,
     startedAt,
     lastActivityAt: now,
+    ...(flow ? { flow } : {}),
   };
   server.serializeAttachment(state);
 
@@ -143,6 +152,7 @@ export async function acceptTerminalSocket(
         workspaceSlug,
         cols,
         rows,
+        ...(flow ? { flow } : {}),
       }),
     );
   } catch {
@@ -165,13 +175,20 @@ function forwardOutput(
   ctx: DurableObjectState,
   message: TerminalOutputMessage,
 ): Promise<void> | undefined {
-  const { sessionId, data } = message;
+  const { sessionId, data, position } = message;
   const caller = callerSocket(ctx, "terminal", sessionId);
   const attached = caller ? attachmentOf(caller) : null;
-  if (!caller || attached?.role !== "terminal") return recordTerminalOutput(ctx, sessionId, data);
+  if (!caller || attached?.role !== "terminal") {
+    const saved = recordTerminalOutput(ctx, sessionId, data);
+    answerForNobody(ctx, sessionId, position);
+    return saved;
+  }
   const state = showOutput(ctx, caller, { ...attached, lastActivityAt: Date.now() }, message);
   caller.serializeAttachment(state);
   const saved = recordTerminalOutput(ctx, sessionId, data);
+  // A viewer that does not answer may have taken over from one that did,
+  // while this was still on its way.
+  if (!state.flow) answerForNobody(ctx, sessionId, position);
   return state.missed ? afterMissing(ctx, caller, state, !attached.missed, saved) : saved;
 }
 
@@ -224,17 +241,26 @@ async function catchUpViewers(ctx: DurableObjectState): Promise<void> {
   }
 }
 
-export function handleTerminalCallerMessage(
+export async function handleTerminalCallerMessage(
   ctx: DurableObjectState,
   socket: WebSocket,
   state: TerminalCallerState,
   raw: string,
-): void {
+): Promise<void> {
   if (state.settled) return;
   let value: unknown;
   try {
     value = JSON.parse(raw);
   } catch {
+    return;
+  }
+  const shown = TerminalShownMessage.safeParse(value);
+  if (shown.success) {
+    // Not activity: a page left alone says it as well.
+    const { sessionId, position } = shown.data;
+    if (!state.flow || sessionId !== state.id || position === undefined) return;
+    sendExecutorTerminalShown(ctx, sessionId, position);
+    if (state.missed) await catchUpViewers(ctx);
     return;
   }
   const input = TerminalInputMessage.safeParse(value);
@@ -397,7 +423,7 @@ async function detachViewer(
   const state = attachmentOf(socket);
   if (state?.role !== "terminal") return;
   socket.serializeAttachment({ ...state, settled: true } satisfies TerminalCallerState);
-  await persistDetachedTerminal(ctx, state);
+  await persistDetachedTerminal(ctx, socket, state);
   try {
     // Browser-only frame: the viewer stops without treating the shell as gone.
     socket.send(JSON.stringify({ type: "terminal.detached", sessionId: state.id, message }));

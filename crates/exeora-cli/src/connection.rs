@@ -135,6 +135,8 @@ const CLOUD_WORKSPACE_MESSAGE: &str =
     "Cloud workspaces are machines, managed from the dashboard and the gateway, not from here.";
 const CLOUD_PREPARE_MESSAGE: &str = "A cloud machine holds the one repository it was created for. Projects are put on Exeora Cloud from the dashboard and the gateway, not cloned from here.";
 const CHATGPT_V1_FEATURE: &str = "chatgpt-v1";
+/// Terminals that keep to the pace of a viewer that says what it has shown.
+const TERMINAL_FLOW_FEATURE: &str = "terminal-flow-v1";
 /// The largest valid relay frame is a little above the protocol's 1 MiB
 /// result cap (MCP catalogs are larger), while still bounding JSON buffering
 /// if a gateway or proxy sends an unexpected message.
@@ -909,7 +911,7 @@ async fn connect_once(
                             Some("workspace.call") => {
                                 spawn_workspace_call(message, config_path.clone(), chatgpt.clone(), api.clone(), workspace.clone(), lifecycle.clone(), in_flight.clone(), out_tx.clone(), json_output, !mode.is_local()).await;
                             }
-                            Some("terminal.open") | Some("terminal.input") | Some("terminal.resize") | Some("terminal.close") => {
+                            Some("terminal.open") | Some("terminal.input") | Some("terminal.resize") | Some("terminal.shown") | Some("terminal.close") => {
                                 route_terminal_message(message, config_path.clone(), workspace.clone(), terminal_tx.clone(), gate.clone(), held_terminals.clone(), connection.clone()).await;
                             }
                             _ => {}
@@ -1652,6 +1654,7 @@ fn announced_features(local: bool) -> Vec<&'static str> {
         SOURCE_CONTROL_V2_FEATURE,
         WORKSPACE_V2_FEATURE,
         "terminal-v1",
+        TERMINAL_FLOW_FEATURE,
         "mcp-proxy-v1",
     ];
     if local {
@@ -2160,6 +2163,7 @@ async fn handle_terminal_message(
                             &target.root,
                             cols,
                             rows,
+                            message.get("flow").and_then(Value::as_bool) == Some(true),
                             outgoing.clone(),
                         )
                         .await
@@ -2199,6 +2203,16 @@ async fn handle_terminal_message(
                     "Invalid terminal size.",
                 )),
             }
+        }
+        "terminal.shown" => {
+            // A position that is not a number says nothing.
+            let position = message.get("position").map(Value::as_u64);
+            if position != Some(None) {
+                workspace
+                    .terminal_shown(&session_id, position.flatten())
+                    .await;
+            }
+            Ok(())
         }
         "terminal.close" => {
             workspace.terminal_close(&session_id).await;

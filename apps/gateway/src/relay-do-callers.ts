@@ -67,6 +67,8 @@ export interface TerminalCallerState {
   settled: boolean;
   startedAt: number;
   lastActivityAt: number;
+  /** The viewer says what it has shown, and the CLI waits for it. */
+  flow?: boolean;
   /** Set while the viewer is too far behind to be sent more output. */
   missed?: MissedOutput;
 }

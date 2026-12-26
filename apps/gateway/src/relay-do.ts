@@ -246,7 +246,7 @@ export class DeviceRelay extends DurableObject<Env> {
     }
     if (!state.settled) {
       if (state.role === "tool" || state.role === "workspace") cancelCaller(this.ctx, state);
-      else if (state.role === "terminal") await persistDetachedTerminal(this.ctx, state);
+      else if (state.role === "terminal") await persistDetachedTerminal(this.ctx, socket, state);
       else resolveTerminalApproval(this.ctx, state.id);
     } else if (state.role === "terminal") await scheduleWorkspaceAlarm(this.ctx);
   }
@@ -261,7 +261,7 @@ export class DeviceRelay extends DurableObject<Env> {
     } else if ((state?.role === "tool" || state?.role === "workspace") && !state.settled)
       cancelCaller(this.ctx, state);
     else if (state?.role === "terminal" && !state.settled)
-      await persistDetachedTerminal(this.ctx, state);
+      await persistDetachedTerminal(this.ctx, socket, state);
     else if (state?.role === "approval" && !state.settled)
       resolveTerminalApproval(this.ctx, state.id);
   }
@@ -426,8 +426,7 @@ export class DeviceRelay extends DurableObject<Env> {
     raw: string,
   ): Promise<void> {
     if (state.role === "terminal") {
-      handleTerminalCallerMessage(this.ctx, socket, state, raw);
-      return;
+      return handleTerminalCallerMessage(this.ctx, socket, state, raw);
     }
     const message = decodeCallerRequest(raw);
     if (!message || state.settled) return;

@@ -12,7 +12,7 @@
 use super::closing::Over;
 use std::{
     collections::VecDeque,
-    io::{Result, Write},
+    io::{Read, Result, Write},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -46,12 +46,34 @@ const LOOK_AGAIN: Duration = Duration::from_micros(500);
 pub(crate) struct Printed(Arc<AtomicU64>);
 
 impl Printed {
-    pub(crate) fn add(&self) {
+    /// The reader of the terminal, with each of its reads counted, however
+    /// many of them go into one frame.
+    pub(crate) fn counting<R: Read>(&self, terminal: R) -> impl Read + use<R> {
+        Counting {
+            terminal,
+            printed: self.clone(),
+        }
+    }
+
+    fn add(&self) {
         self.0.fetch_add(1, Ordering::Release);
     }
 
     fn count(&self) -> u64 {
         self.0.load(Ordering::Acquire)
+    }
+}
+
+struct Counting<R> {
+    terminal: R,
+    printed: Printed,
+}
+
+impl<R: Read> Read for Counting<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
+        let count = self.terminal.read(buffer)?;
+        self.printed.add();
+        Ok(count)
     }
 }
 

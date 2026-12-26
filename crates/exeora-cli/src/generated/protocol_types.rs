@@ -2553,6 +2553,11 @@ pub mod error {
 ///              "type": "string",
 ///              "maxLength": 128000
 ///            },
+///            "position": {
+///              "type": "integer",
+///              "maximum": 9007199254740991.0,
+///              "minimum": 0.0
+///            },
 ///            "sessionId": {
 ///              "type": "string",
 ///              "maxLength": 128,
@@ -4536,6 +4541,9 @@ pub mod error {
 ///              "maximum": 500.0,
 ///              "minimum": 20.0
 ///            },
+///            "flow": {
+///              "type": "boolean"
+///            },
 ///            "projectId": {
 ///              "type": "string"
 ///            },
@@ -4613,6 +4621,30 @@ pub mod error {
 ///            "type": {
 ///              "type": "string",
 ///              "const": "terminal.resize"
+///            }
+///          },
+///          "additionalProperties": false
+///        },
+///        {
+///          "type": "object",
+///          "required": [
+///            "sessionId",
+///            "type"
+///          ],
+///          "properties": {
+///            "position": {
+///              "type": "integer",
+///              "maximum": 9007199254740991.0,
+///              "minimum": 0.0
+///            },
+///            "sessionId": {
+///              "type": "string",
+///              "maxLength": 128,
+///              "minLength": 1
+///            },
+///            "type": {
+///              "type": "string",
+///              "const": "terminal.shown"
 ///            }
 ///          },
 ///          "additionalProperties": false
@@ -8688,6 +8720,11 @@ impl ::std::convert::TryFrom<::std::string::String> for ExeoraProtocolTypesComma
 ///          "type": "string",
 ///          "maxLength": 128000
 ///        },
+///        "position": {
+///          "type": "integer",
+///          "maximum": 9007199254740991.0,
+///          "minimum": 0.0
+///        },
 ///        "sessionId": {
 ///          "type": "string",
 ///          "maxLength": 128,
@@ -8948,6 +8985,8 @@ pub enum ExeoraProtocolTypesExecutorMessage {
     #[serde(rename = "terminal.output")]
     TerminalOutput {
         data: ExeoraProtocolTypesExecutorMessageData,
+        #[serde(default, skip_serializing_if = "::std::option::Option::is_none")]
+        position: ::std::option::Option<i64>,
         #[serde(rename = "sessionId")]
         session_id: ExeoraProtocolTypesExecutorMessageSessionId,
     },
@@ -20522,6 +20561,9 @@ impl ::std::convert::TryFrom<::std::string::String>
 ///          "maximum": 500.0,
 ///          "minimum": 20.0
 ///        },
+///        "flow": {
+///          "type": "boolean"
+///        },
 ///        "projectId": {
 ///          "type": "string"
 ///        },
@@ -20599,6 +20641,30 @@ impl ::std::convert::TryFrom<::std::string::String>
 ///        "type": {
 ///          "type": "string",
 ///          "const": "terminal.resize"
+///        }
+///      },
+///      "additionalProperties": false
+///    },
+///    {
+///      "type": "object",
+///      "required": [
+///        "sessionId",
+///        "type"
+///      ],
+///      "properties": {
+///        "position": {
+///          "type": "integer",
+///          "maximum": 9007199254740991.0,
+///          "minimum": 0.0
+///        },
+///        "sessionId": {
+///          "type": "string",
+///          "maxLength": 128,
+///          "minLength": 1
+///        },
+///        "type": {
+///          "type": "string",
+///          "const": "terminal.shown"
 ///        }
 ///      },
 ///      "additionalProperties": false
@@ -20850,6 +20916,8 @@ pub enum ExeoraProtocolTypesRelayMessage {
     #[serde(rename = "terminal.open")]
     TerminalOpen {
         cols: i64,
+        #[serde(default, skip_serializing_if = "::std::option::Option::is_none")]
+        flow: ::std::option::Option<bool>,
         #[serde(rename = "projectId")]
         project_id: ::std::string::String,
         rows: i64,
@@ -20878,6 +20946,13 @@ pub enum ExeoraProtocolTypesRelayMessage {
     TerminalResize {
         cols: i64,
         rows: i64,
+        #[serde(rename = "sessionId")]
+        session_id: ExeoraProtocolTypesRelayMessageSessionId,
+    },
+    #[serde(rename = "terminal.shown")]
+    TerminalShown {
+        #[serde(default, skip_serializing_if = "::std::option::Option::is_none")]
+        position: ::std::option::Option<i64>,
         #[serde(rename = "sessionId")]
         session_id: ExeoraProtocolTypesRelayMessageSessionId,
     },
