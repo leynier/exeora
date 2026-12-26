@@ -45,7 +45,7 @@ impl GitWorkspace {
             _ => return Err(invalid("Diff area must be working or staged.")),
         }
         args.extend(["--", relative.as_str()]);
-        let mut output = self.run(root, &args, None, cancel).await?;
+        let mut output = self.run_patch(MAX_GIT_OUTPUT, root, &args, cancel).await?;
         ensure_success(&output)?;
         if area == "working"
             && output.stdout.is_empty()
@@ -73,7 +73,8 @@ impl GitWorkspace {
         cancel: &CancellationToken,
     ) -> Result<super::GitOutput, ExeoraError> {
         let output = self
-            .run(
+            .run_patch(
+                MAX_GIT_OUTPUT,
                 root,
                 &[
                     "diff",
@@ -86,7 +87,6 @@ impl GitWorkspace {
                     NULL_DEVICE,
                     relative,
                 ],
-                None,
                 cancel,
             )
             .await?;
@@ -130,7 +130,7 @@ impl GitWorkspace {
             _ => return Err(invalid("Diff area must be working or staged.")),
         }
         args.extend(["--", "."]);
-        let output = self.run(root, &args, None, cancel).await?;
+        let output = self.run_patch(MAX_GIT_OUTPUT, root, &args, cancel).await?;
         ensure_success(&output)?;
         let mut patch = output.stdout;
         let mut untracked_omitted = false;
@@ -185,7 +185,7 @@ impl GitWorkspace {
         if let Some(path) = &path {
             args.extend(["--", path.as_str()]);
         }
-        let output = self.run(root, &args, None, cancel).await?;
+        let output = self.run_patch(MAX_GIT_OUTPUT, root, &args, cancel).await?;
         ensure_success(&output)?;
         let (patch, truncated) = bounded_patch(&output.stdout, MAX_GIT_OUTPUT);
         Ok(json!({
@@ -214,7 +214,7 @@ impl GitWorkspace {
         let mut args = range.to_vec();
         args.extend(PATCH_FLAGS);
         args.extend(["--", "."]);
-        let output = self.run(root, &args, None, cancel).await?;
+        let output = self.run_patch(MAX_GIT_OUTPUT, root, &args, cancel).await?;
         ensure_success(&output)?;
         let (patch, truncated) = bounded_patch(&output.stdout, MAX_GIT_OUTPUT);
         let files = self.changed_files(root, &range, cancel).await?;

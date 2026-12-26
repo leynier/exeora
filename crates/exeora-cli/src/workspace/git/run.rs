@@ -64,7 +64,22 @@ impl GitWorkspace {
         args: &[&str],
         cancel: &CancellationToken,
     ) -> Result<GitOutput, ExeoraError> {
-        run_git_up_to(limit, root, args, None, &[], GIT_TIMEOUT, cancel).await
+        let kept = Kept::UpTo(limit);
+        run_git_keeping(kept, root, args, None, &[], GIT_TIMEOUT, cancel).await
+    }
+
+    /// The first `limit` bytes of a patch, and one more when there is more, so
+    /// that [`bounded_patch`] can tell. Git is stopped there instead of
+    /// comparing files that are not sent.
+    pub(super) async fn run_patch(
+        &self,
+        limit: usize,
+        root: &Path,
+        args: &[&str],
+        cancel: &CancellationToken,
+    ) -> Result<GitOutput, ExeoraError> {
+        let kept = Kept::StopAt(limit + 1);
+        run_git_keeping(kept, root, args, None, &[], GIT_TIMEOUT, cancel).await
     }
 
     /// Hands what a command that only reads prints to `enough`, and stops the
@@ -79,7 +94,7 @@ impl GitWorkspace {
         // Whole blocks, not a write for each commit.
         let mut child = spawn_git(root, args, false, &[("GIT_FLUSH", "0")])?;
         let stdout = child.stdout().take();
-        let mut stderr = tokio::spawn(read_bounded(child.stderr().take(), 0));
+        let mut stderr = tokio::spawn(read_bounded(child.stderr().take(), 0, None));
         let mut exited = false;
         let read = async {
             let mut stdout = stdout.ok_or(std::io::ErrorKind::BrokenPipe)?;
@@ -189,7 +204,8 @@ pub(crate) async fn run_git<S: AsRef<std::ffi::OsStr>>(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<GitOutput, ExeoraError> {
-    run_git_up_to(MAX_GIT_OUTPUT, cwd, args, stdin, env, timeout, cancel).await
+    let kept = Kept::UpTo(MAX_GIT_OUTPUT);
+    run_git_keeping(kept, cwd, args, stdin, env, timeout, cancel).await
 }
 
 /// Git started in a process group of its own, its output piped.
@@ -222,8 +238,18 @@ fn spawn_git<S: AsRef<OsStr>>(
         .map_err(|error| ExeoraError::tool(format!("Could not start Git: {error}")))
 }
 
-async fn run_git_up_to<S: AsRef<std::ffi::OsStr>>(
-    limit: usize,
+/// How many bytes of what git prints are kept.
+#[derive(Clone, Copy)]
+enum Kept {
+    /// Git runs to its end, and what comes after them is read and dropped.
+    UpTo(usize),
+    /// Git is stopped when it has printed them, and that is a success. Only
+    /// for a command that changes nothing.
+    StopAt(usize),
+}
+
+async fn run_git_keeping<S: AsRef<std::ffi::OsStr>>(
+    kept: Kept,
     cwd: &Path,
     args: &[S],
     stdin: Option<&[u8]>,
@@ -234,9 +260,14 @@ async fn run_git_up_to<S: AsRef<std::ffi::OsStr>>(
     let mut child = spawn_git(cwd, args, stdin.is_some(), env)?;
     let stdout = child.stdout().take();
     let stderr = child.stderr().take();
+    let full = CancellationToken::new();
+    let (limit, stop) = match kept {
+        Kept::UpTo(limit) => (limit, None),
+        Kept::StopAt(limit) => (limit, Some(full.clone())),
+    };
     let mut readers = vec![
-        tokio::spawn(read_bounded(stdout, limit)),
-        tokio::spawn(read_bounded(stderr, MAX_GIT_OUTPUT)),
+        tokio::spawn(read_bounded(stdout, limit, stop)),
+        tokio::spawn(read_bounded(stderr, MAX_GIT_OUTPUT, None)),
     ];
     if let Some(input) = stdin
         && let Some(mut child_stdin) = child.stdin().take()
@@ -271,9 +302,10 @@ async fn run_git_up_to<S: AsRef<std::ffi::OsStr>>(
             abort_readers(&mut readers);
             return Err(ExeoraError::new(ErrorCode::Cancelled, "Workspace operation cancelled."));
         }
+        _ = full.cancelled() => None,
         result = tokio::time::timeout(timeout, child.wait()) => {
             match result {
-                Ok(Ok(status)) => status,
+                Ok(Ok(status)) => Some(status),
                 Ok(Err(error)) => {
                     stop_git(child.as_mut()).await;
                     abort_readers(&mut readers);
@@ -287,12 +319,25 @@ async fn run_git_up_to<S: AsRef<std::ffi::OsStr>>(
             }
         }
     };
+    let Some(status) = status else {
+        stop_git(child.as_mut()).await;
+        let stdout = output_of(&mut readers[0]).await;
+        abort_readers(&mut readers);
+        return Ok(GitOutput {
+            success: true,
+            code: None,
+            stdout: stdout?,
+            stderr: Vec::new(),
+        });
+    };
     // `wait` on the process-group/job wrapper already reaps descendants in
     // the group. Do not signal a successfully reaped group id: it could have
     // been recycled before this point.
     let (stdout, stderr) = collect_readers(&mut readers).await?;
     Ok(GitOutput {
-        success: status.success(),
+        // It can end before it is stopped, and what it says then is about what
+        // comes after the part that was asked for.
+        success: status.success() || full.is_cancelled(),
         code: status.code(),
         stdout,
         stderr,
@@ -301,9 +346,12 @@ async fn run_git_up_to<S: AsRef<std::ffi::OsStr>>(
 
 type Reader = tokio::task::JoinHandle<std::io::Result<Vec<u8>>>;
 
+/// Reads to the end and keeps `limit` bytes, or stops at them and says so
+/// through `full`.
 async fn read_bounded<R: AsyncRead + Unpin>(
     reader: Option<R>,
     limit: usize,
+    full: Option<CancellationToken>,
 ) -> std::io::Result<Vec<u8>> {
     let Some(mut reader) = reader else {
         return Ok(Vec::new());
@@ -319,8 +367,19 @@ async fn read_bounded<R: AsyncRead + Unpin>(
         if room > 0 {
             output.extend_from_slice(&buffer[..count.min(room)]);
         }
+        if let Some(full) = full.as_ref().filter(|_| output.len() >= limit) {
+            full.cancel();
+            break;
+        }
     }
     Ok(output)
+}
+
+async fn output_of(reader: &mut Reader) -> Result<Vec<u8>, ExeoraError> {
+    reader
+        .await
+        .map_err(|error| ExeoraError::tool(error.to_string()))?
+        .map_err(|error| ExeoraError::tool(error.to_string()))
 }
 
 async fn collect_readers(readers: &mut [Reader]) -> Result<(Vec<u8>, Vec<u8>), ExeoraError> {
@@ -332,18 +391,8 @@ async fn collect_readers_with_timeout(
     drain_timeout: Duration,
 ) -> Result<(Vec<u8>, Vec<u8>), ExeoraError> {
     let joined = async {
-        let stdout = readers
-            .get_mut(0)
-            .expect("stdout reader")
-            .await
-            .map_err(|error| ExeoraError::tool(error.to_string()))?
-            .map_err(|error| ExeoraError::tool(error.to_string()))?;
-        let stderr = readers
-            .get_mut(1)
-            .expect("stderr reader")
-            .await
-            .map_err(|error| ExeoraError::tool(error.to_string()))?
-            .map_err(|error| ExeoraError::tool(error.to_string()))?;
+        let stdout = output_of(readers.get_mut(0).expect("stdout reader")).await?;
+        let stderr = output_of(readers.get_mut(1).expect("stderr reader")).await?;
         Ok::<_, ExeoraError>((stdout, stderr))
     };
     match tokio::time::timeout(drain_timeout, joined).await {
@@ -427,6 +476,9 @@ pub(super) fn validate_oid(value: &str) -> Result<(), ExeoraError> {
 }
 
 #[cfg(test)]
+mod patch_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{collect_readers_with_timeout, read_bounded};
     use crate::error::ErrorCode;
@@ -440,7 +492,7 @@ mod tests {
             writer.shutdown().await.unwrap();
         });
 
-        let output = read_bounded(Some(reader), 16).await.unwrap();
+        let output = read_bounded(Some(reader), 16, None).await.unwrap();
 
         writer.await.unwrap();
         assert_eq!(output, vec![b'x'; 16]);

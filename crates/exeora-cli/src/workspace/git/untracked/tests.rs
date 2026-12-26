@@ -48,7 +48,9 @@ async fn one_by_one(workspace: &GitWorkspace, root: &Path) -> Result<Value, Exeo
     let mut args = vec!["diff"];
     args.extend(PATCH_FLAGS);
     args.extend(["--", "."]);
-    let output = workspace.run(root, &args, None, &cancel).await?;
+    let output = workspace
+        .run_patch(MAX_GIT_OUTPUT, root, &args, &cancel)
+        .await?;
     ensure_success(&output)?;
     let mut patch = output.stdout;
     let mut omitted = false;
@@ -412,7 +414,7 @@ async fn stops_at_the_same_file_and_byte_when_the_cap_is_reached() {
     git(root, &["add", "00.txt"]);
     write(root, "00.txt", vec![b'\n'; 1_000_000]);
     let all = same(root, true, "tracked changes fill it").await.unwrap();
-    assert_eq!(all["untrackedOmitted"], true);
+    assert_eq!(flags(&all), (true, true));
 }
 
 #[cfg(unix)]
