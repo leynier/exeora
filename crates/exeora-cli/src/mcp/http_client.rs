@@ -1,13 +1,16 @@
-//! The HTTP client of upstream servers: rmcp's own, but for one thing. An
+//! The HTTP client of upstream servers: rmcp's own, but for two things. An
 //! error that comes back for a request is the answer to that request, whatever
-//! number it carries.
+//! number it carries. And the first question does not wait for ever.
 
+use super::transport::QUESTION_LIMIT;
 use anyhow::{Context, Result};
 use futures_util::stream::BoxStream;
 use http::{HeaderName, HeaderValue, StatusCode};
 use reqwest::redirect::Policy;
 use rmcp::{
-    model::{ClientJsonRpcMessage, RequestId, ServerJsonRpcMessage},
+    model::{
+        ClientJsonRpcMessage, ClientRequest, ErrorCode, ErrorData, RequestId, ServerJsonRpcMessage,
+    },
     transport::streamable_http_client::{
         SseError, StreamableHttpClient, StreamableHttpError, StreamableHttpPostResponse,
         StreamableHttpResponseLimits,
@@ -70,6 +73,12 @@ fn address(response: &mut StreamableHttpPostResponse, request: Option<RequestId>
     }
 }
 
+/// What a server says that does not know the question.
+fn unknown_question(request: Option<RequestId>) -> StreamableHttpPostResponse {
+    let error = ErrorData::new(ErrorCode::METHOD_NOT_FOUND, "no answer", None);
+    StreamableHttpPostResponse::Json(ServerJsonRpcMessage::error(error, request), None)
+}
+
 impl StreamableHttpClient for HttpClient {
     type Error = reqwest::Error;
 
@@ -106,17 +115,28 @@ impl StreamableHttpClient for HttpClient {
             ClientJsonRpcMessage::Request(request) => Some(request.id.clone()),
             _ => None,
         };
-        let mut response = self
-            .0
-            .post_message_with_response_limits(
-                uri,
-                message,
-                session_id,
-                auth_header,
-                custom_headers,
-                limits,
-            )
-            .await?;
+        // Nothing else is sent before this one is answered, so a server that
+        // ignores it would never be told anything it knows.
+        let is_question = matches!(
+            &message,
+            ClientJsonRpcMessage::Request(request)
+                if matches!(request.request, ClientRequest::DiscoverRequest(_))
+        );
+        let answer = self.0.post_message_with_response_limits(
+            uri,
+            message,
+            session_id,
+            auth_header,
+            custom_headers,
+            limits,
+        );
+        let mut response = if is_question {
+            tokio::time::timeout(QUESTION_LIMIT, answer)
+                .await
+                .unwrap_or_else(|_| Ok(unknown_question(request.clone())))?
+        } else {
+            answer.await?
+        };
         address(&mut response, request);
         Ok(response)
     }

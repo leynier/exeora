@@ -1,7 +1,7 @@
 //! The sessions with upstream servers: one per server and place, made when a
 //! call needs it and made again when it is gone.
 
-use super::{bounded, transport::McpClient};
+use super::transport::McpClient;
 use anyhow::{Result, anyhow, bail};
 use rmcp::{
     ServiceError,
@@ -17,7 +17,6 @@ use std::{
 };
 use tokio::{sync::Mutex, time::Instant};
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// What the first call hears after a server ended between two calls.
 const ENDED: &str = "the server ended after an earlier call, and what it kept in memory is gone. \
     This call was not made. The next one starts the server again";
@@ -235,7 +234,7 @@ impl Sessions {
         if is_process {
             starts.check(begun)?;
         }
-        match (bounded(CONNECT_TIMEOUT, connect()).await, refused) {
+        match (connect().await, refused) {
             (Ok(client), _) => {
                 let client = Arc::new(client);
                 if is_process {

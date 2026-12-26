@@ -17,7 +17,7 @@ use rmcp::{ServiceError, model::CallToolRequestParams};
 use serde_json::{Map, Value};
 use sessions::{ClientKey, Sessions};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     future::Future,
     path::Path,
@@ -25,7 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
-use transport::{McpClient, connect_server};
+use transport::{Handshake, McpClient, connect_server};
 
 const MCP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
 const MCP_TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(300);
@@ -38,6 +38,33 @@ const MCP_RETRY_AFTER: Duration = Duration::from_secs(30);
 struct ProjectServers {
     project: ProjectEntry,
     servers: BTreeMap<String, ResolvedServer>,
+    /// The servers that ignored the first question, by name. They are not
+    /// asked again while `connect` runs and the project stays where it is,
+    /// unless they cannot be connected the older way.
+    silent: SyncMutex<HashSet<String>>,
+}
+
+impl ProjectServers {
+    fn silent(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.silent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn handshake(&self, server: &str) -> Handshake {
+        if self.silent().contains(server) {
+            Handshake::Older
+        } else {
+            Handshake::Ask
+        }
+    }
+
+    fn remember(&self, server: &str, handshake: Handshake) {
+        match handshake {
+            Handshake::Older => self.silent().insert(server.to_owned()),
+            Handshake::Ask => self.silent().remove(server),
+        };
+    }
 }
 
 type ServerKey = (String, String);
@@ -125,6 +152,7 @@ fn project_servers(user: &McpUserConfig, project: &ProjectEntry) -> (ProjectServ
         ProjectServers {
             project: project.clone(),
             servers,
+            silent: SyncMutex::default(),
         },
         warnings,
     )
@@ -273,7 +301,7 @@ impl McpManager {
         // can be told while others are late.
         let messages = join_all(pending.into_iter().map(|(entry, name, server)| async move {
             let result = self
-                .list_tools(&entry.project, name, server)
+                .list_tools(entry, name, server)
                 .await
                 .map_err(|error| error_text::shown(&error, name, server));
             self.learn(entry, name, result)
@@ -397,15 +425,10 @@ impl McpManager {
         arguments: Value,
     ) -> Result<Value> {
         let projects = self.projects();
-        let (project, server) = projects
+        let (entry, server) = projects
             .iter()
             .find(|entry| entry.project.id == project_id)
-            .and_then(|entry| {
-                entry
-                    .servers
-                    .get(server_name)
-                    .map(|server| (&entry.project, server))
-            })
+            .and_then(|entry| entry.servers.get(server_name).map(|server| (entry, server)))
             .ok_or_else(|| {
                 anyhow!("MCP server `{server_name}` is not configured for this project")
             })?;
@@ -420,7 +443,7 @@ impl McpManager {
 
         let shown = |error| error_text::shown(&error, server_name, server);
         let client = self
-            .client_for(project, root, server_name, server)
+            .client_for(entry, root, server_name, server)
             .await
             .map_err(shown)?;
         self.sessions.calling(&client);
@@ -469,16 +492,16 @@ impl McpManager {
 
     async fn list_tools(
         &self,
-        project: &ProjectEntry,
+        entry: &ProjectServers,
         server_name: &str,
         server: &ResolvedServer,
     ) -> Result<Vec<McpToolDescriptor>> {
         #[cfg(test)]
         if let Some(stand_in) = &self.stand_in {
-            return stand_in(&project.id, server_name).await;
+            return stand_in(&entry.project.id, server_name).await;
         }
         let client = self
-            .client_for(project, &project.root, server_name, server)
+            .client_for(entry, &entry.project.root, server_name, server)
             .await?;
         let tools = match bounded(MCP_DISCOVERY_TIMEOUT, async {
             client.list_all_tools().await.map_err(anyhow::Error::from)
@@ -520,19 +543,24 @@ impl McpManager {
 
     async fn client_for(
         &self,
-        project: &ProjectEntry,
+        entry: &ProjectServers,
         root: &Path,
         server_name: &str,
         server: &ResolvedServer,
     ) -> Result<Arc<McpClient>> {
         let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let key = ClientKey {
-            project_id: project.id.clone(),
+            project_id: entry.project.id.clone(),
             server: server_name.to_owned(),
             root: server.config.command.is_some().then(|| root.clone()),
         };
         self.sessions
-            .get(key, || connect_server(server, &root))
+            .get(key, || async {
+                let handshake = entry.handshake(server_name);
+                let (client, next) = connect_server(server, &root, handshake).await;
+                entry.remember(server_name, next);
+                client
+            })
             .await
             .with_context(|| format!("Could not connect to MCP server `{server_name}`"))
     }
@@ -551,6 +579,8 @@ async fn bounded<T>(duration: Duration, future: impl Future<Output = Result<T>>)
 mod catalog_tests;
 #[cfg(all(test, unix))]
 mod restart_tests;
+#[cfg(all(test, unix))]
+mod silent_tests;
 
 #[cfg(test)]
 mod tests {
