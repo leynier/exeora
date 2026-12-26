@@ -463,7 +463,8 @@ exit 0
         .unwrap();
 
         // As an agent runs it: by name, through the path, shim first.
-        let output = std::process::Command::new(&shim)
+        let mut command = std::process::Command::new(&shim);
+        command
             .args(["repo", "view"])
             .env("PATH", &path)
             .env("HOME", home.path())
@@ -471,9 +472,21 @@ exit 0
             .env_remove("GH_TOKEN")
             .env_remove("GITHUB_TOKEN")
             .env_remove("EXEORA_REAL_GH")
-            .env_remove("EXEORA_MACHINE_TOKEN_FILE")
-            .output()
-            .unwrap();
+            .env_remove("EXEORA_MACHINE_TOKEN_FILE");
+        // A process that another test starts holds the files that are open
+        // just then for a moment, and one open for writing cannot be run.
+        let mut tries = 0;
+        let output = loop {
+            match command.output() {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 100 =>
+                {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                output => break output.unwrap(),
+            }
+        };
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
             "token=unset args=repo view\n"

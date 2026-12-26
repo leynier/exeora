@@ -4,7 +4,15 @@
 //! is written whole or not at all, and readable by its owner alone. Written
 //! whole means written beside the file and renamed over it, so a reader
 //! never finds half of one and a crash leaves the old one in place.
+//!
+//! A home or a `~/.config` can be behind a link. It is followed when nobody
+//! else can change where it leads (`links.rs`), and from then on the path
+//! without links is the one that is used.
 
+mod links;
+
+pub(crate) use links::refusal;
+use links::resolve;
 use std::{
     fs, io,
     io::{Read, Write},
@@ -14,43 +22,41 @@ use std::{
 /// Makes the directory and what leads to it, and closes it to everybody but
 /// its owner. One that exists is closed too, whoever made it.
 pub(crate) fn directory(path: &Path) -> io::Result<()> {
-    reject_symlink_components(path)?;
-    fs::create_dir_all(path)?;
-    reject_symlink_components(path)?;
-    restrict(path, 0o700)
+    restrict(&make_way(path)?, 0o700)
 }
 
-fn reject_symlink_components(path: &Path) -> io::Result<()> {
-    let mut current = PathBuf::new();
-    for component in path.components() {
-        current.push(component);
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "private directory cannot contain a symlink",
-                ));
-            }
-            Ok(metadata) if !metadata.is_dir() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotADirectory,
-                    "private directory path contains a non-directory",
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
+/// Makes the directory a private file goes in and leaves one that exists as
+/// it is. Answers with where it is, without links.
+pub(crate) fn make_way(path: &Path) -> io::Result<PathBuf> {
+    make_way_with(path, |place| fs::create_dir_all(place))
+}
+
+fn make_way_with(path: &Path, make: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<PathBuf> {
+    let place = resolve(path)?;
+    make(&place)?;
+    // Whatever came into being meanwhile has to pass as well.
+    let made = resolve(path)?;
+    if made != place {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "private directory changed while it was being made",
+        ));
     }
-    Ok(())
+    Ok(made)
+}
+
+/// Where a private file is, without links on the way to it.
+fn place_of(path: &Path) -> io::Result<PathBuf> {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => Ok(resolve(parent)?.join(name)),
+        _ => Ok(path.to_owned()),
+    }
 }
 
 /// Replaces the file with `bytes`, with `mode` as its permissions from the
 /// moment it exists.
 pub(crate) fn write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        reject_symlink_components(parent)?;
-    }
+    let path = &place_of(path)?;
     let temporary = beside(path);
     let written = (|| {
         let mut file = create(&temporary, mode)?;
@@ -64,14 +70,11 @@ pub(crate) fn write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     moved
 }
 
-/// Removes a private file without allowing a symlinked parent to redirect the
-/// path outside its intended directory. Removing the final symlink itself is
+/// Removes a private file without allowing a parent that somebody else linked to
+/// redirect the path outside its intended directory. Removing the final symlink itself is
 /// safe and is left to the platform's unlink operation.
 pub(crate) fn remove(path: &Path) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        reject_symlink_components(parent)?;
-    }
-    fs::remove_file(path)
+    fs::remove_file(place_of(path)?)
 }
 
 /// Reads a private file without following a symlink or retaining an
@@ -79,9 +82,7 @@ pub(crate) fn remove(path: &Path) -> io::Result<()> {
 /// user-owned state, so refusing an old/shared file is safer than sending its
 /// contents as a bearer token.
 pub(crate) fn read(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-    if let Some(parent) = path.parent() {
-        reject_symlink_components(parent)?;
-    }
+    let path = &place_of(path)?;
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err(io::Error::new(
@@ -176,6 +177,8 @@ fn restrict(_path: &Path, _mode: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{directory, read, write};
+    #[cfg(unix)]
+    use super::{make_way_with, remove};
 
     #[test]
     fn replaces_a_file_whole_and_leaves_nothing_beside_it() {
@@ -235,15 +238,93 @@ mod tests {
         assert_eq!(mode(&folder.join("install.sh")), 0o700);
     }
 
+    /// A home on another disk, a `~/.config` kept with other dotfiles.
     #[cfg(unix)]
     #[test]
-    fn refuses_a_symlinked_private_directory() {
+    fn keeps_files_behind_the_links_of_their_owner() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
         let home = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let link = home.path().join("link");
-        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        let disk = tempfile::tempdir().unwrap();
+        let config = disk.path().join("dotfiles/config");
+        std::fs::create_dir_all(&config).unwrap();
+        symlink(&config, home.path().join(".config")).unwrap();
+        let folder = home.path().join(".config/exeora");
+        directory(&folder).unwrap();
+        let path = folder.join("state.json");
+        write(&path, b"{}", 0o600).unwrap();
+        assert_eq!(read(&path, 16).unwrap(), b"{}");
 
-        assert!(directory(&link.join("nested")).is_err());
-        assert!(!link.join("nested").exists());
+        // As closed as anywhere else, and the link is still there.
+        let real = config.join("exeora");
+        for (path, expected) in [(real.clone(), 0o700), (real.join("state.json"), 0o600)] {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, expected);
+        }
+        assert!(home.path().join(".config").is_symlink());
+
+        // The file itself has the same rules as before.
+        std::fs::set_permissions(
+            real.join("state.json"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(read(&path, 16).is_err());
+        remove(&path).unwrap();
+        assert!(!real.join("state.json").exists());
+        std::fs::write(home.path().join("elsewhere"), b"token").unwrap();
+        symlink(home.path().join("elsewhere"), real.join("state.json")).unwrap();
+        assert!(read(&path, 16).is_err());
+    }
+
+    /// The way is looked at again once the folder is there.
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_way_that_changes_while_the_folder_is_made() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let place = tempfile::tempdir().unwrap();
+        let root = place.path().canonicalize().unwrap();
+        let (one, two, link) = (root.join("one"), root.join("two"), root.join("link"));
+        std::fs::create_dir(&one).unwrap();
+        std::fs::create_dir(&two).unwrap();
+        symlink(&one, &link).unwrap();
+        let folder = link.join("exeora");
+        let make = |place: &std::path::Path| std::fs::create_dir_all(place);
+
+        assert_eq!(make_way_with(&folder, make).unwrap(), one.join("exeora"));
+        let moved = make_way_with(&folder, |place| {
+            make(place)?;
+            std::fs::remove_file(&link)?;
+            symlink(&two, &link)
+        });
+        assert!(moved.unwrap_err().to_string().contains("changed while"));
+        let opened = make_way_with(&folder, |place| {
+            make(place)?;
+            std::fs::set_permissions(&two, std::fs::Permissions::from_mode(0o757))
+        });
+        assert!(opened.unwrap_err().to_string().contains("can write in"));
+    }
+
+    /// Nothing is made on the other side of a link that leads nowhere.
+    #[cfg(unix)]
+    #[test]
+    fn makes_nothing_behind_a_link_to_a_folder_that_is_not_there() {
+        let home = tempfile::tempdir().unwrap();
+        let disk = tempfile::tempdir().unwrap();
+        let gone = disk.path().join("gone");
+        std::os::unix::fs::symlink(&gone, home.path().join(".config")).unwrap();
+        let folder = home.path().join(".config/exeora");
+        let path = folder.join("state.json");
+        for error in [
+            directory(&folder).unwrap_err(),
+            write(&path, b"{}", 0o600).unwrap_err(),
+            // Not the "no such file" that means "not signed in".
+            read(&path, 16).unwrap_err(),
+            remove(&path).unwrap_err(),
+        ] {
+            let message = error.to_string();
+            assert!(message.contains("which does not exist"), "{message}");
+            assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
+        }
+        assert!(!gone.exists());
     }
 }

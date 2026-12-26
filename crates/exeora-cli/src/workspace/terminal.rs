@@ -390,6 +390,45 @@ mod tests {
     use tempfile::tempdir;
     use tokio::sync::mpsc;
 
+    /// Prints `PRINTED` and leaves, in the shell a terminal opens. What is
+    /// typed is echoed as well, so the two are not the same text.
+    #[cfg(not(windows))]
+    const PRINT_AND_LEAVE: &[u8] = b"printf 'EXEORA_%s\\n' done; exit\n";
+    #[cfg(not(windows))]
+    const PRINTED: &str = "EXEORA_done";
+    #[cfg(windows)]
+    const PRINT_AND_LEAVE: &[u8] = b"echo EXEORA_%OS%\r\nexit\r\n";
+    #[cfg(windows)]
+    const PRINTED: &str = "EXEORA_Windows_NT";
+
+    /// Everything the terminal prints until it ends.
+    async fn output_until_exit(
+        registry: &TerminalRegistry,
+        session: &str,
+        incoming: &mut mpsc::Receiver<serde_json::Value>,
+    ) -> String {
+        let mut output = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while let Some(message) = incoming.recv().await {
+                if message["type"] == "terminal.output" {
+                    let chunk = STANDARD.decode(message["data"].as_str().unwrap()).unwrap();
+                    // Windows asks where the cursor is and waits for the
+                    // answer, which a real terminal gives.
+                    if String::from_utf8_lossy(&chunk).contains("\u{1b}[6n") {
+                        registry.input(session, b"\x1b[1;1R").await.unwrap();
+                    }
+                    output.extend(chunk);
+                }
+                if message["type"] == "terminal.exit" {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        String::from_utf8_lossy(&output).into_owned()
+    }
+
     #[tokio::test]
     async fn opens_an_interactive_pty_at_the_project_root() {
         let directory = tempdir().unwrap();
@@ -408,25 +447,11 @@ mod tests {
         assert_eq!(incoming.recv().await.unwrap()["type"], "terminal.opened");
 
         registry
-            .input("session_test", b"printf 'EXEORA_PTY_OK\\n'; exit\n")
+            .input("session_test", PRINT_AND_LEAVE)
             .await
             .unwrap();
-        let mut output = Vec::new();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while let Some(message) = incoming.recv().await {
-                if message["type"] == "terminal.output" {
-                    let chunk = message["data"].as_str().unwrap();
-                    output.extend(STANDARD.decode(chunk).unwrap());
-                }
-                if message["type"] == "terminal.exit" {
-                    break;
-                }
-            }
-        })
-        .await
-        .unwrap();
-
-        assert!(String::from_utf8_lossy(&output).contains("EXEORA_PTY_OK"));
+        let output = output_until_exit(&registry, "session_test", &mut incoming).await;
+        assert!(output.contains(PRINTED), "{output:?}");
         registry.kill_all().await;
     }
 
@@ -444,8 +469,10 @@ mod tests {
             .open("second".to_owned(), second.path(), 80, 24, outgoing)
             .await
             .unwrap();
-        assert_eq!(incoming.recv().await.unwrap()["type"], "terminal.opened");
-        assert_eq!(incoming.recv().await.unwrap()["type"], "terminal.opened");
+        // The first may print before the second is open.
+        for _ in 0..2 {
+            while incoming.recv().await.unwrap()["type"] != "terminal.opened" {}
+        }
 
         registry.kill_root(first.path()).await;
         assert!(registry.input("first", b"pwd\n").await.is_err());
@@ -485,24 +512,9 @@ mod tests {
             .open("tail".to_owned(), directory.path(), 80, 24, outgoing)
             .await
             .unwrap();
-        registry
-            .input("tail", b"printf 'EXEORA_TAIL_%s\\n' done; exit\n")
-            .await
-            .unwrap();
-        let mut output = Vec::new();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while let Some(message) = incoming.recv().await {
-                if message["type"] == "terminal.output" {
-                    output.extend(STANDARD.decode(message["data"].as_str().unwrap()).unwrap());
-                }
-                if message["type"] == "terminal.exit" {
-                    break;
-                }
-            }
-        })
-        .await
-        .unwrap();
-        assert!(String::from_utf8_lossy(&output).contains("EXEORA_TAIL_done"));
+        registry.input("tail", PRINT_AND_LEAVE).await.unwrap();
+        let output = output_until_exit(&registry, "tail", &mut incoming).await;
+        assert!(output.contains(PRINTED), "{output:?}");
     }
 
     #[tokio::test]
