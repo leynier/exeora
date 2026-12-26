@@ -1486,7 +1486,10 @@ async fn chatgpt_action(
     service
         .handle(action)
         .await
-        .map_err(|_| anyhow!("The ChatGPT command failed."))
+        .map_err(|error| match crate::private::refusal(&error) {
+            Some(reason) => anyhow!(reason),
+            None => anyhow!("The ChatGPT command failed."),
+        })
 }
 
 fn chatgpt_authorize_url(value: &Value, strip_hint: bool) -> Result<(String, Option<u16>)> {

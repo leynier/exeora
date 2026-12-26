@@ -370,7 +370,12 @@ mod tests {
         assert_eq!(
             resume,
             Script::Repository {
-                path: checkout.path().join(".exeora/cloud_resume.sh"),
+                // Without links: the temporary folder of macOS is behind one.
+                path: checkout
+                    .path()
+                    .canonicalize()
+                    .unwrap()
+                    .join(".exeora/cloud_resume.sh"),
                 sha256: sha256(b"echo file resume"),
             }
         );
