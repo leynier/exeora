@@ -33,7 +33,8 @@ let saidMissing = false;
 
 /** What was sent to a socket and has not left yet. */
 function queuedBytes(socket: WebSocket): number {
-  // Newer than the generated types, and absent from older runtimes.
+  // Newer than the generated types, and absent from older runtimes. It counts
+  // from 0 again after the relay slept.
   const { bufferedAmount } = socket as WebSocket & { bufferedAmount?: number };
   if (bufferedAmount === undefined && !saidMissing) {
     saidMissing = true;
