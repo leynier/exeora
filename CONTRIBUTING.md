@@ -143,7 +143,7 @@ Releases are deliberately not tied to `main`: the gateway deploys after CI on ev
 
 ## Deploying the gateway
 
-`.github/workflows/deploy.yml` runs for pushes to `main` and for a manual dispatch from `main`. Both paths first call the reusable `ci.yml` workflow on the exact commit selected for deployment; D1 migrations and the production Worker deployment run only after every CI job passes. The production environment remains the boundary for deployment credentials and any configured approval.
+`.github/workflows/deploy.yml` runs for pushes to `main` and for a manual dispatch from `main`. Both paths first call the reusable `ci.yml` workflow on the exact commit selected for deployment; D1 migrations and the production Worker deployment run only after every CI job passes. The CLI's tests on macOS and Windows are not among them: they run on pull requests and before a CLI release, since the gateway ships no CLI. The production environment remains the boundary for deployment credentials and any configured approval.
 
 After the release artifacts are verified, set `LATEST_CLI_VERSION` in `apps/gateway/wrangler.jsonc` to the published version and let the gateway deploy. It tells that version to every executor in the `hello.ack`, and `connect` prints a line when a newer one exists. It is told rather than looked up so connecting never depends on an external release service being reachable.
 

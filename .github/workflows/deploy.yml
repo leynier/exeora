@@ -24,6 +24,9 @@ permissions:
 jobs:
   check:
     uses: ./.github/workflows/ci.yml
+    with:
+      # The CLI is released on its own, and its workflow runs them.
+      cli-platforms: false
 
   deploy:
     needs: check

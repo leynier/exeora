@@ -1273,6 +1273,9 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn activation_waits_for_record_lock_without_blocking_current_thread() {
+        // Nobody waits this long unless the runtime is blocked: it is only
+        // reached when the test fails, also on a slow machine.
+        const PATIENCE: Duration = Duration::from_secs(5);
         let mock = OAuthMock::start().await;
         let dir = tempdir().unwrap();
         let service = ChatgptService::new_test(&dir.path().join("config.json"), &mock.base);
@@ -1302,7 +1305,7 @@ mod tests {
         let release = Arc::new(AtomicBool::new(false));
         let holder_release = release.clone();
         let holder = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_millis(400);
+            let deadline = Instant::now() + 2 * PATIENCE;
             while !holder_release.load(Ordering::Acquire) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -1320,7 +1323,7 @@ mod tests {
         .await;
         assert_eq!(response.status(), reqwest::StatusCode::OK);
 
-        for _ in 0..100 {
+        for _ in 0..2_000 {
             if mock.requests.lock().unwrap().len() == 1 {
                 break;
             }
@@ -1335,13 +1338,13 @@ mod tests {
         });
         tokio::task::yield_now().await;
 
-        let heartbeat_at = tokio::time::timeout(Duration::from_millis(200), heartbeat_rx).await;
+        let heartbeat_at = tokio::time::timeout(PATIENCE, heartbeat_rx).await;
         release.store(true, Ordering::Release);
         holder.join().unwrap();
         let heartbeat_at = heartbeat_at
             .expect("callback lock wait blocked the current-thread runtime")
             .expect("heartbeat task was cancelled");
-        assert!(heartbeat_at.duration_since(started) < Duration::from_millis(200));
+        assert!(heartbeat_at.duration_since(started) < PATIENCE);
 
         wait_for_pending_to_clear(&service).await;
         assert_eq!(
