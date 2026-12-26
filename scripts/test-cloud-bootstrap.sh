@@ -109,8 +109,15 @@ bootstrap() {
   } | HOME="$home" PATH="$fake_bin:$PATH" bash -s
 }
 
+# What the service prints goes through a file. run.sh ends its refresher and
+# not the `sleep 120` under it, and a caller that captures the output would
+# wait for that sleep to let go of the pipe.
 run_service() {
-  HOME="$1" PATH="$fake_bin:$PATH" bash "$1/.exeora/run.sh"
+  local output status=0
+  output="$(mktemp "$root/service.XXXXXX")"
+  HOME="$1" PATH="$fake_bin:$PATH" bash "$1/.exeora/run.sh" > "$output" 2>&1 || status=$?
+  cat "$output"
+  return "$status"
 }
 
 # A new branch, created from the default branch.
