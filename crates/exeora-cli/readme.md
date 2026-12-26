@@ -36,6 +36,7 @@ linked against glibc 2.31, so it runs on Ubuntu 20.04 LTS and later.
 Upgrade an existing installation with `exeora upgrade`. It resolves the
 latest stable GitHub release, verifies the published SHA-256 checksum, and
 replaces the current executable in place on Linux, macOS, and Windows.
+On a Mac with CLI 0.21.0, run the installer again instead: that release cannot upgrade itself there.
 
 ## ChatGPT plan usage
 

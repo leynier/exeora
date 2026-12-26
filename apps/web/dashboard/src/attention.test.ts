@@ -147,6 +147,25 @@ describe("machines behind the current release", () => {
     expect(items[0]?.action).toContain("exeora upgrade");
   });
 
+  it("gives a Mac with 0.21.0 the installer, since that release cannot upgrade itself there", () => {
+    const action = (patch: Partial<Machine>) =>
+      attentionItems({
+        projects: [],
+        machines: [machine(patch)],
+        accountClients: [],
+        latestCliVersion: "0.22.0",
+      })[0]?.action;
+    const upgrade = "Run `exeora upgrade` on it, then `exeora connect` again.";
+
+    expect(action({ platform: "darwin", cliVersion: "0.21.0" })).toBe(
+      "Run `curl -fsSL https://exeora.dev/macos/install.sh | sh` on it, then `exeora connect` again.",
+    );
+    expect(action({ platform: "darwin", cliVersion: "0.20.0" })).toBe(upgrade);
+    expect(action({ platform: "linux", cliVersion: "0.21.0" })).toBe(upgrade);
+    expect(action({ platform: "win32", cliVersion: "0.21.0" })).toBe(upgrade);
+    expect(action({ platform: "darwin", cliVersion: "0.22.0" })).toBeUndefined();
+  });
+
   it("compares releases by their numbers, and says nothing of what it cannot read", () => {
     expect(olderThan("0.9.0", "0.10.0")).toBe(true);
     expect(olderThan("0.18.0", "0.18.0")).toBe(false);

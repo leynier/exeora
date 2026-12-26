@@ -344,12 +344,36 @@ import Doc from "../../layouts/Doc.astro";
       <code>exeora connect --reset</code>.
     </li>
     <li>
-      <strong>The protocol version is out of range.</strong> Run <code>exeora upgrade</code>. It
-      replaces the installed binary with the newest release. Adding to the protocol does not
+      <strong>The protocol version is out of range.</strong> Run <code>exeora upgrade</code>, or{" "}
+      <a href="#upgrade-not-staged">the installer on a Mac with 0.21.0</a>. It replaces the
+      installed binary with the newest release. Adding to the protocol does not
       normally break an installed CLI, so this is rare; when it happens the message names both
       versions.
     </li>
   </ul>
+
+  <h2 id="upgrade-not-staged">"Could not stage the new Exeora executable"</h2>
+
+  <p>
+    CLI 0.21.0 cannot upgrade itself when the temporary folder is behind a symbolic link, which is
+    how every Mac is set up. Nothing was changed: the installed version still works. Run the
+    installer instead:
+  </p>
+
+  <pre>curl -fsSL https://exeora.dev/macos/install.sh | sh</pre>
+
+  <p>
+    On Linux, use the line for Linux. The installer replaces only the program, in{" "}
+    <code>~/.local/bin</code>, and keeps your sign-in, projects and workspaces. If you installed
+    Exeora in another directory, set <code>EXEORA_INSTALL_DIR</code> to it on the{" "}
+    <code>sh</code> side of the pipe, or you will have two copies. If you installed it with Cargo, run{" "}
+    <code>cargo install --locked exeora-cli</code>.
+  </p>
+
+  <p>
+    Then check <code>exeora --version</code> and restart <code>exeora connect</code>, which keeps
+    the old version until then. Releases after 0.21.0 upgrade themselves again.
+  </p>
 
   <h2>A change is refused with "not approved"</h2>
 
