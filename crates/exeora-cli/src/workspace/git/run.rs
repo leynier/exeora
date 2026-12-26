@@ -67,6 +67,53 @@ impl GitWorkspace {
         run_git_up_to(limit, root, args, None, &[], GIT_TIMEOUT, cancel).await
     }
 
+    /// Hands what a command that only reads prints to `enough`, and stops the
+    /// command as soon as it answers true. False when the command failed.
+    pub(super) async fn run_until(
+        &self,
+        root: &Path,
+        args: &[&str],
+        cancel: &CancellationToken,
+        mut enough: impl FnMut(&[u8]) -> bool,
+    ) -> Result<bool, ExeoraError> {
+        // Whole blocks, not a write for each commit.
+        let mut child = spawn_git(root, args, false, &[("GIT_FLUSH", "0")])?;
+        let stdout = child.stdout().take();
+        let mut stderr = tokio::spawn(read_bounded(child.stderr().take(), 0));
+        let mut exited = false;
+        let read = async {
+            let mut stdout = stdout.ok_or(std::io::ErrorKind::BrokenPipe)?;
+            let mut buffer = [0_u8; 8192];
+            loop {
+                match stdout.read(&mut buffer).await? {
+                    0 => {
+                        let status = child.wait().await?;
+                        exited = true;
+                        return Ok::<_, std::io::Error>(status.success());
+                    }
+                    count if enough(&buffer[..count]) => return Ok(true),
+                    _ => {}
+                }
+            }
+        };
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                Err(ExeoraError::new(ErrorCode::Cancelled, "Workspace operation cancelled."))
+            }
+            read = tokio::time::timeout(GIT_TIMEOUT, read) => match read {
+                Ok(Ok(success)) => Ok(success),
+                Ok(Err(error)) => Err(ExeoraError::tool(format!("Git failed: {error}"))),
+                Err(_) => Err(ExeoraError::new(ErrorCode::ToolTimeout, "Git operation timed out.")),
+            },
+        };
+        if !exited {
+            stop_git(child.as_mut()).await;
+        }
+        abort_readers(std::slice::from_mut(&mut stderr));
+        result
+    }
+
     /// Stdout of a command that must succeed, as text.
     pub(super) async fn text(
         &self,
@@ -145,15 +192,13 @@ pub(crate) async fn run_git<S: AsRef<std::ffi::OsStr>>(
     run_git_up_to(MAX_GIT_OUTPUT, cwd, args, stdin, env, timeout, cancel).await
 }
 
-async fn run_git_up_to<S: AsRef<std::ffi::OsStr>>(
-    limit: usize,
+/// Git started in a process group of its own, its output piped.
+fn spawn_git<S: AsRef<OsStr>>(
     cwd: &Path,
     args: &[S],
-    stdin: Option<&[u8]>,
+    stdin: bool,
     env: &[(&str, &str)],
-    timeout: Duration,
-    cancel: &CancellationToken,
-) -> Result<GitOutput, ExeoraError> {
+) -> Result<Box<dyn ChildWrapper>, ExeoraError> {
     let mut wrapped = CommandWrap::with_new(OsStr::new("git"), |command| {
         crate::cgroup::drop_oom_exemption(command);
         command
@@ -163,11 +208,7 @@ async fn run_git_up_to<S: AsRef<std::ffi::OsStr>>(
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("LC_ALL", "C")
             .envs(env.iter().copied())
-            .stdin(if stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
+            .stdin(if stdin { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
     });
@@ -176,9 +217,21 @@ async fn run_git_up_to<S: AsRef<std::ffi::OsStr>>(
     #[cfg(windows)]
     wrapped.wrap(JobObject);
     wrapped.wrap(KillOnDrop);
-    let mut child = wrapped
+    wrapped
         .spawn()
-        .map_err(|error| ExeoraError::tool(format!("Could not start Git: {error}")))?;
+        .map_err(|error| ExeoraError::tool(format!("Could not start Git: {error}")))
+}
+
+async fn run_git_up_to<S: AsRef<std::ffi::OsStr>>(
+    limit: usize,
+    cwd: &Path,
+    args: &[S],
+    stdin: Option<&[u8]>,
+    env: &[(&str, &str)],
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<GitOutput, ExeoraError> {
+    let mut child = spawn_git(cwd, args, stdin.is_some(), env)?;
     let stdout = child.stdout().take();
     let stderr = child.stderr().take();
     let mut readers = vec![

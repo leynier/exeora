@@ -1,17 +1,39 @@
 //! History: a page of commits, and one commit in full.
 
+mod walk;
+
 use super::{
     GitWorkspace,
-    run::{ensure_success, invalid, required_string, validate_oid},
+    run::{MAX_GIT_OUTPUT, invalid, required_string, validate_oid},
 };
 use crate::error::ExeoraError;
 use serde_json::{Value, json};
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
+use walk::Walk;
 
 /// Fields separated by a unit separator, commits by a record separator:
 /// neither can appear in a hash, a name or a subject line.
 const LOG_FORMAT: &str = "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%cI%x1f%s%x1f%D%x1e";
+
+/// What a history is read from: HEAD, and its upstream when it has one.
+struct Tips {
+    head: String,
+    /// Its name and its commit.
+    upstream: Option<(String, String)>,
+    commit_graph: bool,
+}
+
+impl Tips {
+    fn oids(&self) -> impl Iterator<Item = &str> {
+        let upstream = self.upstream.iter().map(|(_, oid)| oid.as_str());
+        std::iter::once(self.head.as_str()).chain(upstream)
+    }
+}
+
+fn is_full_oid(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
 
 impl GitWorkspace {
     /// A page of the history of HEAD and its upstream, newest first. The
@@ -34,40 +56,19 @@ impl GitWorkspace {
                 .parse()
                 .map_err(|_| invalid("The log cursor is not one this CLI issued."))?,
         };
-        let Some(head) = self.resolve(root, "HEAD", cancel).await? else {
+        let Some(tips) = self.tips(root, cancel).await? else {
             return Ok(json!({
                 "kind": "log", "commits": [], "nextCursor": Value::Null,
                 "head": Value::Null, "upstream": Value::Null,
             }));
         };
-        let upstream = self
-            .run(
-                root,
-                &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-                None,
-                cancel,
-            )
-            .await?;
-        let upstream = upstream
-            .success
-            .then(|| String::from_utf8_lossy(&upstream.stdout).trim().to_owned())
-            .filter(|name| !name.is_empty());
-        let skip_arg = format!("--skip={skip}");
-        let count_arg = format!("--max-count={}", limit + 1);
-        let mut args = vec![
-            "log",
-            "--date-order",
-            skip_arg.as_str(),
-            count_arg.as_str(),
-            LOG_FORMAT,
-            "HEAD",
-        ];
-        if let Some(upstream) = &upstream {
-            args.push(upstream.as_str());
-        }
-        let output = self.run(root, &args, None, cancel).await?;
-        ensure_success(&output)?;
-        let text = String::from_utf8_lossy(&output.stdout);
+        let text = match self
+            .start_of_log(root, &tips, skip, limit + 1, cancel)
+            .await?
+        {
+            Some(text) => text,
+            None => self.whole_log(root, &tips, skip, limit + 1, cancel).await?,
+        };
         let mut commits = text
             .split('\u{1e}')
             .map(str::trim)
@@ -80,9 +81,101 @@ impl GitWorkspace {
             "kind": "log",
             "commits": commits,
             "nextCursor": next_cursor,
-            "head": head,
-            "upstream": upstream,
+            "head": tips.head,
+            "upstream": tips.upstream.map(|(name, _)| name),
         }))
+    }
+
+    /// Where the history starts, or nothing before the first commit.
+    async fn tips(
+        &self,
+        root: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Tips>, ExeoraError> {
+        // Git prints as it goes and stops at an upstream that is not there,
+        // so HEAD is read whether the command succeeds or not.
+        let args = [
+            "rev-parse",
+            "HEAD",
+            "--git-path",
+            "objects/info/commit-graph",
+            "--git-path",
+            "objects/info/commit-graphs",
+            "@{u}",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{u}",
+        ];
+        let output = self.run(root, &args, None, cancel).await?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let lines = text.lines().collect::<Vec<_>>();
+        let Some(head) = lines.first().filter(|line| is_full_oid(line)) else {
+            return Ok(None);
+        };
+        let upstream = match lines.as_slice() {
+            [_, .., oid, name] if output.success && is_full_oid(oid) => {
+                Some(((*name).to_owned(), (*oid).to_owned()))
+            }
+            _ => None,
+        };
+        Ok(Some(Tips {
+            head: (*head).to_owned(),
+            upstream,
+            commit_graph: lines.iter().skip(1).take(2).any(|p| root.join(p).exists()),
+        }))
+    }
+
+    /// The page as `whole_log` gives it, without walking all of history, or
+    /// nothing when that cannot be proven to be the same.
+    async fn start_of_log(
+        &self,
+        root: &Path,
+        tips: &Tips,
+        skip: usize,
+        count: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Option<String>, ExeoraError> {
+        let needed = skip.saturating_add(count);
+        // With a commit-graph git itself stops early.
+        if tips.commit_graph || needed > walk::MAX_NEEDED {
+            return Ok(None);
+        }
+        let count_arg = format!("--max-count={}", needed + walk::LOOKAHEAD);
+        let format = LOG_FORMAT.replacen('=', "=%ct%x1f", 1);
+        let mut args = vec!["log", count_arg.as_str(), format.as_str()];
+        args.extend(tips.oids());
+        args.push("--");
+        let mut walk = Walk::new(tips.oids(), needed);
+        let success = self
+            .run_until(root, &args, cancel, |bytes| walk.read(bytes))
+            .await?;
+        Ok(walk
+            .finish(success)
+            .map(|order| order[skip.min(order.len())..].concat())
+            // The output of git is cut there, counting a line end for each.
+            .filter(|page| page.len() + count < MAX_GIT_OUTPUT))
+    }
+
+    async fn whole_log(
+        &self,
+        root: &Path,
+        tips: &Tips,
+        skip: usize,
+        count: usize,
+        cancel: &CancellationToken,
+    ) -> Result<String, ExeoraError> {
+        let skip_arg = format!("--skip={skip}");
+        let count_arg = format!("--max-count={count}");
+        let mut args = vec![
+            "log",
+            "--date-order",
+            skip_arg.as_str(),
+            count_arg.as_str(),
+            LOG_FORMAT,
+        ];
+        args.extend(tips.oids());
+        args.push("--");
+        self.text(root, &args, cancel).await
     }
 
     /// One commit: its whole message and the files it changed.
@@ -144,22 +237,4 @@ fn parse_commit(record: &str) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::parse_commit;
-
-    #[test]
-    fn reads_a_log_record_and_its_decorations() {
-        let commit = parse_commit(
-            "abc\u{1f}ab\u{1f}p1 p2\u{1f}Ann\u{1f}ann@example.test\u{1f}2026-01-01T00:00:00+00:00\u{1f}2026-01-02T00:00:00+00:00\u{1f}Merge it\u{1f}HEAD -> main, origin/main, tag: v1",
-        );
-        assert_eq!(commit["parents"], serde_json::json!(["p1", "p2"]));
-        assert_eq!(
-            commit["refs"],
-            serde_json::json!(["main", "origin/main", "tag: v1"])
-        );
-        assert_eq!(commit["subject"], "Merge it");
-        let bare = parse_commit("abc\u{1f}ab\u{1f}\u{1f}A\u{1f}a\u{1f}t\u{1f}t\u{1f}s\u{1f}");
-        assert_eq!(bare["parents"], serde_json::json!([]));
-        assert_eq!(bare["refs"], serde_json::json!([]));
-    }
-}
+mod tests;
