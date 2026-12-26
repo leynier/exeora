@@ -72,6 +72,13 @@ const SUSPECT_ATTEMPTS = 5;
  */
 const SWEEP_MS = 2 * 60_000;
 const SWEEP_BATCHES = 1_000;
+/** Refusals after which a sweep stops: one after another, and in all. */
+const REFUSALS_IN_A_ROW = 3;
+const REFUSALS = 20;
+/** Long enough that the sweep which refused a batch does not meet it again. */
+const SHARED_RETRY_MS = SWEEP_MS;
+/** How far a careful batch looks for the rows that were tried least. */
+const CAREFUL_WINDOW = 200;
 /** Acknowledged rows removed per statement, and statements per sweep. */
 const PURGE_BATCH = 1_000;
 const PURGE_BATCHES = 100;
@@ -187,6 +194,26 @@ const DUE_LONGEST = `rowid IN (
         LIMIT ?4
      )`;
 
+/**
+ * The `?4` least tried of the rows due for longest. A row that is refused for
+ * ever is tried more than any other, so a good one is not hidden behind it.
+ * After an outage all were tried alike, and refused ones may be next to each
+ * other: chance then finds a good one sooner than any order.
+ */
+const LEAST_TRIED = `rowid IN (
+       SELECT id_of_row FROM (
+         SELECT rowid AS id_of_row, attempts FROM audit_outbox
+          WHERE ${DELIVERABLE}
+          ORDER BY next_attempt_at, rowid
+          LIMIT ${CAREFUL_WINDOW}
+       )
+        ORDER BY attempts, random()
+        LIMIT ?4
+     )`;
+
+/** The stream did not take a batch, as opposed to D1 failing around it. */
+class Refusal extends Error {}
+
 interface Claim {
   schemaVersion: 1 | 2;
   token: string;
@@ -202,27 +229,41 @@ export async function flushAuditOutbox(env: AuditEnv): Promise<number> {
  * Delivers the backlog, one batch after another, until none is due or the
  * budget of the sweep is spent.
  *
- * The first refusal ends it by throwing: the stream is down, or is again. The
- * stream does not say when it is one row it refuses, and rows refused together
- * come back together. So when a sweep starts on rows refused often, its batches
- * start at one row and double. Every round then at least halves the company of
- * a bad row, until it is alone and holds up nobody.
+ * The stream does not say whether it is down or refuses one row, and rows
+ * refused together come back together. So a sweep that starts on rows refused
+ * often sends one row and doubles from there, and a row refused alone does not
+ * end it: the next one tells. If that is taken, the stream is up and only the
+ * refused row waits. After a few refusals in a row, or when the first batch is
+ * refused whole, the stream counts as down and the sweep throws.
  */
 async function drainAuditOutbox(env: AuditEnv): Promise<number> {
   const deadline = Date.now() + SWEEP_MS;
   let delivered = 0;
+  let refusals = 0;
+  let inARow = 0;
   let size = DELIVERY_BATCH;
 
   for (let batch = 0; batch < SWEEP_BATCHES && Date.now() < deadline; batch += 1) {
-    let next = await claim(env, DUE_LONGEST, size);
+    let next = await claim(env, size < DELIVERY_BATCH ? LEAST_TRIED : DUE_LONGEST, size);
     // `attempts` already counts this claim.
     if (batch === 0 && next.rows.some((row) => row.attempts > SUSPECT_ATTEMPTS)) {
-      next = await keepFirst(env, next);
+      next = await keepLeastTried(env, next);
       size = 1;
     }
-    delivered += await deliver(env, next);
-    if (next.rows.length < size) break;
-    size = Math.min(DELIVERY_BATCH, size * 2);
+    if (next.rows.length === 0) break;
+    try {
+      delivered += await deliver(env, next, delivered > 0);
+      inARow = 0;
+      if (next.rows.length < size) break;
+      size = Math.min(DELIVERY_BATCH, size * 2);
+    } catch (error) {
+      refusals += 1;
+      inARow += 1;
+      const down = inARow >= REFUSALS_IN_A_ROW || (delivered === 0 && next.rows.length > 1);
+      if (!(error instanceof Refusal) || down || refusals >= REFUSALS) throw error;
+      console.error("audit outbox batch refused", next.rows.length, error);
+      size = 1;
+    }
   }
   return delivered;
 }
@@ -248,10 +289,11 @@ async function claim(env: AuditEnv, which: string, selector: string | number): P
 }
 
 /** Hands back all but one row of a claim, as if they had not been claimed. */
-async function keepFirst(env: AuditEnv, claimed: Claim): Promise<Claim> {
-  const rest = { ...claimed, rows: claimed.rows.slice(1) };
+async function keepLeastTried(env: AuditEnv, claimed: Claim): Promise<Claim> {
+  const rows = claimed.rows.toSorted((a, b) => a.attempts - b.attempts);
+  const rest = { ...claimed, rows: rows.slice(1) };
   if (rest.rows.length > 0) await settle(env, rest, "attempts = attempts - 1");
-  return { ...claimed, rows: claimed.rows.slice(0, 1) };
+  return { ...claimed, rows: rows.slice(0, 1) };
 }
 
 /**
@@ -278,14 +320,21 @@ async function settle(
  * Pipeline delivery is at-least-once: a crash after `send` but before the D1
  * acknowledgement can retry the same stable id, and warehouse reads
  * deduplicate that id.
+ *
+ * A refused batch waits as long as its most tried row asks for. When the stream
+ * is known to be `up`, though, only some row in it is to blame, and the others
+ * are due again for the next sweep.
  */
-async function deliver(env: AuditEnv, claimed: Claim): Promise<number> {
+async function deliver(env: AuditEnv, claimed: Claim, up = false): Promise<number> {
   if (claimed.rows.length === 0) return 0;
 
   const events = claimed.rows.map((row) => eventFromOutbox(row, claimed.schemaVersion));
+  const stream = env.AUDIT_STREAM;
   try {
-    if (!env.AUDIT_STREAM) throw new Error("AUDIT_STREAM is not configured");
-    await env.AUDIT_STREAM.send(events);
+    if (!stream) throw new Error("AUDIT_STREAM is not configured");
+    await stream.send(events).catch((error) => {
+      throw new Refusal(describe(error), { cause: error });
+    });
     for (const event of events) observePipeline(event.id, "accepted");
 
     await settle(env, claimed, "accepted_at = ?, last_error = NULL", Date.now());
@@ -293,7 +342,8 @@ async function deliver(env: AuditEnv, claimed: Claim): Promise<number> {
   } catch (error) {
     for (const event of events) observePipeline(event.id, "failed");
     const attempts = Math.max(...claimed.rows.map((row) => row.attempts));
-    const retryAt = Date.now() + retryDelay(attempts);
+    const shared = up && error instanceof Refusal && events.length > 1;
+    const retryAt = Date.now() + (shared ? SHARED_RETRY_MS : retryDelay(attempts));
     await settle(env, claimed, "next_attempt_at = ?, last_error = ?", retryAt, describe(error));
     throw error;
   }
@@ -315,9 +365,12 @@ export async function reconcileAuditOutbox(env: AuditEnv): Promise<number> {
     .bind(now, now - STALE_STARTED_MS)
     .run();
 
-  const delivered = await drainAuditOutbox(env);
-  await purgeAccepted(env, now - ACCEPTED_GRACE_MS);
-  return delivered;
+  try {
+    return await drainAuditOutbox(env);
+  } finally {
+    // Also when it stopped early, or rows refused for ever would keep the rest.
+    await purgeAccepted(env, now - ACCEPTED_GRACE_MS);
+  }
 }
 
 /** In pieces: a drained backlog also reaches the end of its grace all at once. */
