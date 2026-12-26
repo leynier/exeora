@@ -2,6 +2,7 @@ import type { AccountClient, Project } from "./api.js";
 import type { Machine } from "./api-projects.js";
 import { troubledHooks } from "./cloudHooks.js";
 import { clientLabel } from "./format.js";
+import { updateCommand } from "./install.js";
 import { instanceLabel, instancesOf, isOlderCli } from "./projectModel.js";
 import { livesNowhere } from "./survival.js";
 
@@ -46,7 +47,7 @@ export function attentionItems(input: {
       items.push({
         key: `cli:${machine.deviceId}`,
         title: `${machine.name} runs Exeora ${machine.cliVersion}, and ${input.latestCliVersion} is out.`,
-        action: "Run `exeora upgrade` on it, then `exeora connect` again.",
+        action: `Run \`${updateCommand(machine)}\` on it, then \`exeora connect\` again.`,
         to: "/machines",
         linkLabel: "Open Machines",
       });

@@ -197,6 +197,8 @@ and puts `exeora` on your PATH. The Linux binary needs glibc 2.31 or newer (Ubun
 exeora upgrade
 ```
 
+On a Mac with CLI 0.21.0, run the installer again instead: that release cannot upgrade itself there.
+
 Then add the printed URL to your client, for example:
 
 ```bash

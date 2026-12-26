@@ -1,4 +1,5 @@
 import { type ReactNode, useState } from "react";
+import { INSTALL_COMMANDS } from "../install.js";
 import { useGitHub, useMe } from "../queries.js";
 import { AddProjectDialog } from "./AddProjectDialog.js";
 import { CopyButton } from "./CopyButton.js";
@@ -16,9 +17,9 @@ import { ConnectGitHubButton } from "./GitHubConnect.js";
 const CONNECT = "exeora connect";
 const ADD_PROJECT = "exeora project add .";
 const INSTALL = [
-  { system: "Linux", command: "curl -fsSL https://exeora.dev/linux/install.sh | sh" },
-  { system: "macOS", command: "curl -fsSL https://exeora.dev/macos/install.sh | sh" },
-  { system: "Windows PowerShell", command: "irm https://exeora.dev/windows/install.ps1 | iex" },
+  { system: "Linux", command: INSTALL_COMMANDS.linux },
+  { system: "macOS", command: INSTALL_COMMANDS.macos },
+  { system: "Windows PowerShell", command: INSTALL_COMMANDS.windows },
 ];
 
 export function Onboarding() {
