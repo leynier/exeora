@@ -12,7 +12,7 @@ use axum::{
 use futures_util::future::join_all;
 use serde_json::json;
 use std::{
-    net::SocketAddr,
+    net::{SocketAddr, TcpListener},
     sync::atomic::{AtomicUsize, Ordering},
 };
 use tempfile::{TempDir, tempdir};
@@ -52,13 +52,27 @@ struct Http {
     odd_ping: Arc<SyncMutex<Option<Value>>>,
     /// Where it sends whoever asks for `/moved`.
     redirect: Option<(u16, String)>,
-    /// How many requests came for anything else than `/moved`.
+    /// How many requests came for anything else than `/moved`, from a client
+    /// whose `X-Key` begins like this. Others may come too: a client of a
+    /// server that is gone says goodbye to its port, whoever has it by then.
     reached: Arc<AtomicUsize>,
+    counts: String,
+    /// Whether it refuses a session by repeating what it was sent.
+    repeats: bool,
+    /// The sessions it knows.
+    sessions: Arc<SyncMutex<Vec<String>>>,
     /// The methods it was asked, in order.
     asked: Arc<SyncMutex<Vec<String>>>,
 }
 
 impl Http {
+    /// What a new server in place of this one knows. The port is never let go
+    /// of for that: a process that another test starts at that moment holds a
+    /// copy of the listener for a while, and then nobody can listen there.
+    fn restart(&self) {
+        self.sessions.lock().unwrap().clear();
+    }
+
     fn asked(&self) -> Vec<String> {
         std::mem::take(&mut *self.asked.lock().unwrap())
     }
@@ -92,7 +106,25 @@ impl Fixture {
         }
     }
 
+    /// One that uses an HTTP server, and has called it.
+    async fn of(url: &str, headers: BTreeMap<String, String>, http: Http) -> Self {
+        let mut fixture = Self::new(|_| McpServerConfig {
+            url: Some(url.to_owned()),
+            headers,
+            ..Default::default()
+        })
+        .await;
+        fixture.http = http;
+        fixture.call("echo").await.unwrap();
+        fixture.http.asked();
+        fixture
+    }
+
     async fn stdio() -> Self {
+        Self::stdio_with(BTreeMap::new()).await
+    }
+
+    async fn stdio_with(headers: BTreeMap<String, String>) -> Self {
         Self::new(|directory| {
             let script = directory.join("server.sh");
             fs::write(&script, SERVER).unwrap();
@@ -102,6 +134,7 @@ impl Fixture {
                 args: [&*script.to_string_lossy(), &log.to_string_lossy()]
                     .map(str::to_owned)
                     .to_vec(),
+                headers,
                 ..Default::default()
             }
         })
@@ -243,32 +276,26 @@ enum Refusal {
     Named,
 }
 
-/// A Streamable HTTP server whose sessions are gone when it is.
-async fn serve(at: SocketAddr, refusal: Refusal) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    serve_with(at, refusal, Http::default()).await
+type Serving = tokio::task::JoinHandle<()>;
+
+/// A Streamable HTTP server.
+async fn serve(refusal: Refusal, http: Http) -> (SocketAddr, Serving) {
+    serve_on(TcpListener::bind("127.0.0.1:0").unwrap(), refusal, http)
 }
 
-async fn serve_with(
-    at: SocketAddr,
-    refusal: Refusal,
-    http: Http,
-) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let listener = loop {
-        // The port is the one the server before it had.
-        match tokio::net::TcpListener::bind(at).await {
-            Ok(listener) => break listener,
-            Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
-        }
-    };
+fn serve_on(listener: TcpListener, refusal: Refusal, http: Http) -> (SocketAddr, Serving) {
     let at = listener.local_addr().unwrap();
-    let sessions = Arc::new(SyncMutex::new(Vec::<String>::new()));
+    listener.set_nonblocking(true).unwrap();
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
     let app = Router::new().fallback(move |request: Request| {
-        let sessions = sessions.clone();
         let Http {
             busy,
             odd_ping,
             redirect,
             reached,
+            counts,
+            repeats,
+            sessions,
             asked,
         } = http.clone();
         async move {
@@ -288,10 +315,18 @@ async fn serve_with(
                 response.headers_mut().insert("location", target);
                 return response;
             }
-            reached.fetch_add(1, Ordering::SeqCst);
+            let key = request.headers().get("x-key");
+            let key = key.map_or("", |key| key.to_str().unwrap());
+            if key.starts_with(&counts) {
+                reached.fetch_add(1, Ordering::SeqCst);
+            }
             if request.method() != "POST" {
                 return reply(405, String::new());
             }
+            let sent = repeats.then(|| {
+                format!("{} with {key}", request.uri())
+            });
+            let sent = sent.unwrap_or_default();
             let session = request
                 .headers()
                 .get("mcp-session-id")
@@ -325,13 +360,13 @@ async fn serve_with(
                 }
                 let id = match refusal {
                     Refusal::NotFound => return reply(404, String::new()),
-                    Refusal::Text => return reply(400, "no valid session".to_owned()),
+                    Refusal::Text => return reply(400, format!("no valid session {sent}")),
                     Refusal::Nameless => Value::Null,
                     Refusal::Misnamed => json!("server-error"),
                     Refusal::Named => message["id"].clone(),
                 };
                 let code = if matches!(refusal, Refusal::Misnamed) { -32600 } else { -32000 };
-                let error = json!({ "code": code, "message": "Bad Request: no valid session" });
+                let error = json!({ "code": code, "message": format!("Bad Request: no valid session {sent}") });
                 return reply(
                     400,
                     json!({ "jsonrpc": "2.0", "id": id, "error": error }).to_string(),
@@ -365,21 +400,22 @@ async fn serve_with(
     (at, serving)
 }
 
-async fn http(refusal: Refusal) -> (Fixture, SocketAddr, tokio::task::JoinHandle<()>) {
-    let http = Http::default();
-    let (at, serving) = serve_with(([127, 0, 0, 1], 0).into(), refusal, http.clone()).await;
-    let mut fixture = Fixture::new(|_| McpServerConfig {
-        url: Some(format!("http://{at}/mcp")),
-        ..Default::default()
-    })
-    .await;
-    fixture.http = http;
-    fixture.call("echo").await.unwrap();
-    fixture.http.asked();
+async fn http(refusal: Refusal) -> (Fixture, SocketAddr, Serving) {
+    http_with(refusal, Http::default(), "/mcp", BTreeMap::new()).await
+}
+
+async fn http_with(
+    refusal: Refusal,
+    http: Http,
+    path: &str,
+    headers: BTreeMap<String, String>,
+) -> (Fixture, SocketAddr, Serving) {
+    let (at, serving) = serve(refusal, http.clone()).await;
+    let fixture = Fixture::of(&format!("http://{at}{path}"), headers, http).await;
     (fixture, at, serving)
 }
 
-async fn stop(serving: tokio::task::JoinHandle<()>) {
+async fn stop(serving: Serving) {
     serving.abort();
     let _ = serving.await;
 }
@@ -394,9 +430,8 @@ async fn pass(time: Duration) {
 /// next three calls worked, and what the new server was asked. None of them
 /// may wait for something that does not come.
 async fn restarted(refusal: Refusal) -> (Vec<bool>, Vec<String>) {
-    let (fixture, at, serving) = http(refusal).await;
-    stop(serving).await;
-    let (_, serving) = serve_with(at, refusal, fixture.http.clone()).await;
+    let (fixture, _, serving) = http(refusal).await;
+    fixture.http.restart();
     let mut worked = Vec::new();
     for _ in 0..3 {
         let call = tokio::time::timeout(Duration::from_secs(3), fixture.call("echo"));
@@ -483,9 +518,12 @@ async fn a_tool_that_fails_does_not_cost_the_session() {
 /// them: what the person configured for one address goes to no other.
 #[tokio::test]
 async fn an_http_server_cannot_send_the_client_to_another_address() {
-    let elsewhere = Http::default();
-    let any = ([127, 0, 0, 1], 0).into();
-    let (other, other_serving) = serve_with(any, Refusal::NotFound, elsewhere.clone()).await;
+    let mine = uuid::Uuid::new_v4().to_string();
+    let elsewhere = Http {
+        counts: mine.clone(),
+        ..Http::default()
+    };
+    let (other, other_serving) = serve(Refusal::NotFound, elsewhere.clone()).await;
     for (status, target, works) in [
         (307, "/mcp".to_owned(), true),
         (308, "/mcp".to_owned(), true),
@@ -495,14 +533,16 @@ async fn an_http_server_cannot_send_the_client_to_another_address() {
     ] {
         let here = Http {
             redirect: Some((status, target.clone())),
+            counts: format!("{mine} {status} {target}"),
             ..Http::default()
         };
-        let (at, serving) = serve_with(any, Refusal::NotFound, here.clone()).await;
+        let (at, serving) = serve(Refusal::NotFound, here.clone()).await;
         let user = McpUserConfig {
             mcp_servers: BTreeMap::from([(
                 "fixture".to_owned(),
                 McpServerConfig {
                     url: Some(format!("http://{at}/moved")),
+                    headers: key(&here.counts),
                     ..Default::default()
                 },
             )]),
@@ -529,15 +569,66 @@ async fn an_http_server_cannot_send_the_client_to_another_address() {
     stop(other_serving).await;
 }
 
+/// A server that can go away and come back.
+///
+/// Its port must refuse whoever connects in the meantime, and be free for it
+/// afterwards. Closing the listener does not do for that: another test may be
+/// given the port, and a process that is started just then holds a copy of the
+/// listener until it runs its own program. So the listener is shut down, which
+/// ends its copies too, and a second socket holds the port from the beginning.
+/// Linux allows that. macOS refuses the second socket and the shutdown.
+#[cfg(target_os = "linux")]
+struct Leaves {
+    listener: TcpListener,
+    port: tokio::net::TcpSocket,
+}
+
+#[cfg(target_os = "linux")]
+impl Leaves {
+    fn new() -> Self {
+        let socket = |at: SocketAddr| {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.set_reuseaddr(true).unwrap();
+            socket.bind(at).unwrap();
+            socket
+        };
+        let first = socket(([127, 0, 0, 1], 0).into());
+        // Before the first one listens: afterwards the port is taken.
+        let port = socket(first.local_addr().unwrap());
+        let listener = first.listen(64).unwrap().into_std().unwrap();
+        Self { listener, port }
+    }
+
+    fn listener(&self) -> TcpListener {
+        self.listener.try_clone().unwrap()
+    }
+
+    /// Goes away. What is returned holds the port, and listens on it again.
+    async fn leave(self, serving: Serving) -> tokio::net::TcpSocket {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the descriptor is open for as long as `self` is.
+        let down = unsafe { libc::shutdown(self.listener.as_raw_fd(), libc::SHUT_RDWR) };
+        assert_eq!(down, 0);
+        stop(serving).await;
+        self.port
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_http_server_that_was_away_is_used_again_when_it_is_back() {
     for refusal in [Refusal::Text, Refusal::NotFound] {
-        let (fixture, at, serving) = http(refusal).await;
-        stop(serving).await;
+        let server = Leaves::new();
+        let (at, serving) = serve_on(server.listener(), refusal, Http::default());
+        let url = format!("http://{at}/mcp");
+        let fixture = Fixture::of(&url, BTreeMap::new(), Http::default()).await;
+        let port = server.leave(serving).await;
         for _ in 0..5 {
             fixture.call("echo").await.unwrap_err();
         }
-        let (_, serving) = serve(at, refusal).await;
+        // Another server, which knows no session.
+        let listener = port.listen(64).unwrap().into_std().unwrap();
+        let (_, serving) = serve_on(listener, refusal, Http::default());
         fixture.call("echo").await.unwrap();
         stop(serving).await;
     }
@@ -562,4 +653,103 @@ async fn an_http_server_at_work_is_not_taken_for_one_that_is_gone() {
         "{asked:?}"
     );
     stop(serving).await;
+}
+
+const PATH: &str = "/s/path-t0ken/mcp?key=query-t0ken";
+const PRIVATE: [&str; 3] = ["path-t0ken", "query-t0ken", "header-t0ken"];
+
+fn key(value: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([("X-Key".to_owned(), value.to_owned())])
+}
+
+/// Says the host at most, and nothing of what is configured beside it.
+#[track_caller]
+fn is_discreet(text: &str, says: &str) {
+    assert!(text.contains(says), "{text}");
+    let told = PRIVATE.iter().find(|part| text.contains(**part));
+    assert_eq!(told, None, "{text}");
+}
+
+/// What is said of a process holds no address. A header that has the words of
+/// the text for its value shows that the text goes the way of all the others.
+#[tokio::test]
+async fn what_is_said_of_a_process_that_ended_is_looked_through() {
+    for (words, tool, calls, rest) in [
+        ("kept in memory", "bye", 2, "This call was not made"),
+        ("its work, so the call", "die", 1, "no result came back"),
+        ("did not stay up", "die", 4, "it was started 3 times"),
+    ] {
+        let fixture = Fixture::stdio_with(key(words)).await;
+        let mut last = Ok(Value::Null);
+        for _ in 0..calls {
+            last = fixture.call(tool).await;
+            fixture.ended().await;
+        }
+        let text = format!("{:#}", last.unwrap_err());
+        assert!(text.contains(rest) && text.contains('\u{2026}'), "{text}");
+        assert!(!text.contains(words), "{text}");
+        fixture.manager.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_refused_session_is_not_quoted_on_the_address_or_the_headers() {
+    for refusal in [Refusal::Text, Refusal::Nameless, Refusal::Named] {
+        let http = Http {
+            repeats: true,
+            ..Http::default()
+        };
+        let secret = key("header-t0ken");
+        let (fixture, _, serving) = http_with(refusal, http, PATH, secret).await;
+        fixture.http.restart();
+        let text = format!("{:#}", fixture.call("echo").await.unwrap_err());
+        is_discreet(
+            &text,
+            "no valid session /s/\u{2026}/mcp?key=\u{2026} with \u{2026}",
+        );
+        // The session is known by what was really said.
+        fixture.call("echo").await.unwrap();
+        stop(serving).await;
+    }
+}
+
+/// The call that is lost, the calls that share one attempt to connect and its
+/// error, and the notice at the start.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_http_server_that_is_gone_is_named_by_its_host_only() {
+    let secret = key("header-t0ken");
+    let server = Leaves::new();
+    let (at, serving) = serve_on(server.listener(), Refusal::Text, Http::default());
+    let url = format!("http://{at}{PATH}");
+    let fixture = Fixture::of(&url, secret.clone(), Http::default()).await;
+    let _port = server.leave(serving).await;
+    let host = format!("for url (http://{at})");
+    let text = format!("{:#}", fixture.call("echo").await.unwrap_err());
+    is_discreet(&text, &host);
+    is_discreet(&text, "no result came back");
+
+    fixture.manager.sessions.end(|_| true);
+    let calls = join_all((0..4).map(|_| fixture.call("echo"))).await;
+    for call in calls {
+        is_discreet(&format!("{:#}", call.unwrap_err()), &host);
+    }
+
+    let user = McpUserConfig {
+        mcp_servers: BTreeMap::from([(
+            "fixture".to_owned(),
+            McpServerConfig {
+                url: Some(format!("http://{at}{PATH}")),
+                headers: secret,
+                ..Default::default()
+            },
+        )]),
+        trust_project_servers: false,
+    };
+    let root = fixture.directory.path().to_path_buf();
+    let project = ProjectEntry::directory("prj_a".to_owned(), "a".to_owned(), "A".to_owned(), root);
+    let messages = McpManager::new(&user, &[project]).discover().await;
+    assert_eq!(messages.len(), 1);
+    is_discreet(&messages[0], &host);
+    is_discreet(&messages[0], "is unavailable");
 }
