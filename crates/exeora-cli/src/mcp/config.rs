@@ -69,8 +69,15 @@ impl McpUserConfig {
     pub fn load(config_path: &Path) -> Result<Self> {
         let path = user_config_path(config_path);
         match fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text)
-                .with_context(|| format!("{} is not valid MCP configuration", path.display())),
+            // The reason would quote the value, which can be a key or a token.
+            Ok(text) => serde_json::from_str(&text).map_err(|error| {
+                anyhow!(
+                    "{} is not valid MCP configuration: see line {}, column {}",
+                    path.display(),
+                    error.line(),
+                    error.column()
+                )
+            }),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error).with_context(|| format!("Could not read {}", path.display())),
         }
@@ -285,6 +292,20 @@ mod tests {
             mcp_servers: servers,
             trust_project_servers: trust,
         }
+    }
+
+    #[test]
+    fn a_mistake_in_mcp_json_is_shown_by_its_place_and_not_quoted() {
+        let dir = tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join(MCP_CONFIG_FILENAME),
+            "{\"mcpServers\":{\"web\":{\n\"headers\":\"Bearer abcdefgh\"}}}",
+        )
+        .expect("write");
+        let error = McpUserConfig::load(&dir.path().join("config.json")).expect_err("a mistake");
+        let text = format!("{error:#}");
+        assert!(text.contains("see line 2, column"), "{text}");
+        assert!(!text.contains("abcdefgh"), "{text}");
     }
 
     const PROJECT_FILE: &str = "mode = \"allow_all\"\n\n[mcp.servers.shared]\ncommand = \"project\"\n\n[mcp.servers.kept]\nenabled = false\n\n[mcp.servers.extra]\nurl = \"https://example.com/mcp\"\n";
