@@ -6,6 +6,7 @@ use anyhow::{Result, anyhow, bail};
 use rmcp::{
     ServiceError,
     model::{ClientRequest, ErrorCode, PingRequest},
+    transport::streamable_http_client::StreamableHttpError,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -17,14 +18,18 @@ use std::{
 use tokio::{sync::Mutex, time::Instant};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-/// How long a session in doubt has to show that it still works.
+/// What the first call hears after a server ended between two calls.
+const ENDED: &str = "the server ended after an earlier call, and what it kept in memory is gone. \
+    This call was not made. The next one starts the server again";
+/// How long a server has to answer whether it refuses the session.
 const CHECK_TIMEOUT: Duration = if cfg!(test) {
     Duration::from_millis(500)
 } else {
     Duration::from_secs(5)
 };
-/// A process is started at most this often in `START_WINDOW`, for one server
-/// in one directory, so one that ends at once is not started for every call.
+/// A server that comes up and ends is started at most this often in
+/// `START_WINDOW`, in one directory, so one that never stays is not started
+/// over and over.
 const MAX_STARTS: usize = 3;
 const START_WINDOW: Duration = Duration::from_secs(30);
 
@@ -48,9 +53,48 @@ struct Session {
 
 struct Held {
     client: Arc<McpClient>,
-    /// A call on it got no result, so the next one finds out first whether
-    /// the other side still knows the session.
-    doubtful: bool,
+    is_process: bool,
+    /// A call was made on it since anybody was told that it is gone, so the
+    /// server may keep something in memory that callers count on.
+    called: bool,
+    /// How an HTTP server answered the last call instead of with a result.
+    /// Before the next one it is asked whether it means the session.
+    refusal: Option<Refusal>,
+}
+
+#[derive(Clone)]
+struct Refusal {
+    said: String,
+    /// Nobody was there, so whoever is there now may be a new server.
+    unreachable: bool,
+}
+
+impl Refusal {
+    fn of(error: &ServiceError) -> Option<Self> {
+        match error {
+            ServiceError::McpError(error) => Some(Self {
+                said: format!("{} {}", error.code.0, error.message),
+                unreachable: false,
+            }),
+            ServiceError::TransportSend(send) => Some(Self {
+                said: send.error.to_string(),
+                unreachable: matches!(
+                    send.error.downcast_ref(),
+                    Some(StreamableHttpError::<reqwest::Error>::Client(error)) if error.is_connect()
+                ),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// What a call finds.
+enum Found {
+    Nothing,
+    Usable(Arc<McpClient>),
+    InDoubt(Arc<McpClient>, Refusal),
+    /// It ended, and nobody was told that what it kept is gone.
+    Ended,
 }
 
 #[derive(Default)]
@@ -60,7 +104,9 @@ struct Starts {
 }
 
 impl Starts {
-    /// Says why there is no start now, if there is none.
+    /// Says why there is no start now, if there is none. Only a server that
+    /// came up and ended counts: one that never came up is tried by each call,
+    /// so whoever repairs it does not wait.
     fn check(&mut self, now: Instant) -> Result<()> {
         while self
             .recent
@@ -86,50 +132,50 @@ impl Session {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The client, and whether it is to be checked before it is used.
-    ///
+    fn trust(&self, client: &Arc<McpClient>) {
+        if let Some(held) = self.held().as_mut()
+            && Arc::ptr_eq(&held.client, client)
+        {
+            held.refusal = None;
+        }
+    }
+
     /// `is_closed` says only that this side ended the session. That the other
     /// one did shows in the transport, for a process. That an HTTP server did
     /// shows when it refuses a call, and until then nobody asks: that would
     /// cost every call after a pause a round trip.
-    fn live(&self) -> Option<(Arc<McpClient>, bool)> {
-        let held = self.held();
-        let held = held.as_ref()?;
-        if held.client.is_closed() || held.client.is_transport_closed() {
-            return None;
+    fn find(&self) -> Found {
+        let mut held = self.held();
+        let Some(current) = held.as_ref() else {
+            return Found::Nothing;
+        };
+        let client = current.client.clone();
+        if client.is_closed() || client.is_transport_closed() {
+            let untold = current.called;
+            *held = None;
+            return if untold { Found::Ended } else { Found::Nothing };
         }
-        Some((held.client.clone(), held.doubtful))
-    }
-
-    fn settle(&self, client: &Arc<McpClient>, doubtful: bool) {
-        if let Some(held) = self.held().as_mut()
-            && Arc::ptr_eq(&held.client, client)
-        {
-            held.doubtful = doubtful;
+        match &current.refusal {
+            Some(refusal) => Found::InDoubt(client, refusal.clone()),
+            None => Found::Usable(client),
         }
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Check {
-    Known,
-    Refused,
-    Silent,
-}
-
-/// Asks whether the other side still knows the session. One that does answers,
-/// if only that it has no such method. Any other error refuses the session:
-/// each server has its own number for that.
-async fn check(client: &McpClient) -> Check {
+/// Whether an HTTP server refuses the session, and not only what a call asked
+/// for: then it refuses a `ping` in the same words. Anything else leaves the
+/// session as it is, silence too, because a new one would lose what the server
+/// keeps for the old one.
+async fn refuses(client: &McpClient, refusal: &Refusal) -> bool {
     let ping = client.send_request(ClientRequest::PingRequest(PingRequest::default()));
-    match tokio::time::timeout(CHECK_TIMEOUT, ping).await {
-        Ok(Err(ServiceError::McpError(error))) if error.code == ErrorCode::METHOD_NOT_FOUND => {
-            Check::Known
-        }
-        Ok(Ok(_)) => Check::Known,
-        Ok(Err(_)) => Check::Refused,
-        Err(_) => Check::Silent,
+    let Ok(Err(error)) = tokio::time::timeout(CHECK_TIMEOUT, ping).await else {
+        return false;
+    };
+    if matches!(&error, ServiceError::McpError(error) if error.code == ErrorCode::METHOD_NOT_FOUND)
+    {
+        return false;
     }
+    refusal.unreachable || Refusal::of(&error).is_some_and(|other| other.said == refusal.said)
 }
 
 #[derive(Default)]
@@ -157,25 +203,28 @@ impl Sessions {
     {
         let is_process = key.root.is_some();
         let session = self.all().entry(key).or_default().clone();
-        if let Some((client, false)) = session.live() {
-            return Ok(client);
+        // Whoever finds that it ended is told, and nothing is started for them.
+        // A new server knows nothing of what came before, and this call may
+        // count on it.
+        match session.find() {
+            Found::Usable(client) => return Ok(client),
+            Found::Ended => bail!("{ENDED}"),
+            Found::Nothing | Found::InDoubt(..) => {}
         }
         let asked = Instant::now();
         let mut starts = session.starts.lock().await;
-        let mut silent = None;
-        if let Some((client, in_doubt)) = session.live() {
-            if !in_doubt {
-                return Ok(client);
-            }
-            match check(&client).await {
-                Check::Known => {
-                    session.settle(&client, false);
+        let refused = match session.find() {
+            Found::Usable(client) => return Ok(client),
+            Found::Ended => bail!("{ENDED}"),
+            Found::Nothing => None,
+            Found::InDoubt(client, refusal) => {
+                if !refuses(&client, &refusal).await {
+                    session.trust(&client);
                     return Ok(client);
                 }
-                Check::Refused => {}
-                Check::Silent => silent = Some(client),
+                Some(client)
             }
-        }
+        };
         // The start this call waited for is the one it would have made.
         if let Some((at, error)) = &starts.failed
             && *at >= asked
@@ -186,23 +235,23 @@ impl Sessions {
         if is_process {
             starts.check(begun)?;
         }
-        let connected = bounded(CONNECT_TIMEOUT, connect()).await;
-        if is_process {
-            // One that was cancelled on the way says nothing about the server.
-            starts.recent.push_back(begun);
-        }
-        match (connected, silent) {
+        match (bounded(CONNECT_TIMEOUT, connect()).await, refused) {
             (Ok(client), _) => {
                 let client = Arc::new(client);
+                if is_process {
+                    starts.recent.push_back(begun);
+                }
                 starts.failed = None;
                 // Calls that still wait on the old one keep it until they end.
                 *session.held() = Some(Held {
                     client: client.clone(),
-                    doubtful: false,
+                    is_process,
+                    called: false,
+                    refusal: None,
                 });
                 Ok(client)
             }
-            // It takes no new session either: it is busy, not restarted.
+            // There is no better one, so the call finds out for itself.
             (Err(_), Some(client)) => Ok(client),
             (Err(error), None) => {
                 starts.failed = Some((Instant::now(), format!("{error:#}")));
@@ -215,7 +264,11 @@ impl Sessions {
     pub fn live(&self) -> usize {
         self.all()
             .values()
-            .filter(|session| session.live().is_some())
+            .filter(|session| {
+                let held = session.held();
+                held.as_ref()
+                    .is_some_and(|held| !held.client.is_transport_closed())
+            })
             .count()
     }
 
@@ -231,11 +284,34 @@ impl Sessions {
             .cloned()
     }
 
-    /// A call on this session ended, with a result or without one.
-    fn settle(&self, client: &Arc<McpClient>, doubtful: bool) {
-        if let Some(session) = self.holding(client) {
-            session.settle(client, doubtful);
+    fn update(&self, client: &Arc<McpClient>, change: impl FnOnce(&mut Held)) {
+        if let Some(session) = self.holding(client)
+            && let Some(held) = session.held().as_mut()
+            && Arc::ptr_eq(&held.client, client)
+        {
+            change(held);
         }
+    }
+
+    /// A call is made on this session.
+    pub fn calling(&self, client: &Arc<McpClient>) {
+        self.update(client, |held| held.called = true);
+    }
+
+    /// A call on this session was answered with an error, or not at all. One
+    /// that was cancelled or ran out of time says nothing about the session.
+    pub fn failed(&self, client: &Arc<McpClient>, error: &ServiceError) {
+        self.update(client, |held| {
+            // Whoever made the call is told by its error.
+            held.called &= !matches!(
+                error,
+                ServiceError::TransportClosed | ServiceError::TransportSend(_)
+            );
+            // Whether a process is there, its pipe says.
+            if !held.is_process {
+                held.refusal = Refusal::of(error);
+            }
+        });
     }
 
     /// Ends a session that is not worth keeping.
@@ -262,20 +338,6 @@ impl Sessions {
                 held.client.cancellation_token().cancel();
             }
         }
-    }
-}
-
-/// Says what a call showed about its session when it ends, however it ends:
-/// that there is a doubt, if `raised` is still true then, or that it works.
-pub struct Doubt<'a> {
-    pub sessions: &'a Sessions,
-    pub client: &'a Arc<McpClient>,
-    pub raised: bool,
-}
-
-impl Drop for Doubt<'_> {
-    fn drop(&mut self) {
-        self.sessions.settle(self.client, self.raised);
     }
 }
 

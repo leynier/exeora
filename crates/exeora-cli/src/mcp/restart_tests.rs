@@ -11,13 +11,19 @@ use axum::{
 };
 use futures_util::future::join_all;
 use serde_json::json;
-use std::net::SocketAddr;
+use std::{
+    net::SocketAddr,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 use tempfile::{TempDir, tempdir};
 
 /// `$1` is where it writes what happened. `die` does its work and ends
-/// without an answer.
+/// without an answer, `bye` answers and ends. While there is a file `broken`
+/// beside the log it does not come up.
 const SERVER: &str = r#"
 echo start >> "$1"
+echo $$ > "$1.pid"
+if [ -e "$1.broken" ]; then exit 1; fi
 answer() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$1"; }
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
@@ -25,11 +31,12 @@ while IFS= read -r line; do
     *'"method":"initialize"'*)
       answer '{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}' ;;
     *'"method":"tools/list"'*)
-      answer '{"tools":[{"name":"echo","inputSchema":{"type":"object"}},{"name":"die","inputSchema":{"type":"object"}}]}' ;;
+      answer '{"tools":[{"name":"echo","inputSchema":{"type":"object"}},{"name":"die","inputSchema":{"type":"object"}},{"name":"bye","inputSchema":{"type":"object"}}]}' ;;
     *'"method":"tools/call"'*)
       case "$line" in *'"name":"die"'*) echo work >> "$1"; exit 1 ;; esac
       echo call >> "$1"
-      answer '{"content":[{"type":"text","text":"ok"}]}' ;;
+      answer '{"content":[{"type":"text","text":"ok"}]}'
+      case "$line" in *'"name":"bye"'*) exit 0 ;; esac ;;
     *'"method":"notifications/'*) ;;
     *) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id" ;;
   esac
@@ -41,6 +48,12 @@ done
 struct Http {
     /// Held while the server is to answer nothing.
     busy: Arc<tokio::sync::Mutex<()>>,
+    /// What it says to a `ping` instead of answering it, if anything.
+    odd_ping: Arc<SyncMutex<Option<Value>>>,
+    /// Where it sends whoever asks for `/moved`.
+    redirect: Option<(u16, String)>,
+    /// How many requests came for anything else than `/moved`.
+    reached: Arc<AtomicUsize>,
     /// The methods it was asked, in order.
     asked: Arc<SyncMutex<Vec<String>>>,
 }
@@ -149,6 +162,56 @@ async fn calls_that_find_a_dead_server_together_start_it_once() {
     fixture.manager.shutdown().await;
 }
 
+/// A new process knows nothing of what callers did with the old one. The first
+/// of them hears it before anything is done, also when many come together.
+#[tokio::test]
+async fn a_server_that_ended_between_two_calls_is_not_replaced_in_silence() {
+    let fixture = Fixture::stdio().await;
+    fixture.call("bye").await.unwrap();
+    fixture.ended().await;
+    let calls = join_all((0..8).map(|_| fixture.call("echo"))).await;
+    let (made, told): (Vec<_>, Vec<_>) = calls.into_iter().partition(Result::is_ok);
+    assert_eq!((made.len(), told.len()), (7, 1));
+    let error = format!("{:#}", told[0].as_ref().unwrap_err());
+    assert!(error.contains("what it kept in memory is gone"), "{error}");
+    assert!(error.contains("This call was not made"), "{error}");
+    assert_eq!((fixture.count("start"), fixture.count("call")), (2, 8));
+    fixture.manager.shutdown().await;
+}
+
+/// One that ended before anybody called it kept nothing for anybody.
+#[tokio::test]
+async fn a_server_that_ended_before_the_first_call_is_just_started() {
+    let fixture = Fixture::stdio().await;
+    let pid = fs::read_to_string(fixture.directory.path().join("log.pid")).unwrap();
+    let killed = std::process::Command::new("kill")
+        .args(["-9", pid.trim()])
+        .status();
+    assert!(killed.unwrap().success());
+    fixture.ended().await;
+    fixture.call("echo").await.unwrap();
+    assert_eq!((fixture.count("start"), fixture.count("call")), (2, 1));
+    fixture.manager.shutdown().await;
+}
+
+/// Whoever repairs a server that does not come up does not wait for a limit.
+#[tokio::test]
+async fn a_server_that_did_not_come_up_is_tried_by_each_call() {
+    let fixture = Fixture::stdio().await;
+    fixture.call("die").await.unwrap_err();
+    fixture.ended().await;
+    let broken = fixture.directory.path().join("log.broken");
+    fs::write(&broken, "").unwrap();
+    for _ in 0..5 {
+        let error = format!("{:#}", fixture.call("echo").await.unwrap_err());
+        assert!(!error.contains("started 3 times"), "{error}");
+    }
+    fs::remove_file(broken).unwrap();
+    fixture.call("echo").await.unwrap();
+    assert_eq!(fixture.count("start"), 7);
+    fixture.manager.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_server_that_ends_at_once_is_not_started_for_every_call() {
     let fixture = Fixture::stdio().await;
@@ -201,7 +264,13 @@ async fn serve_with(
     let sessions = Arc::new(SyncMutex::new(Vec::<String>::new()));
     let app = Router::new().fallback(move |request: Request| {
         let sessions = sessions.clone();
-        let Http { busy, asked } = http.clone();
+        let Http {
+            busy,
+            odd_ping,
+            redirect,
+            reached,
+            asked,
+        } = http.clone();
         async move {
             drop(busy.lock().await);
             let reply = |status: u16, body: String| {
@@ -211,6 +280,15 @@ async fn serve_with(
                     .body(Body::from(body))
                     .unwrap()
             };
+            if let Some((status, target)) = redirect
+                && request.uri().path() == "/moved"
+            {
+                let mut response = reply(status, String::new());
+                let target = target.parse().unwrap();
+                response.headers_mut().insert("location", target);
+                return response;
+            }
+            reached.fetch_add(1, Ordering::SeqCst);
             if request.method() != "POST" {
                 return reply(405, String::new());
             }
@@ -270,7 +348,13 @@ async fn serve_with(
                         .to_string(),
                 ),
                 "tools/call" => reply(200, answer(json!({ "content": [] }))),
-                "ping" => reply(200, answer(json!({}))),
+                "ping" => {
+                    let odd = odd_ping.lock().unwrap().clone();
+                    let Some(error) = odd else {
+                        return reply(200, answer(json!({})));
+                    };
+                    reply(200, json!({ "jsonrpc": "2.0", "id": message["id"], "error": error }).to_string())
+                }
                 _ => reply(202, String::new()),
             }
         }
@@ -354,23 +438,14 @@ async fn an_http_server_that_came_back_and_says_400_loses_one_call() {
     }
 }
 
-/// A pause between two calls says nothing about the session, and a refusal of
-/// what was asked says that the server knows it. Only a call without an answer
-/// makes the next one ask.
+/// A pause between two calls says nothing about the session, and neither does
+/// a call that somebody gave up. Only an error makes the next call ask.
 #[tokio::test]
 async fn only_a_session_in_doubt_is_asked_about() {
     let (fixture, _, serving) = http(Refusal::NotFound).await;
     pass(Duration::from_secs(3_600)).await;
     fixture.call("echo").await.unwrap();
     assert_eq!(fixture.http.asked(), ["tools/call"]);
-
-    let root = fixture.directory.path();
-    let refused = fixture
-        .manager
-        .call("prj_a", root, "fixture", "echo", json!({ "bad": true }));
-    refused.await.unwrap_err();
-    fixture.call("echo").await.unwrap();
-    assert_eq!(fixture.http.asked(), ["tools/call"; 2]);
 
     let turn = fixture.http.busy.clone().lock_owned().await;
     let given_up = tokio::time::timeout(Duration::from_millis(50), fixture.call("echo"));
@@ -379,8 +454,79 @@ async fn only_a_session_in_doubt_is_asked_about() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     fixture.http.asked();
     fixture.call("echo").await.unwrap();
-    assert_eq!(fixture.http.asked(), ["ping", "tools/call"]);
+    assert_eq!(fixture.http.asked(), ["tools/call"]);
     stop(serving).await;
+}
+
+/// A server that knows the session keeps it, and what it has in memory for it,
+/// whatever it says to a `ping`: nothing at all, that it knows no such method,
+/// or something else than it said to the call.
+#[tokio::test]
+async fn a_tool_that_fails_does_not_cost_the_session() {
+    let (fixture, _, serving) = http(Refusal::NotFound).await;
+    let root = fixture.directory.path();
+    let odd = |code: i64| Some(json!({ "code": code, "message": "no ping here" }));
+    for ping in [None, odd(-32601), odd(-32600), odd(-32000)] {
+        *fixture.http.odd_ping.lock().unwrap() = ping.clone();
+        let bad = json!({ "bad": true });
+        let failed = fixture.manager.call("prj_a", root, "fixture", "echo", bad);
+        failed.await.unwrap_err();
+        fixture.call("echo").await.unwrap();
+        fixture.call("echo").await.unwrap();
+        let call = "tools/call";
+        assert_eq!(fixture.http.asked(), [call, "ping", call, call], "{ping:?}");
+    }
+    stop(serving).await;
+}
+
+/// The settings of the client are those of the library, which does not share
+/// them: what the person configured for one address goes to no other.
+#[tokio::test]
+async fn an_http_server_cannot_send_the_client_to_another_address() {
+    let elsewhere = Http::default();
+    let any = ([127, 0, 0, 1], 0).into();
+    let (other, other_serving) = serve_with(any, Refusal::NotFound, elsewhere.clone()).await;
+    for (status, target, works) in [
+        (307, "/mcp".to_owned(), true),
+        (308, "/mcp".to_owned(), true),
+        (302, "/mcp".to_owned(), false),
+        (307, format!("http://{other}/mcp"), false),
+        (308, format!("http://{other}/mcp"), false),
+    ] {
+        let here = Http {
+            redirect: Some((status, target.clone())),
+            ..Http::default()
+        };
+        let (at, serving) = serve_with(any, Refusal::NotFound, here.clone()).await;
+        let user = McpUserConfig {
+            mcp_servers: BTreeMap::from([(
+                "fixture".to_owned(),
+                McpServerConfig {
+                    url: Some(format!("http://{at}/moved")),
+                    ..Default::default()
+                },
+            )]),
+            trust_project_servers: false,
+        };
+        let directory = tempdir().unwrap();
+        let project = ProjectEntry::directory(
+            "prj_a".to_owned(),
+            "a".to_owned(),
+            "A".to_owned(),
+            directory.path().to_path_buf(),
+        );
+        let messages = McpManager::new(&user, &[project]).discover().await;
+        assert_eq!(
+            messages.is_empty(),
+            works,
+            "{status} {target}: {messages:?}"
+        );
+        let reached = here.reached.load(Ordering::SeqCst) > 0;
+        assert_eq!(reached, works, "{status} {target}");
+        stop(serving).await;
+    }
+    assert_eq!(elsewhere.reached.load(Ordering::SeqCst), 0);
+    stop(other_serving).await;
 }
 
 #[tokio::test]
@@ -397,21 +543,23 @@ async fn an_http_server_that_was_away_is_used_again_when_it_is_back() {
     }
 }
 
-/// A server that does one thing at a time says nothing to a check while it
-/// works, nor to an attempt to connect again. Its call is waited for.
+/// A server that does one thing at a time is waited for, as ever.
 #[tokio::test]
 async fn an_http_server_at_work_is_not_taken_for_one_that_is_gone() {
     let (fixture, _, serving) = http(Refusal::NotFound).await;
     let turn = fixture.http.busy.clone().lock_owned().await;
-    // Somebody gave up on a call, which puts the session in doubt.
     let given_up = tokio::time::timeout(Duration::from_millis(50), fixture.call("echo"));
     assert!(given_up.await.is_err());
     let (call, ()) = tokio::join!(fixture.call("echo"), async {
-        tokio::time::sleep(Duration::from_millis(700)).await;
-        pass(Duration::from_secs(20)).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
+        pass(Duration::from_secs(200)).await;
         drop(turn);
     });
     call.unwrap();
+    let asked = fixture.http.asked();
+    assert!(
+        !asked.iter().any(|method| method == "initialize"),
+        "{asked:?}"
+    );
     stop(serving).await;
 }

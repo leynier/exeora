@@ -13,12 +13,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use config::{ResolvedServer, effective_servers, validate_server};
 use futures_util::future::join_all;
 use names::{exposed_name, publishable_catalog};
-use rmcp::{
-    ServiceError,
-    model::{CallToolRequestParams, ErrorCode},
-};
+use rmcp::{ServiceError, model::CallToolRequestParams};
 use serde_json::{Map, Value};
-use sessions::{ClientKey, Doubt, Sessions};
+use sessions::{ClientKey, Sessions};
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
@@ -377,17 +374,11 @@ impl McpManager {
             .client_for(project, root, server_name, server)
             .await
             .map_err(shown)?;
-        // Whether an HTTP server still knows the session only shows in what
-        // it answers, so any call that brings no result raises the question,
-        // one that is cancelled too. Whether a process is there, its pipe says.
-        let mut doubt = Doubt {
-            sessions: &self.sessions,
-            client: &client,
-            raised: server.config.url.is_some(),
-        };
+        self.sessions.calling(&client);
         let request = CallToolRequestParams::new(tool_name.to_owned()).with_arguments(args);
         let result = bounded(MCP_TOOL_CALL_TIMEOUT, async {
             client.call_tool(request).await.map_err(|error| {
+                self.sessions.failed(&client, &error);
                 // Not sent again: nothing tells a call that never arrived
                 // from one whose answer was lost, and what a server says
                 // about its tools is a hint, not a promise.
@@ -395,17 +386,8 @@ impl McpManager {
                     error,
                     ServiceError::TransportClosed | ServiceError::TransportSend(_)
                 );
-                // A server that knows the tool or its arguments well enough
-                // to refuse them knows the session.
-                if let ServiceError::McpError(refusal) = &error
-                    && [ErrorCode::METHOD_NOT_FOUND, ErrorCode::INVALID_PARAMS]
-                        .contains(&refusal.code)
-                {
-                    doubt.raised = false;
-                }
                 let error = anyhow::Error::from(error);
                 if lost {
-                    doubt.raised = true;
                     error.context(CALL_LOST)
                 } else {
                     error
@@ -415,7 +397,6 @@ impl McpManager {
         .await
         .with_context(|| format!("MCP tool `{server_name}/{tool_name}` failed"))
         .map_err(shown)?;
-        doubt.raised = false;
         serde_json::to_value(result).context("Could not encode the MCP tool result")
     }
 
