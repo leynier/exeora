@@ -51,6 +51,13 @@ const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 /// are read, so no more work is taken on, until the relay has taken some.
 const QUEUE_LIMIT: usize = 4 * 1024 * 1024;
 
+/// An answer up to this size may go before larger ones that still wait.
+const SMALL_RESULT: usize = 64 * 1024;
+
+/// How much may go before a large answer that waits, in bytes, so that small
+/// ones that never end do not keep it here.
+const AHEAD_LIMIT: usize = 128 * 1024;
+
 /// How much the system may hold that it has not sent yet. Its own limit is
 /// megabytes, and a heartbeat would wait behind all of them.
 #[cfg(target_os = "linux")]
@@ -233,6 +240,13 @@ pub(crate) enum Event {
     Ended,
 }
 
+/// A frame that waits for its turn.
+struct Waiting {
+    frame: String,
+    /// A large answer: a small one may go before it.
+    gives_way: bool,
+}
+
 /// The connection, and the frames that wait for it.
 pub(crate) struct Relay<S> {
     socket: Socket<S>,
@@ -249,8 +263,10 @@ pub(crate) struct Relay<S> {
     /// Frames about the connection itself, which go before any other. A kind
     /// waits at most once.
     control: VecDeque<(&'static str, String)>,
-    results: VecDeque<String>,
+    results: VecDeque<Waiting>,
     results_bytes: usize,
+    /// What went before the large answer that waits first.
+    ahead: usize,
     /// One frame of a terminal. The rest wait in the terminals' own channel,
     /// which is what holds back a shell that prints too much.
     terminal: Option<String>,
@@ -273,6 +289,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Relay<S> {
             control: VecDeque::new(),
             results: VecDeque::new(),
             results_bytes: 0,
+            ahead: 0,
             terminal: None,
             terminal_next: false,
             progress: Instant::now(),
@@ -287,9 +304,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Relay<S> {
         }
     }
 
+    /// Queues a frame that goes after every one queued before it.
+    pub(crate) fn send_in_order(&mut self, frame: String) {
+        self.queue(self.results.len(), frame, false);
+    }
+
+    /// Queues the answer to a call. It says which call it is for, so answers
+    /// need no order among themselves, and a small one does not wait for the
+    /// large ones at the end of the queue. It never goes before anything else.
     pub(crate) fn send_result(&mut self, frame: String) {
+        let small = frame.len() <= SMALL_RESULT;
+        let end = self.results.len();
+        let mut at = end;
+        if small && self.ahead + frame.len() <= AHEAD_LIMIT {
+            let last = self.results.iter().rposition(|other| !other.gives_way);
+            at = last.map_or(0, |last| last + 1);
+        }
+        if at < end {
+            self.ahead += frame.len();
+        }
+        self.queue(at, frame, !small);
+    }
+
+    fn queue(&mut self, at: usize, frame: String, gives_way: bool) {
         self.results_bytes += frame.len();
-        self.results.push_back(frame);
+        self.results.insert(at, Waiting { frame, gives_way });
     }
 
     /// Whether another result may be queued.
@@ -407,8 +446,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Relay<S> {
                 return Some(frame);
             }
         }
-        let frame = self.results.pop_front()?;
+        let Waiting { frame, gives_way } = self.results.pop_front()?;
         self.results_bytes -= frame.len();
+        if gives_way {
+            self.ahead = 0;
+        }
         self.terminal_next = true;
         Some(frame)
     }
