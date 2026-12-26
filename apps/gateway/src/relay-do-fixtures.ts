@@ -128,6 +128,8 @@ export async function attachFakeExecutor(
     /** Replaces the whole `workspace.result` frame, sent as raw JSON. */
     workspaceFrame?: (requestId: string) => unknown;
     silent?: boolean;
+    platform?: string;
+    cliVersion?: string;
     /** Omitted stands for a CLI built before capabilities existed. */
     capabilities?: ExecutorCapabilities;
     /** Omitted leaves an `approval.request` unanswered, like an empty chair. */
@@ -279,8 +281,8 @@ export async function attachFakeExecutor(
       type: "hello",
       protocolVersion: PROTOCOL_VERSION,
       deviceId,
-      cliVersion: "0.1.0",
-      platform: "linux",
+      cliVersion: options.cliVersion ?? "0.1.0",
+      platform: options.platform ?? "linux",
       projects: [{ id: "prj_test", slug: "test" }],
       ...(options.capabilities ? { capabilities: options.capabilities } : {}),
     }),

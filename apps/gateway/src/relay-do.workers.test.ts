@@ -464,4 +464,22 @@ describe("capabilities", () => {
     expect((await executor.ack).latestCliVersion).toBe(env.LATEST_CLI_VERSION);
     executor.socket.close(1000, "done");
   });
+
+  it("does not send a Mac with 0.21.0 to an upgrade that cannot work there", async () => {
+    for (const [platform, cliVersion, told] of [
+      ["darwin", "0.21.0", false],
+      ["darwin", "0.20.0", true],
+      ["darwin", "0.22.0", true],
+      ["linux", "0.21.0", true],
+      ["win32", "0.21.0", true],
+    ] as const) {
+      const executor = await attachFakeExecutor({ platform, cliVersion });
+
+      const ack = await executor.ack;
+      expect(ack.latestCliVersion, `${platform} ${cliVersion}`).toBe(
+        told ? env.LATEST_CLI_VERSION : undefined,
+      );
+      executor.socket.close(1000, "done");
+    }
+  });
 });
