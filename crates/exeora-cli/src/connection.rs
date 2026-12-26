@@ -10,11 +10,11 @@ use crate::{
     policy::{CommandPolicy, effective_policy, mcp_policy_allows, policy_allows},
     protocol::{
         CLOUD_FEATURE, CLOUD_HOOKS_FEATURE, HEARTBEAT_INTERVAL_MS, HEARTBEAT_REQUEST,
-        HEARTBEAT_TIMEOUT_MS, MAX_RESULT_BYTES, PRESENCE_SIGNAL_INTERVAL_MS, PROJECT_CLONE_FEATURE,
-        PROTOCOL_VERSION, REJECTED_BACKOFF_MAX_MS, REJECTED_BACKOFF_MIN_MS,
-        SOURCE_CONTROL_V1_FEATURE, SOURCE_CONTROL_V2_FEATURE, ToolName, WORKSPACE_V2_FEATURE,
-        now_ms,
+        MAX_RESULT_BYTES, PRESENCE_SIGNAL_INTERVAL_MS, PROJECT_CLONE_FEATURE, PROTOCOL_VERSION,
+        REJECTED_BACKOFF_MAX_MS, REJECTED_BACKOFF_MIN_MS, SOURCE_CONTROL_V1_FEATURE,
+        SOURCE_CONTROL_V2_FEATURE, ToolName, WORKSPACE_V2_FEATURE, now_ms,
     },
+    relay::{self, Event},
     tools::{CallScope, ToolEngine},
     workspace::{
         WorkspaceEngine,
@@ -24,7 +24,6 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -37,9 +36,8 @@ use std::{
 };
 use tokio::sync::{Mutex, MutexGuard, mpsc};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::{
-    connect_async_with_config,
-    tungstenite::{Error as WebSocketError, Message, client::IntoClientRequest, http::HeaderValue},
+use tokio_tungstenite::tungstenite::{
+    Error as WebSocketError, Message, client::IntoClientRequest, http::HeaderValue,
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use url::Url;
@@ -646,14 +644,14 @@ async fn connect_once(
     // given at `wait_before_reconnect`. A pause in the middle of dialling
     // leaves an attempt that belongs to before the pause; it is made again.
     let dialled = {
-        let websocket = relay_websocket_config();
-        let dialling = connect_async_with_config(request, Some(websocket), false);
+        let dialling = relay::dial(request, relay_websocket_config());
         tokio::pin!(dialling);
         let mut clock = tokio::time::interval(Duration::from_secs(1));
         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 dialled = &mut dialling => break dialled,
+                _ = stop.cancelled() => return Ok(ConnectOutcome::Stopped),
                 _ = clock.tick(), if !mode.is_local() => {
                     if let Some(gap_ms) = mode.cloud().and_then(|runtime| runtime.observe_resume()) {
                         emit_event(json_output, "resume", json!({ "gapMs": gap_ms, "source": "clock" }));
@@ -663,7 +661,7 @@ async fn connect_once(
             }
         }
     };
-    let (mut socket, _) = match dialled {
+    let mut relay = match dialled {
         Ok(connection) => connection,
         Err(WebSocketError::Http(response))
             if matches!(response.status().as_u16(), 401 | 403 | 404) =>
@@ -681,7 +679,7 @@ async fn connect_once(
         && std::io::IsTerminal::is_terminal(&std::io::stdout());
     let features = announced_features(mode.is_local());
     let projects = announced_projects(&config_path, projects);
-    socket.send(Message::Text(serde_json::to_string(&json!({
+    relay.send_control("hello", serde_json::to_string(&json!({
         "type": "hello", "protocolVersion": PROTOCOL_VERSION, "deviceId": device_id,
         "cliVersion": CLI_VERSION, "platform": crate::cli::platform(),
         "projects": projects.iter().map(|project| json!({ "id": project.id, "slug": project.slug })).collect::<Vec<_>>(),
@@ -691,7 +689,7 @@ async fn connect_once(
             "features": features,
             "workspaceRouting": true,
         },
-    }))?.into())).await?;
+    }))?);
     emit_event(json_output, "open", json!({}));
     if !json_output {
         println!("✓ Connected. Waiting for tool calls.");
@@ -701,9 +699,7 @@ async fn connect_once(
     let mut tick = tokio::time::interval(Duration::from_millis(HEARTBEAT_INTERVAL_MS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut heartbeat_auto = false;
-    // Monotonic on purpose: a wall clock that jumps after a pause must not
-    // read as a timeout, and one that stands still must not hide one.
-    let mut last_ack = Instant::now();
+    let mut greeted = false;
     let mut last_presence = now_ms();
     // A pause is noticed by the clock, once a second, in both modes; on a
     // laptop that is a lid closed, which deserves the same fresh session.
@@ -723,7 +719,7 @@ async fn connect_once(
     loop {
         tokio::select! {
             _ = stop.cancelled() => {
-                let _ = socket.close(None).await;
+                relay.close().await;
                 cancel_all(&in_flight).await;
                 engine.kill_all().await;
                 workspace.kill_all().await;
@@ -731,22 +727,22 @@ async fn connect_once(
             }
             _ = tick.tick() => {
                 let now = now_ms();
-                if heartbeat_auto && last_ack.elapsed().as_millis() as u64 > HEARTBEAT_TIMEOUT_MS {
-                    let _ = socket.close(None).await;
+                if heartbeat_auto && relay.is_silent() {
+                    relay.close().await;
                     break;
                 }
                 let frame = if heartbeat_auto { HEARTBEAT_REQUEST.to_owned() } else { json!({ "type": "heartbeat", "at": now }).to_string() };
-                socket.send(Message::Text(frame.into())).await?;
+                relay.send_control("heartbeat", frame);
                 if heartbeat_auto && now.saturating_sub(last_presence) >= PRESENCE_SIGNAL_INTERVAL_MS {
-                    socket.send(Message::Text(json!({ "type": "presence", "at": now }).to_string().into())).await?;
+                    relay.send_control("presence", json!({ "type": "presence", "at": now }).to_string());
                     last_presence = now;
                 }
             }
-            Some(outgoing) = out_rx.recv() => {
-                socket.send(Message::Text(outgoing.to_string().into())).await?;
+            Some(outgoing) = out_rx.recv(), if relay.has_room() => {
+                relay.send_result(outgoing.to_string());
             }
-            Some(outgoing) = terminal_rx.recv() => {
-                socket.send(Message::Text(outgoing.to_string().into())).await?;
+            Some(outgoing) = terminal_rx.recv(), if relay.has_terminal_room() => {
+                relay.send_terminal(outgoing.to_string());
             }
             _ = resume_tick.tick() => {
                 let gap = match mode.cloud() {
@@ -755,9 +751,16 @@ async fn connect_once(
                 };
                 if let Some(gap_ms) = gap {
                     emit_event(json_output, "resume", json!({ "gapMs": gap_ms, "source": "clock" }));
-                    let _ = socket.close(None).await;
+                    relay.close().await;
                     cancel_all(&in_flight).await;
                     return Ok(ConnectOutcome::Resumed);
+                }
+                // The heartbeat looks after a connection at rest. A relay
+                // that never answered the hello, and one that takes nothing
+                // while a frame waits, are looked at here.
+                if (!greeted || relay.is_writing()) && relay.is_silent() {
+                    relay.close().await;
+                    break;
                 }
             }
             _ = async {
@@ -767,13 +770,17 @@ async fn connect_once(
                 }
             } => {
                 emit_event(json_output, "resume", json!({ "source": "wake" }));
-                let _ = socket.close(None).await;
+                relay.close().await;
                 cancel_all(&in_flight).await;
                 return Ok(ConnectOutcome::Resumed);
             }
-            incoming = socket.next() => {
-                let Some(incoming) = incoming else { break; };
-                match incoming? {
+            event = relay.next() => {
+                let incoming = match event? {
+                    Event::Sent => continue,
+                    Event::Received(incoming) => incoming,
+                    Event::Ended => break,
+                };
+                match incoming {
                     Message::Text(text) => {
                         let Ok(message) = serde_json::from_str::<Value>(&text) else { continue; };
                         let kind = message.get("type").and_then(Value::as_str);
@@ -782,7 +789,7 @@ async fn connect_once(
                         }
                         match kind {
                             Some("heartbeat.ack") => {
-                                last_ack = Instant::now();
+                                relay.heard();
                                 match mode.cloud() {
                                     Some(runtime) => runtime.mark_heard(),
                                     None => local_resume.mark(),
@@ -790,7 +797,8 @@ async fn connect_once(
                             }
                             Some("hello.ack") => {
                                 heartbeat_auto = message.get("heartbeatMode").and_then(Value::as_str) == Some("auto");
-                                last_ack = Instant::now();
+                                greeted = true;
+                                relay.heard();
                                 acked.store(true, Ordering::SeqCst);
                                 match mode.cloud() {
                                     Some(runtime) => {
@@ -851,7 +859,6 @@ async fn connect_once(
                             _ => {}
                         }
                     }
-                    Message::Ping(data) => socket.send(Message::Pong(data)).await?,
                     Message::Close(frame) => {
                         if let Some(frame) = frame
                             && frame.code == tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy {
@@ -2369,6 +2376,9 @@ fn is_outdated(current: &str, latest: &str) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod path_tests;
 
 #[cfg(test)]
 mod tests {
