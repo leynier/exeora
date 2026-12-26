@@ -68,6 +68,26 @@ export default defineConfig({
     }),
   ],
   test: {
+    // Each test file loads the whole Worker again. Bundled once, these packages
+    // are a few modules in it instead of some 250.
+    deps: {
+      optimizer: {
+        ssr: {
+          enabled: true,
+          include: [
+            "@modelcontextprotocol/server",
+            "drizzle-orm",
+            "drizzle-orm/d1",
+            "drizzle-orm/errors",
+            "drizzle-orm/sqlite-core",
+            "hono",
+            "hono/cookie",
+            "hono/html",
+            "zod",
+          ],
+        },
+      },
+    },
     name: "gateway",
     include: ["src/**/*.workers.test.ts"],
     setupFiles: ["./test-setup.ts"],
