@@ -44,9 +44,24 @@ type ReplayBuffer = { replay: string[]; replayBytes: number; seeded: boolean };
 // In memory only. After a hibernation wake the buffer restarts unseeded, and
 // persisting it must then append to the stored replay rather than replace it.
 const replayBySocket = new WeakMap<WebSocket, ReplayBuffer>();
-const lastDetachedTouch = new Map<string, number>();
-// Detached output is buffered here and written at most once per touch window.
-const pendingDetached = new Map<string, StoredTerminalSession>();
+
+type DetachedBuffers = {
+  lastTouch: Map<string, number>;
+  /** Detached output, written at most once per touch window. */
+  pending: Map<string, StoredTerminalSession>;
+};
+
+// One set per object: what it buffers goes only to its own storage.
+const buffersByObject = new WeakMap<DurableObjectState, DetachedBuffers>();
+
+function detachedBuffers(ctx: DurableObjectState): DetachedBuffers {
+  let buffers = buffersByObject.get(ctx);
+  if (!buffers) {
+    buffers = { lastTouch: new Map(), pending: new Map() };
+    buffersByObject.set(ctx, buffers);
+  }
+  return buffers;
+}
 
 export function terminalTargetKey(projectId: string, workspaceId: string | undefined): string {
   return `${projectId}:${workspaceId ?? "main"}`;
@@ -96,15 +111,15 @@ export async function forgetStoredTerminal(
   ctx: DurableObjectState,
   sessionId: string,
 ): Promise<void> {
-  lastDetachedTouch.delete(sessionId);
-  pendingDetached.delete(sessionId);
+  const buffers = detachedBuffers(ctx);
+  buffers.lastTouch.delete(sessionId);
+  buffers.pending.delete(sessionId);
   const session = await storedTerminalById(ctx, sessionId);
   if (session) await ctx.storage.delete(`${TERMINAL_SESSION_PREFIX}${session.targetKey}`);
 }
 
 export async function forgetAllStoredTerminals(ctx: DurableObjectState): Promise<void> {
-  lastDetachedTouch.clear();
-  pendingDetached.clear();
+  buffersByObject.delete(ctx);
   const rows = await ctx.storage.list({ prefix: TERMINAL_SESSION_PREFIX });
   const keys = [...rows.keys()];
   if (keys.length > 0) await ctx.storage.delete(keys);
@@ -197,7 +212,7 @@ export async function persistDetachedTerminal(
   };
   stored.lastActivityAt = Math.max(stored.lastActivityAt, state.lastActivityAt);
   // The socket's buffer is newer than anything queued while nobody watched.
-  pendingDetached.delete(state.id);
+  detachedBuffers(ctx).pending.delete(state.id);
   const buffer = socketReplay(socket);
   if (buffer?.seeded) {
     stored.replay = buffer.replay;
@@ -214,17 +229,18 @@ export async function touchDetachedSession(
   sessionId: string,
   chunk?: string,
 ): Promise<void> {
-  const stored = pendingDetached.get(sessionId) ?? (await storedTerminalById(ctx, sessionId));
+  const { lastTouch, pending } = detachedBuffers(ctx);
+  const stored = pending.get(sessionId) ?? (await storedTerminalById(ctx, sessionId));
   if (!stored) return;
   const now = Date.now();
   if (chunk) appendReplay(stored, chunk);
   stored.lastActivityAt = now;
-  const queued = pendingDetached.has(sessionId);
-  pendingDetached.set(sessionId, stored);
+  const queued = pending.has(sessionId);
+  pending.set(sessionId, stored);
   // A busy detached shell (a build, `tail -f`) would otherwise write storage on
   // every chunk. Anything newer than the last write lives in memory until the
   // window ends, a reattach reads the row, or the trailing alarm flushes it.
-  const previous = lastDetachedTouch.get(sessionId) ?? 0;
+  const previous = lastTouch.get(sessionId) ?? 0;
   if (now - previous >= DETACHED_TOUCH_MS) {
     await flushDetachedSession(ctx, sessionId);
     await scheduleWorkspaceAlarm(ctx);
@@ -239,7 +255,7 @@ export async function touchDetachedSession(
 }
 
 export async function flushAllDetached(ctx: DurableObjectState): Promise<void> {
-  for (const sessionId of [...pendingDetached.keys()]) {
+  for (const sessionId of [...detachedBuffers(ctx).pending.keys()]) {
     await flushDetachedSession(ctx, sessionId);
   }
 }
@@ -248,11 +264,12 @@ export async function flushDetachedSession(
   ctx: DurableObjectState,
   sessionId: string,
 ): Promise<void> {
-  const pending = pendingDetached.get(sessionId);
-  if (!pending) return;
-  pendingDetached.delete(sessionId);
-  lastDetachedTouch.set(sessionId, Date.now());
-  await putStoredTerminal(ctx, pending);
+  const { lastTouch, pending } = detachedBuffers(ctx);
+  const session = pending.get(sessionId);
+  if (!session) return;
+  pending.delete(sessionId);
+  lastTouch.set(sessionId, Date.now());
+  await putStoredTerminal(ctx, session);
 }
 
 /**
@@ -286,8 +303,9 @@ export async function scheduleWorkspaceAlarm(ctx: DurableObjectState): Promise<v
       session.startedAt + TERMINAL_MAX_DURATION_MS,
     );
   }
-  for (const sessionId of pendingDetached.keys()) {
-    deadlines.push((lastDetachedTouch.get(sessionId) ?? 0) + DETACHED_TOUCH_MS);
+  const { lastTouch, pending } = detachedBuffers(ctx);
+  for (const sessionId of pending.keys()) {
+    deadlines.push((lastTouch.get(sessionId) ?? 0) + DETACHED_TOUCH_MS);
   }
   const tickets = await ctx.storage.list<{ expiresAt: number }>({
     prefix: TERMINAL_TICKET_PREFIX,
