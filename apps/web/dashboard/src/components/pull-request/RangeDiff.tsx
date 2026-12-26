@@ -6,6 +6,7 @@ export function RangeDiff({ target, base }: { target: Target; base: string }) {
   const diff = useRangeDiff(target, base);
   return (
     <DiffView
+      subject={`${target.targetKey} ${base}`}
       patch={diff.data?.patch}
       loading={diff.isLoading}
       truncated={diff.data?.truncated}

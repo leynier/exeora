@@ -41,6 +41,8 @@ pub(super) fn init(cwd: &Path) {
     git(cwd, &["init", "-q", "-b", "main"]);
     git(cwd, &["config", "user.name", "Exeora Test"]);
     git(cwd, &["config", "user.email", "test@exeora.dev"]);
+    // Git for Windows is set up to write CRLF, and the tests read files back.
+    git(cwd, &["config", "core.autocrlf", "false"]);
 }
 
 /// A bare origin with one commit, the repository it was pushed from, and a

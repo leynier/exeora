@@ -16,7 +16,6 @@ use oauth2::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    fs,
     io::ErrorKind,
     sync::{Arc, Mutex},
 };
@@ -495,9 +494,8 @@ pub fn save_credentials(credentials: &StoredCredentials) -> Result<()> {
     if let Some(parent) = path.parent() {
         // The path can be explicitly overridden for tests or a managed
         // installation. Do not chmod an arbitrary existing parent (for
-        // example /tmp); private::write still rejects symlinked components
-        // before replacing the credential file.
-        fs::create_dir_all(parent)?;
+        // example /tmp). A link on the way is looked at before anything is made.
+        crate::private::make_way(parent)?;
     }
     crate::private::write(&path, serialized.as_bytes(), 0o600)?;
     Ok(())
