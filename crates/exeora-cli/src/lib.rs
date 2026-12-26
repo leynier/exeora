@@ -16,6 +16,7 @@ pub mod policy;
 pub(crate) mod private;
 pub mod projects;
 pub mod protocol;
+pub(crate) mod relay;
 pub mod repo;
 #[cfg(test)]
 pub(crate) mod testing;
