@@ -1,4 +1,4 @@
-use super::config::ResolvedServer;
+use super::{config::ResolvedServer, http_client::HttpClient};
 use crate::CLI_VERSION;
 use anyhow::{Context, Result};
 use http::{HeaderName, HeaderValue, header::AUTHORIZATION};
@@ -84,7 +84,8 @@ pub async fn connect_server(server: &ResolvedServer, root: &Path) -> Result<McpC
     if !headers.is_empty() {
         transport_config = transport_config.custom_headers(headers);
     }
-    let transport = StreamableHttpClientTransport::from_config(transport_config);
+    let transport =
+        StreamableHttpClientTransport::with_client(HttpClient::new()?, transport_config);
     info.serve_with_lifecycle(transport, lifecycle())
         .await
         .context("Could not initialize HTTP MCP server")

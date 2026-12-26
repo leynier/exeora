@@ -1,6 +1,8 @@
 mod config;
 mod error_text;
+mod http_client;
 mod names;
+mod sessions;
 mod transport;
 
 pub use config::{MCP_CONFIG_FILENAME, McpServerConfig, McpUserConfig, user_config_path};
@@ -11,34 +13,30 @@ use anyhow::{Context, Result, anyhow, bail};
 use config::{ResolvedServer, effective_servers, validate_server};
 use futures_util::future::join_all;
 use names::{exposed_name, publishable_catalog};
-use rmcp::model::CallToolRequestParams;
+use rmcp::{
+    ServiceError,
+    model::{CallToolRequestParams, ErrorCode},
+};
 use serde_json::{Map, Value};
+use sessions::{ClientKey, Doubt, Sessions};
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
     future::Future,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex as SyncMutex},
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
 use transport::{McpClient, connect_server};
 
-const MCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const MCP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
 const MCP_TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(300);
+/// What a call is answered with when its server went away under it.
+const CALL_LOST: &str = "no result came back from the server. The tool may already have done \
+    its work, so the call was not repeated. The next call connects again if it has to";
 /// How soon a server that failed is tried again, on the next reconnect.
 const MCP_RETRY_AFTER: Duration = Duration::from_secs(30);
-
-/// A stdio server runs in the directory it serves, so each workspace gets its
-/// own process. An HTTP server has no working directory, so one session per
-/// project and server is enough, whatever workspace the call names.
-#[derive(Debug, Clone, Hash, PartialEq, Eq)]
-struct ClientKey {
-    project_id: String,
-    server: String,
-    root: Option<PathBuf>,
-}
 
 struct ProjectServers {
     project: ProjectEntry,
@@ -102,7 +100,7 @@ pub struct McpManager {
     projects: SyncMutex<Vec<Arc<ProjectServers>>>,
     discovered: SyncMutex<Discovered>,
     discovery: Mutex<()>,
-    clients: Mutex<HashMap<ClientKey, Arc<McpClient>>>,
+    sessions: Sessions,
     warnings: Vec<String>,
 }
 
@@ -153,7 +151,7 @@ impl McpManager {
             projects: SyncMutex::new(projects),
             discovered: SyncMutex::new(Discovered::default()),
             discovery: Mutex::new(()),
-            clients: Mutex::new(HashMap::new()),
+            sessions: Sessions::default(),
             warnings,
         }
     }
@@ -218,11 +216,10 @@ impl McpManager {
         // A project that moved keeps its id. Only the sessions of the
         // directory it left are ended, which `kill_root` did when the root
         // went; the ones that have no directory go here.
-        self.end_sessions(|key| {
+        self.sessions.end(|key| {
             changes.removed.contains(&key.project_id)
                 && (key.root.is_none() || !changes.added.contains(&key.project_id))
-        })
-        .await;
+        });
         changes
     }
 
@@ -380,48 +377,58 @@ impl McpManager {
             .client_for(project, root, server_name, server)
             .await
             .map_err(shown)?;
+        // Whether an HTTP server still knows the session only shows in what
+        // it answers, so any call that brings no result raises the question,
+        // one that is cancelled too. Whether a process is there, its pipe says.
+        let mut doubt = Doubt {
+            sessions: &self.sessions,
+            client: &client,
+            raised: server.config.url.is_some(),
+        };
+        let request = CallToolRequestParams::new(tool_name.to_owned()).with_arguments(args);
         let result = bounded(MCP_TOOL_CALL_TIMEOUT, async {
-            client
-                .call_tool(CallToolRequestParams::new(tool_name.to_owned()).with_arguments(args))
-                .await
-                .map_err(anyhow::Error::from)
+            client.call_tool(request).await.map_err(|error| {
+                // Not sent again: nothing tells a call that never arrived
+                // from one whose answer was lost, and what a server says
+                // about its tools is a hint, not a promise.
+                let lost = matches!(
+                    error,
+                    ServiceError::TransportClosed | ServiceError::TransportSend(_)
+                );
+                // A server that knows the tool or its arguments well enough
+                // to refuse them knows the session.
+                if let ServiceError::McpError(refusal) = &error
+                    && [ErrorCode::METHOD_NOT_FOUND, ErrorCode::INVALID_PARAMS]
+                        .contains(&refusal.code)
+                {
+                    doubt.raised = false;
+                }
+                let error = anyhow::Error::from(error);
+                if lost {
+                    doubt.raised = true;
+                    error.context(CALL_LOST)
+                } else {
+                    error
+                }
+            })
         })
         .await
         .with_context(|| format!("MCP tool `{server_name}/{tool_name}` failed"))
         .map_err(shown)?;
+        doubt.raised = false;
         serde_json::to_value(result).context("Could not encode the MCP tool result")
     }
 
     /// Stops the stdio servers started in a workspace that is going away.
     pub async fn kill_root(&self, root: &Path) {
         let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        self.end_sessions(|key| key.root.as_deref() == Some(root.as_path()))
-            .await;
-    }
-
-    async fn end_sessions(&self, ends: impl Fn(&ClientKey) -> bool) {
-        let ended = {
-            let mut clients = self.clients.lock().await;
-            let keys = clients
-                .keys()
-                .filter(|key| ends(key))
-                .cloned()
-                .collect::<Vec<_>>();
-            keys.into_iter()
-                .filter_map(|key| clients.remove(&key))
-                .collect::<Vec<_>>()
-        };
-        for client in ended {
-            client.cancellation_token().cancel();
-        }
+        self.sessions
+            .end(|key| key.root.as_deref() == Some(root.as_path()));
     }
 
     /// Ends every upstream session and the processes behind them.
     pub async fn shutdown(&self) {
-        let clients = std::mem::take(&mut *self.clients.lock().await);
-        for client in clients.into_values() {
-            client.cancellation_token().cancel();
-        }
+        self.sessions.end(|_| true);
     }
 
     fn discovered(&self) -> std::sync::MutexGuard<'_, Discovered> {
@@ -448,7 +455,7 @@ impl McpManager {
             Err(error) => {
                 // A session that cannot list its tools is not worth keeping:
                 // the retry should start the server afresh.
-                self.forget_client(&client).await;
+                self.sessions.forget(&client);
                 return Err(error)
                     .with_context(|| format!("Could not list tools from `{server_name}`"));
             }
@@ -490,39 +497,10 @@ impl McpManager {
             server: server_name.to_owned(),
             root: server.config.command.is_some().then(|| root.clone()),
         };
-        {
-            let clients = self.clients.lock().await;
-            if let Some(client) = clients.get(&key)
-                && !client.is_closed()
-            {
-                return Ok(client.clone());
-            }
-        }
-
-        // Connected outside the lock: a server that takes twenty seconds to
-        // start must not hold up calls to every other one.
-        let client = Arc::new(
-            bounded(MCP_CONNECT_TIMEOUT, connect_server(server, &root))
-                .await
-                .with_context(|| format!("Could not connect to MCP server `{server_name}`"))?,
-        );
-        let mut clients = self.clients.lock().await;
-        if let Some(existing) = clients.get(&key)
-            && !existing.is_closed()
-        {
-            client.cancellation_token().cancel();
-            return Ok(existing.clone());
-        }
-        clients.insert(key, client.clone());
-        Ok(client)
-    }
-
-    async fn forget_client(&self, client: &Arc<McpClient>) {
-        self.clients
-            .lock()
+        self.sessions
+            .get(key, || connect_server(server, &root))
             .await
-            .retain(|_, candidate| !Arc::ptr_eq(candidate, client));
-        client.cancellation_token().cancel();
+            .with_context(|| format!("Could not connect to MCP server `{server_name}`"))
     }
 }
 
@@ -537,6 +515,8 @@ async fn bounded<T>(duration: Duration, future: impl Future<Output = Result<T>>)
 
 #[cfg(test)]
 mod catalog_tests;
+#[cfg(all(test, unix))]
+mod restart_tests;
 
 #[cfg(test)]
 mod tests {
