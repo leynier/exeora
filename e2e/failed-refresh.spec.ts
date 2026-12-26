@@ -23,6 +23,10 @@ async function failing(page: Page) {
 const comeBack = (page: Page) =>
   page.evaluate(() => document.dispatchEvent(new Event("visibilitychange", { bubbles: true })));
 
+/** What the message says above data that stayed, and where there is none. */
+const STALE = "Could not refresh. What you see may be out of date.";
+const MISSING = "Could not load this data";
+
 const workspaces = `/api/projects/${project.id}/workspaces`;
 const cases = [
   { name: "Projects", path: "/projects", fails: "/api/projects", shows: "E2E project" },
@@ -50,7 +54,8 @@ for (const { name, path, fails, shows } of cases) {
 
     down.add(fails);
     await page.clock.runFor(POLL);
-    await expect(page.getByRole("alert")).toBeVisible();
+    // The Workspace says it about its own list, in its own words.
+    await expect(page.getByRole("alert")).toContainText(name === "Workspace" ? MISSING : STALE);
     await expect(content).toBeVisible();
     await expect(page.getByText("temporarily unavailable")).toHaveCount(0);
 
@@ -68,7 +73,7 @@ for (const { name, path, fails, shows } of cases) {
     down.add(fails);
     await openWorkspace(page, `/dashboard${path}`);
     const content = page.getByRole("main").getByText(shows).first();
-    await expect(page.getByRole("alert")).toBeVisible();
+    await expect(page.getByRole("alert")).toContainText(MISSING);
     await expect(content).toHaveCount(0);
 
     down.clear();
@@ -95,7 +100,7 @@ for (const [name, path, shows] of [
 
     down.add("/api/me");
     await comeBack(page);
-    await expect(page.getByRole("alert")).toBeVisible();
+    await expect(page.getByRole("alert")).toContainText(STALE);
     await expect(content).toBeVisible();
 
     down.clear();
