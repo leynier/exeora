@@ -61,3 +61,36 @@ for (const [name, detail, asks, empty] of [
     await expect(alert).toHaveCount(0);
   });
 }
+
+for (const area of ["working", "staged"]) {
+  test(`says nothing about a ${area} file while the list of changes cannot be read`, async ({
+    page,
+  }) => {
+    let down = true;
+    await signedIn(page);
+    await mockWorkspaceV2(page);
+    const failure = { status: 503, json: { error: "LOCAL_EXECUTOR_OFFLINE", message: OFFLINE } };
+    await page.route("**/workspace/status*", (route) =>
+      down ? route.fulfill(failure) : route.fallback(),
+    );
+    await page.route("**/workspace/diff?*", (route) =>
+      route.fulfill({ json: { kind: "diff", path: "main.txt", area, patch, binary: false } }),
+    );
+    await openWorkspace(
+      page,
+      `/dashboard/workspace?project=${project.id}&view=source&detail=diff:${area}:main.txt`,
+    );
+
+    const alert = page.getByRole("alert").filter({ hasText: OFFLINE });
+    await expect(alert).toBeVisible();
+    await expect(page.getByText("No textual diff")).toHaveCount(0);
+
+    down = false;
+    await alert.getByRole("button", { name: "Try again" }).click();
+    await expect(alert).toHaveCount(0);
+    // The list that arrives has the file changed and not staged, so only one of
+    // the two is still there to show.
+    await expect(page.locator(".git-diff")).toHaveCount(area === "working" ? 1 : 0);
+    await expect(page.getByText("No textual diff")).toHaveCount(0);
+  });
+}
