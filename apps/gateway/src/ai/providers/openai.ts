@@ -11,6 +11,7 @@ import {
   providerFetch,
   readJson,
   responsesInput,
+  unnamedRefusal,
 } from "./http.js";
 import { decodeJwtPayload, stringClaim, tokenExpiresAt } from "./jwt.js";
 import { sseEvents } from "./sse.js";
@@ -124,6 +125,12 @@ export const openai: AiProvider = {
       client_id: CODEX_CLIENT_ID,
       redirect_uri: OAUTH_REDIRECT_URI,
     });
+    if (tokens === null) {
+      throw new AiError(
+        "reconnect",
+        "ChatGPT no longer accepts this account's authorization. Link it again from the settings.",
+      );
+    }
     return { status: "granted", tokens };
   },
 
@@ -255,26 +262,35 @@ async function discoverModels(fetcher: typeof fetch, credential: Credential) {
     : listed;
 }
 
+/** What OpenAI calls a refresh token that has ended, as Codex reads it. */
+const ENDED = ["refresh_token_expired", "refresh_token_reused", "refresh_token_invalidated"];
+
+/** Null when the code or the refresh token itself is refused. */
 async function exchange(
   fetcher: typeof fetch,
   fields: Record<string, string>,
-): Promise<GrantedTokens> {
+): Promise<GrantedTokens | null> {
   const response = await providerFetch(fetcher, LABEL, OAUTH_TOKEN_URL, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
     body: formBody(fields),
   });
-  if (response.status === 400 || response.status === 401) {
-    const body = (await readJson(response, LABEL).catch(() => ({}))) as { error?: unknown };
-    if (body.error === "invalid_grant" || response.status === 401) {
-      throw new AiError(
-        "reconnect",
-        "ChatGPT no longer accepts this account's authorization. Link it again from the settings.",
-      );
-    }
+  if (response.status === 400 || response.status === 401 || response.status === 403) {
+    const code = errorCode(await readJson(response, LABEL).catch(() => null));
+    if (code === "invalid_grant" || ENDED.includes(code)) return null;
+    // Without one of these it can come from what stands before OpenAI.
+    throw unnamedRefusal(LABEL);
   }
   await expectOk(response, LABEL);
   return grantOf(await readJson(response, LABEL));
+}
+
+/** Wherever OpenAI puts it: `error` as OAuth has it, the `code` inside it, or `code`. */
+function errorCode(body: unknown): string {
+  const { error, code } = (body ?? {}) as { error?: unknown; code?: unknown };
+  const inner = (error as { code?: unknown } | null | undefined)?.code;
+  const named = [error, inner, code].find((value) => typeof value === "string" && value !== "");
+  return typeof named === "string" ? named.toLowerCase() : "";
 }
 
 /** The grant out of a token answer, with the account read from the tokens themselves. */
