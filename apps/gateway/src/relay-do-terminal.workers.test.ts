@@ -177,6 +177,47 @@ describe("terminal sessions", () => {
     executor.socket.close(1000, "done");
   });
 
+  it("writes only the output it buffered itself", async () => {
+    const executor = await terminalExecutor();
+    const viewer = await openViewer("term_mine");
+    viewer.socket.close(1000, "reload");
+    await eventually(async () => {
+      await runInDurableObject(relay(), async (_instance, state) => {
+        expect(state.getWebSockets("terminal")).toHaveLength(0);
+      });
+    });
+    for (const data of ["b25lCg==", "dHdvCg=="]) {
+      executor.socket.send(
+        encodeMessage({ type: "terminal.output", sessionId: "term_mine", data }),
+      );
+    }
+    const mine = relay();
+    await eventually(async () => {
+      await runInDurableObject(mine, async (_instance, state) => {
+        expect(await state.storage.getAlarm()).not.toBeNull();
+      });
+    });
+
+    // The alarm of another object changes nothing here.
+    freshRelay();
+    await runInDurableObject(relay(), async (_instance, state) => {
+      await state.storage.setAlarm(Date.now() + 60_000);
+    });
+    await runDurableObjectAlarm(relay());
+    expect(await relay().listTerminals()).toEqual([]);
+    const other = await terminalExecutor();
+
+    await runDurableObjectAlarm(mine);
+    await runInDurableObject(mine, async (_instance, state) => {
+      const rows = await state.storage.list<StoredTerminalSession>({
+        prefix: TERMINAL_SESSION_PREFIX,
+      });
+      expect([...rows.values()][0]?.replay).toEqual(["b25lCg==", "dHdvCg=="]);
+    });
+    other.socket.close(1000, "done");
+    executor.socket.close(1000, "done");
+  });
+
   it("forgets every terminal when a new CLI process says hello", async () => {
     const stale = await terminalExecutor();
     const detached = await openViewer("term_detached");

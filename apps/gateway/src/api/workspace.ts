@@ -133,13 +133,16 @@ workspace.get("/api/terminals", async (c) => {
       c.env.DEVICE_RELAY.getByName(relayName(userId, device.id)).listTerminals(),
     ),
   );
-  const listed = results.flatMap((result, index) => {
+  const found = results.flatMap((result, index) => {
     if (result.status === "fulfilled") {
       return result.value.map((terminal) => ({ terminal, deviceId: devices[index]?.id }));
     }
     console.error("listing terminals failed", result.reason);
     return [];
   });
+  // The dashboard opens whatever is listed, so only what it may open is.
+  const projects = found.length === 0 ? new Set<string>() : await projectIdsOf(c.env, userId);
+  const listed = found.filter(({ terminal }) => projects.has(terminal.projectId));
 
   // A terminal in a project root names no workspace, and a root is in one
   // location or another. The machine that holds the terminal says which, so
@@ -160,6 +163,15 @@ workspace.get("/api/terminals", async (c) => {
     }),
   });
 });
+
+async function projectIdsOf(env: Pick<Env, "DB">, userId: string): Promise<Set<string>> {
+  const rows = await db(env)
+    .select({ id: schema.projects.id })
+    .from(schema.projects)
+    .where(eq(schema.projects.userId, userId))
+    .all();
+  return new Set(rows.map(({ id }) => id));
+}
 
 /** The selector of each location's root other than the default, by project and machine. */
 async function rootSelectors(

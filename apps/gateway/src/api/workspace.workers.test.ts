@@ -1,10 +1,12 @@
-import { createExecutionContext, env } from "cloudflare:test";
+import { createExecutionContext, env, runInDurableObject } from "cloudflare:test";
 import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
 import { attachMachine } from "../ai/fixtures.js";
 import { db, schema } from "../db/client.js";
 import worker from "../index.js";
+import { putStoredTerminal } from "../relay-do-terminal-sessions.js";
 import { api } from "./index.js";
+import { relayName } from "./ops.js";
 
 const OWNER = "usr_workspace_owner";
 const OTHER = "usr_workspace_other";
@@ -128,6 +130,27 @@ describe("workspace ownership and availability", () => {
     const other = await call("/api/terminals", OTHER);
     expect(other.status).toBe(200);
     expect(await other.json()).toEqual({ items: [] });
+  });
+
+  it("leaves out terminals of projects the account does not have", async () => {
+    const relay = env.DEVICE_RELAY.getByName(relayName(OWNER, DEVICE));
+    await runInDurableObject(relay, async (_instance, state) => {
+      for (const projectId of [PROJECT, "prj_not_there"]) {
+        await putStoredTerminal(state, {
+          sessionId: `term_${projectId}`,
+          projectId,
+          targetKey: `${projectId}:main`,
+          startedAt: 1,
+          lastActivityAt: 1,
+          replay: [],
+          replayBytes: 0,
+        });
+      }
+    });
+    const response = await call("/api/terminals");
+    expect(await response.json()).toEqual({
+      items: [{ sessionId: `term_${PROJECT}`, projectId: PROJECT, startedAt: 1 }],
+    });
   });
 
   it("resolves only workspaces that belong to the owner's project", async () => {
