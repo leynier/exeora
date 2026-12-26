@@ -322,6 +322,8 @@ export class DeviceRelay extends DurableObject<Env> {
     // worth issuing if the machine can answer within its thirty seconds.
     const wake = await ensureAwake(this.ctx, this.cloud, this.env, this.fetcher);
     if (!wake.ok) return null;
+    // A shell asked of a machine that is not there would only ever connect.
+    if (!this.cloud.config && silentExecutor(this.ctx)) return null;
     return issueTerminalTicket(this.ctx, projectId, workspaceId, workspaceSlug, origin);
   }
 

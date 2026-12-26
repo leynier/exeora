@@ -240,7 +240,11 @@ workspace.post("/api/projects/:id/terminal-ticket", zValidator("query", targetQu
   );
   if (!ticket) {
     return c.json(
-      { error: "terminal_unavailable", message: "Connect or update the Exeora CLI." },
+      {
+        error: "terminal_unavailable",
+        message:
+          "This machine is not answering. Check that it is online and that its Exeora CLI is running and up to date.",
+      },
       409,
     );
   }
