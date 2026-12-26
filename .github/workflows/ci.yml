@@ -114,7 +114,9 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
-          cargo bench --workspace --no-run
+          # Compiled, never run. The bench profile would link each of them with
+          # full link-time optimization, which takes longer than all the rest.
+          cargo bench --workspace --no-run --profile dev
 
       # The gateway's tests run under workerd, which needs the wrangler config
       # to resolve bindings. It reads .dev.vars for secrets, so a placeholder
