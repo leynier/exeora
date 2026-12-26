@@ -5,10 +5,12 @@ import {
   formBody,
   GENERATE_TIMEOUT_MS,
   listedModels,
+  noAnswer,
   outputText,
   providerFetch,
   readJson,
   responsesInput,
+  unnamedRefusal,
 } from "./http.js";
 import { decodeJwtPayload, stringClaim } from "./jwt.js";
 import {
@@ -49,6 +51,7 @@ const API_CHAT_URL = "https://api.x.ai/v1/chat/completions";
 const API_MODELS_URL = "https://api.x.ai/v1/models";
 
 const LABEL = "xAI";
+const REFRESH_DISCOVERY_TIMEOUT_MS = 5_000;
 const DEFAULT_INTERVAL_S = 5;
 const DEFAULT_EXPIRES_S = 15 * 60;
 const FORM_HEADERS = {
@@ -128,7 +131,8 @@ export const xai: AiProvider = {
 
   async refresh(fetcher, env, refreshToken) {
     const client = requireClientId(env);
-    const endpoints = await discover(fetcher);
+    // Two requests in one lease, so the first gets less time.
+    const endpoints = await discover(fetcher, REFRESH_DISCOVERY_TIMEOUT_MS);
     const response = await providerFetch(fetcher, LABEL, endpoints.token, {
       method: "POST",
       headers: FORM_HEADERS,
@@ -138,14 +142,13 @@ export const xai: AiProvider = {
         client_id: client,
       }),
     });
-    if (response.status === 400 || response.status === 401) {
-      const body = (await readJson(response, LABEL).catch(() => ({}))) as { error?: unknown };
-      if (body.error === "invalid_grant" || response.status === 401) {
-        throw new AiError(
-          "reconnect",
-          "xAI no longer accepts this account's authorization. Link it again from the settings.",
-        );
-      }
+    if (response.status === 400 || response.status === 401 || response.status === 403) {
+      const body = (await readJson(response, LABEL).catch(() => null)) as {
+        error?: unknown;
+      } | null;
+      if (body?.error === "invalid_grant") return null;
+      // Anything else is about this gateway's client, or about the way there.
+      throw unnamedRefusal(LABEL);
     }
     await expectOk(response, LABEL);
     return grantOf(await readJson(response, LABEL));
@@ -232,11 +235,16 @@ interface Endpoints {
  * the document was fetched from (OpenID Connect Discovery 1.0 §4.3), and
  * each endpoint must be https on that same host.
  */
-async function discover(fetcher: typeof fetch): Promise<Endpoints> {
+async function discover(fetcher: typeof fetch, timeoutMs?: number): Promise<Endpoints> {
   const response = await providerFetch(fetcher, LABEL, OIDC_DISCOVERY_URL, {
     headers: { Accept: "application/json" },
+    timeoutMs,
   });
-  await expectOk(response, LABEL);
+  if (!response.ok) {
+    // A public document: whatever refuses it knows nothing of the account.
+    await response.text().catch(() => "");
+    throw noAnswer(LABEL);
+  }
   const body = (await readJson(response, LABEL)) as {
     issuer?: unknown;
     device_authorization_endpoint?: unknown;

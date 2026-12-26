@@ -3,7 +3,7 @@ import { decryptSecret, encryptSecret } from "../cloud/credentials.js";
 import { db, schema } from "../db/client.js";
 import type { AiProviderId } from "../db/schema-ai.js";
 import "../env.js";
-import type { CredentialEnv, CredentialKey } from "./credentials.js";
+import { type CredentialEnv, type CredentialKey, unwritten } from "./credentials.js";
 import type { DeviceLogin, DeviceLoginStart } from "./providers/types.js";
 
 /**
@@ -42,7 +42,8 @@ export async function storeLogin(
       target: [schema.aiDeviceLogins.userId, schema.aiDeviceLogins.provider],
       set: values,
     })
-    .run();
+    .run()
+    .catch(unwritten);
 }
 
 /** The login in progress, or null when none was started or the one started could not be read. */
@@ -68,7 +69,6 @@ export async function readLogin(
       secret = await decryptSecret(key.credentialsKey, row.secretCiphertext);
     }
   } catch {
-    await deleteLogin(env, userId, provider);
     return null;
   }
   return {
@@ -91,5 +91,6 @@ export async function deleteLogin(
     .where(
       and(eq(schema.aiDeviceLogins.userId, userId), eq(schema.aiDeviceLogins.provider, provider)),
     )
-    .run();
+    .run()
+    .catch(unwritten);
 }

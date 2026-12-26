@@ -79,7 +79,20 @@ function sentenceFor(status: number, label: string): string {
     return `${label} no longer accepts this account's credential. Link it again from the settings.`;
   }
   if (status === 429) return `${label} is rate limiting this account. Try again in a minute.`;
-  return `${label} could not answer. Try again in a few minutes.`;
+  return noAnswer(label).message;
+}
+
+/** For an answer that says nothing of the credential: the next request may be answered. */
+export function noAnswer(label: string): AiError {
+  return new AiError("unavailable", `${label} could not answer. Try again in a few minutes.`);
+}
+
+/** For a refusal that does not say why. The login may be over, so it says what to do then. */
+export function unnamedRefusal(label: string): AiError {
+  return new AiError(
+    "unavailable",
+    `${label} did not accept this account's sign-in. Try again in a few minutes. If it goes on, link it again from the settings.`,
+  );
 }
 
 /** The body as JSON, or an `AiError` when it is not. */

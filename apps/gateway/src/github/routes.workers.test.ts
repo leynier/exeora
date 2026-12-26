@@ -228,6 +228,15 @@ describe("GET /api/github", () => {
     expect(await installations(USER)).toEqual([]);
   });
 
+  it("asks an account whose token was kept under another key to connect again", async () => {
+    await connected();
+    const other = await envOn({ CLOUD_CREDENTIALS_KEY: "f".repeat(64) });
+    const seen = async (testEnv: typeof other) =>
+      (await call("/api/github", { userId: USER, env: testEnv })).json();
+    expect(await seen(other)).toMatchObject({ connected: false, reconnect: true });
+    expect(await seen(await envOn())).toMatchObject({ connected: true, reconnect: false });
+  });
+
   it("asks an account whose authorization is gone to connect again", async () => {
     // Holds the installation, from before tokens were kept or since GitHub
     // stopped accepting the one it had.

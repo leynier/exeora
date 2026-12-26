@@ -78,7 +78,12 @@ export interface AiProvider {
   oauthConfigured?: (env: AiEnv) => boolean;
   startDeviceLogin(fetcher: typeof fetch, env: AiEnv): Promise<DeviceLoginStart>;
   pollDeviceLogin(fetcher: typeof fetch, env: AiEnv, login: DeviceLogin): Promise<DevicePoll>;
-  refresh(fetcher: typeof fetch, env: AiEnv, refreshToken: string): Promise<GrantedTokens>;
+  /**
+   * Null when the provider refuses the refresh token itself, which ends the
+   * link. Whatever else goes wrong is thrown, and says nothing of the token.
+   * Has to end well within the lease of `renewal-lease.ts`.
+   */
+  refresh(fetcher: typeof fetch, env: AiEnv, refreshToken: string): Promise<GrantedTokens | null>;
   validateKey(fetcher: typeof fetch, key: string): Promise<{ accountLabel?: string | undefined }>;
   listModels(fetcher: typeof fetch, credential: Credential): Promise<AiModel[]>;
   generate(

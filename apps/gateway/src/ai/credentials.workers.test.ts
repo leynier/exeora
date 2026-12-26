@@ -190,7 +190,7 @@ describe("current", () => {
     expect(failure).toBeInstanceOf(AiError);
     expect(failure).toMatchObject({ kind: "reconnect" });
     expect(await stored()).toBeUndefined();
-    expect(await linkedProviders(env, USER)).toEqual([]);
+    expect(await linkedProviders(env, KEY, USER)).toEqual([]);
   });
 
   it("forgets a token about to expire that has nothing to renew it with", async () => {
@@ -205,6 +205,27 @@ describe("current", () => {
     });
     expect(await stored()).toBeUndefined();
     expect(fake.asked).toHaveLength(0);
+  });
+
+  it.each([60_000, 3_600_000])("keeps one it cannot read, with %i ms left", async (left) => {
+    const now = Date.now();
+    const granted = { access: "at_1", refresh: "rt_1", expiresAt: now + left };
+    await storeCredential(env, KEY, USER, "openai", "oauth", granted);
+    const before = await stored();
+    const other = { credentialsKey: "f".repeat(64) };
+    const fake = fakeProvider(() => undefined);
+    await expect(current(aiOn(), other, USER, openai, fake.fetcher, now)).rejects.toMatchObject({
+      kind: "reconnect",
+    });
+    expect(fake.asked).toHaveLength(0);
+    expect(await stored()).toEqual(before);
+    // Offered to be linked again, which puts a new one in its place.
+    expect(await linkedProviders(env, other, USER)).toEqual([]);
+    expect(await linkedProviders(env, KEY, USER)).toHaveLength(1);
+    await storeCredential(env, other, USER, "openai", "api_key", { access: "sk_2" });
+    expect(await current(aiOn(), other, USER, openai, fake.fetcher, now)).toMatchObject({
+      access: "sk_2",
+    });
   });
 
   it("leaves the credential alone when the provider merely cannot be reached", async () => {

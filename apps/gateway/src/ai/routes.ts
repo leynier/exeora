@@ -58,7 +58,7 @@ ai.get("/api/ai", async (c) => {
     return c.json({ enabled: false, providers: [], settings: null, oauthAvailable: false });
   }
   const userId = c.get("userId");
-  const linked = await linkedProviders(c.env, userId);
+  const linked = await linkedProviders(c.env, config, userId);
   return c.json({
     enabled: true,
     providers: config.offered.map(({ provider, authKinds }) => {
@@ -123,15 +123,15 @@ ai.post("/api/ai/providers/:provider/device/poll", async (c) => {
   }
   const userId = c.get("userId");
   const id = offered.provider.id;
-  const login = await readLogin(c.env, config, userId, id);
-  if (!login) {
-    return c.json({ error: "ai_login_missing", message: "No device login is in progress." }, 404);
-  }
-  if (login.expiresAt <= Date.now()) {
-    await deleteLogin(c.env, userId, id);
-    return c.json({ status: "expired" });
-  }
   try {
+    const login = await readLogin(c.env, config, userId, id);
+    if (!login) {
+      return c.json({ error: "ai_login_missing", message: "No device login is in progress." }, 404);
+    }
+    if (login.expiresAt <= Date.now()) {
+      await deleteLogin(c.env, userId, id);
+      return c.json({ status: "expired" });
+    }
     const poll = await offered.provider.pollDeviceLogin(outbound(), c.env, login);
     if (poll.status === "pending") return c.json({ status: "pending" });
     await deleteLogin(c.env, userId, id);
@@ -178,9 +178,14 @@ ai.delete("/api/ai/providers/:provider", async (c) => {
   const offered = named(c, config);
   if (!offered) return c.json({ error: "not_found" }, 404);
   const userId = c.get("userId");
-  const removed = await forgetCredential(c.env, userId, offered.provider.id);
-  await deleteLogin(c.env, userId, offered.provider.id);
-  return c.json({ ok: true, removed });
+  try {
+    const removed = await forgetCredential(c.env, userId, offered.provider.id);
+    await deleteLogin(c.env, userId, offered.provider.id);
+    return c.json({ ok: true, removed });
+  } catch (error) {
+    if (error instanceof AiError) return aiFailure(c, error);
+    throw error;
+  }
 });
 
 ai.get("/api/ai/providers/:provider/models", async (c) => {

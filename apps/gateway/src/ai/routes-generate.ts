@@ -114,7 +114,7 @@ async function generate(
     chosen ??
     operation.provider ??
     settings.defaultProvider ??
-    (await linkedProviders(c.env, userId))[0]?.provider;
+    (await linkedProviders(c.env, config, userId))[0]?.provider;
   const offered = providerId ? offeredProvider(config, providerId) : null;
   if (!offered) {
     return c.json(

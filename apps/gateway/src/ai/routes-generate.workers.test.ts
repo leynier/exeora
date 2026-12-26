@@ -4,7 +4,7 @@ import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { db, schema } from "../db/client.js";
 import { replaceOutbound } from "../github/outbound.js";
-import { storeCredential } from "./credentials.js";
+import { linkedProviders, storeCredential } from "./credentials.js";
 import {
   type Asked,
   aiOff,
@@ -245,6 +245,32 @@ describe("POST /api/projects/:id/ai/commit-message", () => {
       provider: "openai",
       model: "gpt-5.5",
     });
+  });
+
+  it("renews an expired token once for two requests, and answers both", async () => {
+    machine = await attachMachine(OWNER, DEVICE, PROJECT, () => STAGED);
+    await storeCredential(env, KEY, OWNER, "openai", "oauth", {
+      access: "at_1",
+      refresh: "rt_1",
+      expiresAt: Date.now() - 3_600_000,
+    });
+    const used: (string | null)[] = [];
+    const fake = provider(async (asked) => {
+      if (asked.url.endsWith("/oauth/token")) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return Response.json({ access_token: "at_2", refresh_token: "rt_2", expires_in: 3600 });
+      }
+      used.push(asked.headers.get("authorization"));
+      const event = { type: "response.output_text.delta", delta: "Add login" };
+      return new Response(
+        `data: ${JSON.stringify(event)}\n\ndata: {"type":"response.completed"}\n\n`,
+      );
+    });
+    const answers = await Promise.all([commitMessage(), commitMessage()]);
+    expect(answers.map(({ status }) => status)).toEqual([200, 200]);
+    expect(fake.asked.filter(({ url }) => url.endsWith("/oauth/token"))).toHaveLength(1);
+    expect(used).toEqual(["Bearer at_2", "Bearer at_2"]);
+    expect(await linkedProviders(env, KEY, OWNER)).toHaveLength(1);
   });
 
   it("says when nothing is staged, without asking the provider", async () => {

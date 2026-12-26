@@ -13,7 +13,7 @@ import { connectUrl, disconnect, listInstallations } from "./installations.js";
 import { outbound } from "./outbound.js";
 import { listRepositories } from "./repositories.js";
 import { signConnectState } from "./state.js";
-import { hasUserToken } from "./user-token.js";
+import { hasReadableToken } from "./user-token.js";
 
 /**
  * GitHub for an account: whether it is connected, the repositories it can
@@ -66,7 +66,7 @@ github.get("/api/github", async (c) => {
   const installations = await listInstallations(c.env, userId);
   // Installations without the person's token reach nothing: what they may
   // see is asked of GitHub as them. Connecting again is what brings it back.
-  const authorized = await hasUserToken(c.env, userId);
+  const authorized = await hasReadableToken(c.env, userId);
   return c.json({
     enabled: true,
     connected: installations.length > 0 && authorized,

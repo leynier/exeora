@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { decryptSecret, encryptSecret } from "./credentials.js";
 
 const KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -21,5 +21,19 @@ describe("repository credentials at rest", () => {
     await expect(decryptSecret(other, sealed)).rejects.toThrow();
     await expect(decryptSecret(KEY, "v2.a.b")).rejects.toThrow("not in a form");
     await expect(encryptSecret("short", "token")).rejects.toThrow("64 hex");
+  });
+
+  it("says once in the log that stored credentials cannot be read, and nothing of them", async () => {
+    vi.resetModules();
+    const fresh = await import("./credentials.js");
+    const said = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const sealed = await fresh.encryptSecret(KEY, "token");
+    await fresh.decryptSecret(KEY, sealed);
+    expect(said).not.toHaveBeenCalled();
+    for (const other of [KEY.replace(/^0/, "f"), KEY.replace(/^0/, "e")]) {
+      await expect(fresh.decryptSecret(other, sealed)).rejects.toThrow();
+    }
+    expect(said.mock.calls).toEqual([["stored credentials cannot be decrypted"]]);
+    said.mockRestore();
   });
 });
