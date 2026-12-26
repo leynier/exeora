@@ -87,6 +87,13 @@ export async function storeUserTokens(
     .catch(unwritten);
 }
 
+/** Whether the account has a token that this gateway can read. */
+export async function hasReadableToken(env: UserTokenEnv, userId: string): Promise<boolean> {
+  const config = githubConfig(env);
+  const row = await read(env, userId);
+  return Boolean(config && row?.accessCiphertext && (await open(config, row.accessCiphertext)));
+}
+
 /** Whether the account has a token at all. Says nothing of whether GitHub still takes it. */
 export async function hasUserToken(env: Pick<Env, "DB">, userId: string): Promise<boolean> {
   const row = await db(env)
@@ -193,11 +200,7 @@ async function current(
     const expiresAt = row.accessExpiresAt?.getTime() ?? null;
     if (row.accessCiphertext === refused) return null;
     if (expiresAt !== null && expiresAt - now <= RENEW_MARGIN_MS) return null;
-    const token = await open(config, row.accessCiphertext);
-    if (token !== null) return held(token, row.accessCiphertext, row);
-    // Encrypted under a key this gateway no longer has: gone for good.
-    await forget(env, userId, row);
-    throw new GitHubReconnectError();
+    return opened(config, row);
   };
   return (
     (await stored()) ??
@@ -220,6 +223,7 @@ async function renew(
 ): Promise<Current> {
   const row = await connected(env, userId);
   const refreshToken = row.refreshCiphertext ? await open(config, row.refreshCiphertext) : null;
+  if (row.refreshCiphertext && refreshToken === null) throw new GitHubReconnectError();
   const granted = refreshToken === null ? null : await refresh(config, refreshToken, fetcher);
   if (granted === null) {
     await forget(env, userId, row, leased);
@@ -238,6 +242,10 @@ async function renew(
   return opened(config, await connected(env, userId));
 }
 
+/**
+ * One kept under another key is not to be had, and stays: with the right key
+ * it is good again, and connecting again puts another in its place.
+ */
 async function opened(config: GitHubConfig, row: Connected): Promise<Current> {
   const token = await open(config, row.accessCiphertext);
   if (token === null) throw new GitHubReconnectError();

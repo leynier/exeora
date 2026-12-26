@@ -41,6 +41,7 @@ export interface LinkedProvider {
 
 export async function linkedProviders(
   env: CredentialEnv,
+  key: CredentialKey,
   userId: string,
 ): Promise<LinkedProvider[]> {
   const rows = await db(env)
@@ -48,11 +49,17 @@ export async function linkedProviders(
       provider: schema.aiProviders.provider,
       kind: schema.aiProviders.authKind,
       accountLabel: schema.aiProviders.accountLabel,
+      accessCiphertext: schema.aiProviders.accessCiphertext,
     })
     .from(schema.aiProviders)
     .where(eq(schema.aiProviders.userId, userId))
     .all();
-  return rows;
+  const linked: LinkedProvider[] = [];
+  for (const { accessCiphertext, ...row } of rows) {
+    // One that cannot be read has to be linked again, and is offered for it.
+    if ((await open(key, accessCiphertext)) !== null) linked.push(row);
+  }
+  return linked;
 }
 
 /** Keeps what a provider granted, in place of whatever was kept before. */
@@ -132,11 +139,7 @@ export async function current(
     if (row.authKind === "oauth" && expiresAt !== null && expiresAt - now <= RENEW_MARGIN_MS) {
       return null;
     }
-    if (access === undefined) access = await open(key, row.accessCiphertext);
-    if (access !== null) return held(access, row);
-    // Encrypted under a key this gateway no longer has: gone for good.
-    await forget(env, row);
-    throw reconnect(provider);
+    return access ? held(access, row) : opened(key, provider, row);
   };
   return (
     (await stored()) ??
@@ -165,6 +168,7 @@ async function renew(
   const row = await read(env, userId, provider.id);
   if (!row) throw reconnect(provider);
   const refreshToken = row.refreshCiphertext ? await open(key, row.refreshCiphertext) : null;
+  if (row.refreshCiphertext && refreshToken === null) throw reconnect(provider);
   const granted = refreshToken === null ? null : await provider.refresh(fetcher, env, refreshToken);
   if (granted === null) {
     await forget(env, row, leased);
@@ -212,6 +216,10 @@ async function storedOver(
   }
 }
 
+/**
+ * One kept under another key is not to be had, and stays: with the right key
+ * it is good again, and linking again puts another in its place.
+ */
 async function opened(
   key: CredentialKey,
   provider: AiProvider,

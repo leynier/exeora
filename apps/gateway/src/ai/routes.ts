@@ -58,7 +58,7 @@ ai.get("/api/ai", async (c) => {
     return c.json({ enabled: false, providers: [], settings: null, oauthAvailable: false });
   }
   const userId = c.get("userId");
-  const linked = await linkedProviders(c.env, userId);
+  const linked = await linkedProviders(c.env, config, userId);
   return c.json({
     enabled: true,
     providers: config.offered.map(({ provider, authKinds }) => {

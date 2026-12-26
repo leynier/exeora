@@ -12,7 +12,13 @@ import {
   envOn,
   fakeGitHub,
 } from "./fixtures.js";
-import { currentUserToken, hasUserToken, userFetch } from "./user-token.js";
+import {
+  currentUserToken,
+  hasReadableToken,
+  hasUserToken,
+  storeUserTokens,
+  userFetch,
+} from "./user-token.js";
 
 /**
  * The person's own token: kept encrypted, renewed before it runs out, and
@@ -249,6 +255,37 @@ describe("the token of the person who connected", () => {
     await expect(currentUserToken(rotated, USER, fetcher)).rejects.toBeInstanceOf(
       GitHubReconnectError,
     );
-    expect(await hasUserToken(env, USER)).toBe(false);
+    expect(await hasReadableToken(rotated, USER)).toBe(false);
+
+    // It stays, so the right key finds it, and connecting again replaces it.
+    expect(await hasReadableToken(await envOn(), USER)).toBe(true);
+    expect((await currentUserToken(await envOn(), USER, fetcher)).token).toBe("ghu_first");
+    await storeUserTokens(
+      rotated,
+      { credentialsKey: rotated.CLOUD_CREDENTIALS_KEY as string },
+      USER,
+      { login: "octocat", id: 1 },
+      { accessToken: "ghu_again", expiresIn: null, refreshToken: null },
+    );
+    expect((await currentUserToken(rotated, USER, fetcher)).token).toBe("ghu_again");
   });
+
+  it.each(["ended", "good"])(
+    "stays under another key when it is %s, and GitHub is not asked",
+    async (state) => {
+      await authorize(USER, {
+        accessToken: "ghu_first",
+        expiresIn: state === "ended" ? 60 : 8 * HOUR,
+        refreshToken: "ghr_first",
+      });
+      const { fetcher, asked } = fakeGitHub(() => undefined);
+      const before = await stored();
+      const other = await envOn({ CLOUD_CREDENTIALS_KEY: "f".repeat(64) });
+      await expect(currentUserToken(other, USER, fetcher)).rejects.toBeInstanceOf(
+        GitHubReconnectError,
+      );
+      expect(asked).toEqual([]);
+      expect(await stored()).toEqual(before);
+    },
+  );
 });

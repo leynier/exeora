@@ -24,7 +24,21 @@ export async function encryptSecret(keyHex: string, plaintext: string): Promise<
   return `${VERSION}.${encode(iv)}.${encode(new Uint8Array(ciphertext))}`;
 }
 
+/** Said once by each process: with a wrong key it would be said of every credential. */
+let saidUnreadable = false;
+
+/** Throws when it was kept under another key, which says so in the log. */
 export async function decryptSecret(keyHex: string, sealed: string): Promise<string> {
+  try {
+    return await decrypted(keyHex, sealed);
+  } catch (error) {
+    if (!saidUnreadable) console.error("stored credentials cannot be decrypted");
+    saidUnreadable = true;
+    throw error;
+  }
+}
+
+async function decrypted(keyHex: string, sealed: string): Promise<string> {
   const [version, iv, ciphertext] = sealed.split(".");
   if (version !== VERSION || !iv || !ciphertext) {
     throw new Error("The stored credential is not in a form this gateway can read.");

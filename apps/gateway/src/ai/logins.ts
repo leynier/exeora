@@ -69,7 +69,6 @@ export async function readLogin(
       secret = await decryptSecret(key.credentialsKey, row.secretCiphertext);
     }
   } catch {
-    await deleteLogin(env, userId, provider);
     return null;
   }
   return {

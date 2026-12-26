@@ -270,7 +270,7 @@ describe("POST /api/projects/:id/ai/commit-message", () => {
     expect(answers.map(({ status }) => status)).toEqual([200, 200]);
     expect(fake.asked.filter(({ url }) => url.endsWith("/oauth/token"))).toHaveLength(1);
     expect(used).toEqual(["Bearer at_2", "Bearer at_2"]);
-    expect(await linkedProviders(env, OWNER)).toHaveLength(1);
+    expect(await linkedProviders(env, KEY, OWNER)).toHaveLength(1);
   });
 
   it("says when nothing is staged, without asking the provider", async () => {
