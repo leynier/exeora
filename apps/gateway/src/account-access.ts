@@ -1,5 +1,9 @@
 import { and, eq, isNull } from "drizzle-orm";
-import { rememberAuthorization, revokeAccountProjectsExcept } from "./clients.js";
+import {
+  rememberAccountProjects,
+  rememberAuthorization,
+  revokeAccountProjectsExcept,
+} from "./clients.js";
 import { db, schema } from "./db/client.js";
 import "./env.js";
 import { ownedProjectIds } from "./oauth/target.js";
@@ -80,13 +84,14 @@ export async function everyProjectId(env: Pick<Env, "DB">, userId: string): Prom
 }
 
 /**
- * Records the answer without touching any project's row.
+ * Records the answer without touching any project's row, as a statement for the
+ * batch that does.
  *
  * `authorizedAt` moves only when `consented` says this is the consent screen
  * speaking: flipping the switch from the dashboard changes what the client
  * reaches, not when it was let in.
  */
-export async function setAccountAccess(
+export function setAccountAccess(
   env: Pick<Env, "DB">,
   entry: {
     userId: string;
@@ -94,9 +99,9 @@ export async function setAccountAccess(
     allProjects: boolean;
     consented?: boolean;
   } & Partial<AccountClientIdentity>,
-): Promise<void> {
+): D1PreparedStatement {
   const now = new Date();
-  await db(env)
+  const query = db(env)
     .insert(schema.accountClients)
     .values({
       userId: entry.userId,
@@ -115,14 +120,17 @@ export async function setAccountAccess(
         ...(entry.consented ? { authorizedAt: now } : {}),
       },
     })
-    .run();
+    .toSQL();
+  return env.DB.prepare(query.sql).bind(...query.params);
 }
 
 /**
  * What the account consent screen decided, written in one place.
  *
  * What was not named is taken away, after the additions, so a re-approval that
- * keeps everything never passes through a moment with nothing granted.
+ * keeps everything never passes through a moment with nothing granted. One
+ * batch is one transaction: a failure leaves the access as it was, and an
+ * account with many projects does not pay a round trip for each.
  */
 export async function rememberAccountAuthorization(
   env: Pick<Env, "DB">,
@@ -133,24 +141,11 @@ export async function rememberAccountAuthorization(
     allProjects: boolean;
   } & AccountClientIdentity,
 ): Promise<void> {
-  for (const projectId of entry.projectIds) {
-    await rememberAuthorization(env, {
-      userId: entry.userId,
-      projectId,
-      clientId: entry.clientId,
-      endpoint: "account",
-      clientName: entry.clientName,
-      clientUri: entry.clientUri,
-    });
-  }
-
-  await revokeAccountProjectsExcept(env, {
-    userId: entry.userId,
-    clientId: entry.clientId,
-    keep: entry.projectIds,
-  });
-
-  await setAccountAccess(env, { ...entry, consented: true });
+  await env.DB.batch([
+    rememberAccountProjects(env, entry),
+    revokeAccountProjectsExcept(env, { ...entry, keep: entry.projectIds }),
+    setAccountAccess(env, { ...entry, consented: true }),
+  ]);
 }
 
 /**
@@ -245,14 +240,15 @@ export async function endAllProjects(
   env: Pick<Env, "DB">,
   entry: { userId: string; clientId: string },
 ): Promise<void> {
-  await db(env)
-    .update(schema.accountClients)
-    .set({ allProjects: false })
-    .where(
-      and(
-        eq(schema.accountClients.userId, entry.userId),
-        eq(schema.accountClients.clientId, entry.clientId),
-      ),
-    )
-    .run();
+  await endAllProjectsStatement(env, entry).run();
+}
+
+/** The same, for a batch that also changes which projects the client holds. */
+export function endAllProjectsStatement(
+  env: Pick<Env, "DB">,
+  entry: { userId: string; clientId: string },
+): D1PreparedStatement {
+  return env.DB.prepare(
+    "UPDATE account_clients SET all_projects = 0 WHERE user_id = ?1 AND client_id = ?2",
+  ).bind(entry.userId, entry.clientId);
 }
