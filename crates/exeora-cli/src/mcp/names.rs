@@ -4,6 +4,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
+const HASH_LENGTH: usize = 10;
+/// How much of a name is left before `__` and the hash.
+const SHORTENED_PREFIX: usize = MAX_MCP_TOOL_NAME_LENGTH - HASH_LENGTH - 2;
+
 /// What an upstream server claims about a tool. Hints, never contracts.
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -61,6 +65,23 @@ fn sanitize_name(value: &str) -> String {
     }
 }
 
+/// Every name the tools of one server may be exposed under, whatever they are
+/// called. It may hold more than that, never less.
+pub struct NameSpace(String);
+
+impl NameSpace {
+    pub fn of(server: &str) -> Self {
+        let mut prefix = format!("mcp__{}__", sanitize_name(server));
+        // A longer name is shortened, and keeps this much of what it was.
+        prefix.truncate(SHORTENED_PREFIX);
+        Self(prefix)
+    }
+
+    pub fn holds(&self, name: &str) -> bool {
+        name.starts_with(&self.0)
+    }
+}
+
 /// Two tools that sanitize to the same name both get a hashed suffix, so
 /// neither silently shadows the other.
 pub fn resolve_exposed_name_collisions(tools: &mut [McpToolDescriptor]) {
@@ -85,10 +106,9 @@ fn with_hash_suffix(base: &str, server: &[u8], tool: &[u8]) -> String {
     hasher.update([0]);
     hasher.update(tool);
     let digest = format!("{:x}", hasher.finalize());
-    let suffix = &digest[..10];
-    let keep = MAX_MCP_TOOL_NAME_LENGTH - suffix.len() - 2;
+    let suffix = &digest[..HASH_LENGTH];
     // Sanitized names are ASCII, so any byte offset is a character boundary.
-    let prefix = &base[..base.len().min(keep)];
+    let prefix = &base[..base.len().min(SHORTENED_PREFIX)];
     format!("{prefix}__{suffix}")
 }
 

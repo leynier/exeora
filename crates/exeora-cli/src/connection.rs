@@ -448,18 +448,59 @@ fn publish_mcp_catalogs(
     if mcp.is_empty() {
         return;
     }
-    tokio::spawn(publish_catalogs(mcp, outgoing, json_output, None));
+    tokio::spawn(publish_catalogs(
+        mcp,
+        outgoing,
+        json_output,
+        None,
+        Some(LATE),
+    ));
 }
+
+/// How long servers may take before the tools of the others are told without
+/// them. Servers that all answer sooner are published once, together.
+const LATE: Duration = Duration::from_secs(1);
 
 /// Discovers what is not discovered yet and sends the catalogs: every
 /// project's, or only those of the projects named.
+///
+/// While servers are later than `late`, what is known goes out before that,
+/// and again after two, four and more times as long if it changed. The
+/// catalogs at the end are the ones that count, as if there had been no others.
 async fn publish_catalogs(
     mcp: Arc<McpManager>,
     outgoing: mpsc::UnboundedSender<Value>,
     json_output: bool,
     only: Option<Vec<String>>,
+    late: Option<Duration>,
 ) {
-    for message in mcp.discover().await {
+    let named = |project_id: &String| only.as_ref().is_none_or(|ids| ids.contains(project_id));
+    let mut early = HashMap::new();
+    let mut wait = late;
+    let discovery = mcp.discover();
+    tokio::pin!(discovery);
+    let messages = loop {
+        let too_late = async {
+            match wait {
+                Some(wait) => tokio::time::sleep(wait).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            messages = &mut discovery => break messages,
+            () = too_late => {}
+        }
+        wait = wait.map(|wait| wait * 2);
+        for (project_id, tools) in mcp.known_catalogs() {
+            let frame = catalog_frame(&project_id, json!(tools));
+            if named(&project_id) && early.get(&project_id) != Some(&frame) {
+                let _ = outgoing.send(frame.clone());
+                early.insert(project_id, frame);
+            }
+        }
+    };
+    for message in messages {
         mcp_notice(json_output, &message);
     }
     let (catalogs, warnings) = mcp.catalogs();
@@ -467,13 +508,11 @@ async fn publish_catalogs(
         mcp_notice(json_output, &warning);
     }
     for (project_id, tools) in catalogs {
-        if only.as_ref().is_some_and(|ids| !ids.contains(&project_id)) {
+        let frame = catalog_frame(&project_id, json!(tools));
+        if !named(&project_id) || early.get(&project_id) == Some(&frame) {
             continue;
         }
-        if outgoing
-            .send(catalog_frame(&project_id, json!(tools)))
-            .is_err()
-        {
+        if outgoing.send(frame).is_err() {
             return;
         }
     }
@@ -528,11 +567,15 @@ async fn reconcile_projects(
     if publish.is_empty() {
         return None;
     }
+    // What the relay has of a project that moved is replaced once, when it is
+    // known what its new directory offers.
+    let late = changes.removed.is_empty().then_some(LATE);
     Some(tokio::spawn(publish_catalogs(
         mcp.clone(),
         outgoing.clone(),
         json_output,
         Some(publish),
+        late,
     )))
 }
 
@@ -2392,6 +2435,8 @@ fn is_outdated(current: &str, latest: &str) -> bool {
     }
 }
 
+#[cfg(test)]
+mod late_tests;
 #[cfg(test)]
 mod path_tests;
 
