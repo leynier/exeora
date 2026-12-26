@@ -38,7 +38,7 @@ import Doc from "../../layouts/Doc.astro";
     </tbody>
   </table>
 
-  <p>When <code>EXEORA_CONFIG_PATH</code> moves <code>config.json</code>, <code>mcp.json</code> is read from the same directory. Values may reference environment variables as <code>{"${NAME}"}</code>, so secrets stay in the environment. Set <code>"enabled": false</code> to keep an entry without starting it.</p>
+  <p>When <code>EXEORA_CONFIG_PATH</code> moves <code>config.json</code>, <code>mcp.json</code> is read from the same directory. Values may reference environment variables as <code>{"${NAME}"}</code>, so secrets stay in the environment. Do not put a key in a server's <code>url</code>: send it in a header that reads it from an environment variable, as above, and if you did put one there, replace that key. Set <code>"enabled": false</code> to keep an entry without starting it.</p>
 
   <p>A stdio server runs with the project root as its working directory, or with the Git workspace a call names. On Windows, launchers such as <code>npx</code> and <code>uvx</code> are found through <code>PATHEXT</code>, the way a shell finds them.</p>
 
