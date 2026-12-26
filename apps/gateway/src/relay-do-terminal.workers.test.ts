@@ -171,9 +171,9 @@ describe("terminal sessions", () => {
     });
 
     const again = await openViewer("term_again");
-    await eventually(() =>
-      expect(again.frames.filter((frame) => frame.type === "terminal.output")).toHaveLength(3),
-    );
+    const replayed = () =>
+      again.frames.map((frame) => (frame.type === "terminal.output" ? atob(frame.data ?? "") : ""));
+    await eventually(() => expect(replayed().join("")).toBe("one\ntwo\nthree\n"));
     executor.socket.close(1000, "done");
   });
 
