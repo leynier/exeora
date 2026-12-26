@@ -61,6 +61,7 @@ describe("widestLines", () => {
     ].join("\n");
     expect(widestLines(patch)).toEqual({ old: 8, new: 12 });
     expect(widestLines(`${patch}\n-${"x".repeat(5_000)}`)).toEqual({ old: 1_000, new: 12 });
+    expect(widestLines("@@ -1 +1 @@\n-差分\n+差分 ok")).toEqual({ old: 4, new: 7 });
     expect(widestLines("")).toEqual({ old: 0, new: 0 });
   });
 });

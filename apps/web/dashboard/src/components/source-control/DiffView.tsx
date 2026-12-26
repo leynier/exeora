@@ -9,7 +9,7 @@ import { useCommentCompose } from "../comments/annotations.js";
 import { diffSelection, type LineRange, patchNames } from "../comments/diffSelection.js";
 import { EmptyState, Skeleton } from "../ui.js";
 import { type DiffStyle, workspacePrefs } from "../workspace/workspacePrefs.js";
-import { LargeDiffArea, LargePatchDiff } from "./LargeDiff.js";
+import { LargeDiffArea, LargeDiffNotice, LargePatchDiff, loadColours } from "./LargeDiff.js";
 import { type FilePatch, isLargePatch, splitPatch } from "./patchSplit.js";
 
 /**
@@ -21,6 +21,7 @@ import { type FilePatch, isLargePatch, splitPatch } from "./patchSplit.js";
  * left as a patch that looks whole.
  */
 export function DiffView({
+  subject,
   patch,
   loading = false,
   binary = false,
@@ -31,6 +32,8 @@ export function DiffView({
   toolbar,
   comment,
 }: {
+  /** Which diff this is, whatever its patch says at the moment. */
+  subject: string;
   patch: string | undefined;
   loading?: boolean;
   binary?: boolean;
@@ -58,14 +61,29 @@ export function DiffView({
   const [large, setLarge] = useState(false);
   const nowLarge = patch === undefined ? large : isLargePatch(patch, large);
   if (nowLarge !== large) setLarge(nowLarge);
+  // Drawn whole all the same when the person asks, until another diff opens.
+  const [asked, setAsked] = useState<{ subject: string; drawn: boolean } | null>(null);
+  const answer = asked?.subject === subject ? asked : null;
+  const partly = large && !answer?.drawn;
+  const showWhole = async () => {
+    setAsked({ subject, drawn: false });
+    // What it needs comes first, and the notice gets on screen: from then on
+    // the page does not answer until every line is there.
+    await loadColours(files.map((file) => file.path));
+    await new Promise((painted) => requestAnimationFrame(() => setTimeout(painted)));
+    setAsked((now) => (now?.subject === subject ? { subject, drawn: true } : now));
+  };
   const area = useRef<HTMLDivElement>(null);
   const scrolled = useRef(0);
   // biome-ignore lint/correctness/useExhaustiveDependencies: the area is a new element when this changes
   useLayoutEffect(() => {
-    area.current?.lastElementChild?.scrollTo({ top: scrolled.current });
-  }, [large]);
-  const Area = large ? LargeDiffArea : WholeDiffArea;
-  const Patch = large ? LargePatchDiff : WholePatchDiff;
+    const scroller = area.current?.lastElementChild;
+    scroller?.scrollTo({ top: scrolled.current });
+    // The button that was pressed is gone; the keyboard goes on in the diff.
+    if (answer?.drawn && scroller instanceof HTMLElement) scroller.focus({ preventScroll: true });
+  }, [partly]);
+  const Area = partly ? LargeDiffArea : WholeDiffArea;
+  const Patch = partly ? LargePatchDiff : WholePatchDiff;
   // Lines picked in one file of the patch, for a comment.
   const compose = useCommentCompose();
   const commenting = compose && comment ? comment : null;
@@ -148,6 +166,9 @@ export function DiffView({
           {banner}
         </p>
       ) : null}
+      {partly && patch ? (
+        <LargeDiffNotice patch={patch} drawing={answer !== null} onShowWhole={showWhole} />
+      ) : null}
       <Area className="min-h-0 flex-1 overflow-auto">
         {files.length === 1 && files[0] ? (
           <div className="git-diff h-full">
@@ -180,7 +201,11 @@ export function DiffView({
 }
 
 function WholeDiffArea({ className, children }: { className: string; children: ReactNode }) {
-  return <div className={className}>{children}</div>;
+  return (
+    <div tabIndex={-1} className={`${className} outline-none`}>
+      {children}
+    </div>
+  );
 }
 
 function WholePatchDiff(props: { patch: string; options: FileDiffOptions<undefined, undefined> }) {

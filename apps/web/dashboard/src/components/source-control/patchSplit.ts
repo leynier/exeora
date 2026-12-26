@@ -45,9 +45,20 @@ export function isLargePatch(patch: string, already = false): boolean {
   return lines >= limit;
 }
 
+export function countLines(patch: string): number {
+  let lines = 1;
+  for (let at = patch.indexOf("\n"); at >= 0; at = patch.indexOf("\n", at + 1)) lines += 1;
+  return lines;
+}
+
+/** Characters that take two columns: Chinese, Japanese and Korean. */
+const WIDE =
+  /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6]/g;
+
 /**
  * How many columns the longest line of the old and of the new file takes, so
  * that a patch drawn a part at a time is as wide as all of it. A tab is two,
+ * and so is a Chinese, Japanese or Korean character,
  * and lines are cut at a thousand, as the renderer does both.
  */
 export function widestLines(patch: string): { old: number; new: number } {
@@ -56,7 +67,8 @@ export function widestLines(patch: string): { old: number; new: number } {
   for (const line of patch.split("\n")) {
     if (line.startsWith("@@ ")) inHunk = true;
     if (!inHunk || !/^[ +-]/.test(line)) continue;
-    const columns = Math.min(line.length - 1 + line.split("\t").length - 1, 1_000);
+    const wide = line.slice(0, 1_001).match(WIDE)?.length ?? 0;
+    const columns = Math.min(line.length - 1 + line.split("\t").length - 1, 1_000) + wide;
     if (line[0] !== "+") widest.old = Math.max(widest.old, columns);
     if (line[0] !== "-") widest.new = Math.max(widest.new, columns);
   }

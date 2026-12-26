@@ -1,4 +1,11 @@
-import { expect, type Frame, type FrameLocator, type Page, test } from "@playwright/test";
+import {
+  expect,
+  type Frame,
+  type FrameLocator,
+  type Page,
+  type Route,
+  test,
+} from "@playwright/test";
 import { openInChromeShell } from "./chrome-shell.js";
 import { comment, openReview } from "./comment-steps.js";
 import { openWorkspace, signedIn } from "./dashboard-mock.js";
@@ -274,6 +281,18 @@ test("reads as plain text in ChatGPT's panel, where the worker is refused", asyn
   await expect(line(panel, 1)).toBeVisible();
   expect(await rows(panel).count()).toBeLessThan(300);
   expect(page.workers()).toHaveLength(0);
+
+  // Asked for, it is drawn whole there too, and then with colours.
+  await showWhole(panel).click();
+  await expect(rows(panel)).toHaveCount(3_600);
+  await expect
+    .poll(() =>
+      line(panel, 1).evaluate(
+        (row) =>
+          new Set([...row.querySelectorAll("span")].map((s) => getComputedStyle(s).color)).size,
+      ),
+    )
+    .toBeGreaterThan(2);
 });
 
 test("keeps the place when the patch changes, and across the limit", async ({ page }) => {
@@ -342,3 +361,107 @@ test("comments on lines far down a large diff, after shift-selecting them", asyn
     review.getByRole("listitem", { name: /^Comment on src\/main\.ts, working tree diff/ }),
   ).toContainText("value1505");
 });
+
+const showWhole = (root: Page | FrameLocator) =>
+  root.getByRole("button", { name: "Show whole diff", exact: true });
+const top = (page: Page) => area(page).evaluate((element) => element.scrollTop);
+
+test("draws the whole diff when asked, from the same place, until another one opens", async ({
+  page,
+}) => {
+  let patch = filePatch("src/main.ts", 1, 1_500);
+  await serveDiff(page, () => patch);
+  await openWorkspace(page, ALL);
+  await onceColoured(page);
+  await expect(page.getByText(/^Find and select all only cover the lines near/)).toContainText(
+    "Showing all 1,804 takes 1 second or more.",
+  );
+  await area(page).evaluate((element) => {
+    element.scrollTop = 12_000;
+  });
+  await expect(line(page, 500)).toBeVisible();
+  const before = (await onceColoured(page)).filter((row) => row.seen);
+  const at = await top(page);
+
+  await showWhole(page).focus();
+  await page.keyboard.press("Enter");
+  await expect(rows(page)).toHaveCount(1_800);
+  await expect(showWhole(page)).toHaveCount(0);
+  const after = (await onceColoured(page)).filter((row) => row.seen);
+  expect(await top(page)).toBe(at);
+  // The notice above has gone, so there is room for a few rows more.
+  expect(after.length).toBeGreaterThanOrEqual(before.length);
+  const same = new Map(after.map((row) => [row.key, row]));
+  expect(before.slice(0, 10).map((row) => same.get(row.key))).toEqual(before.slice(0, 10));
+  await expect(page.locator(".git-diff [data-line]", { hasText: "value1500 " })).toHaveCount(2);
+  expect(page.workers()).toHaveLength(0);
+  // The keyboard goes on in the diff.
+  await page.keyboard.press("End");
+  await expect(line(page, 1500)).toBeInViewport();
+
+  // It stays whole when the patch changes.
+  patch = filePatch("src/main.ts", 1, 1_500, "later");
+  await expect(line(page, 1)).toContainText("later-1", { timeout: 15_000 });
+  await expect(rows(page)).toHaveCount(1_800);
+
+  await page
+    .getByRole("button", { name: /main\.txt/ })
+    .first()
+    .click();
+  await expect(showWhole(page)).toBeVisible();
+  expect(await rows(page).count()).toBeLessThan(300);
+});
+
+test("offers no whole diff where it is whole already", async ({ page }) => {
+  await serveDiff(page, () => filePatch("src/main.ts", 1, 500));
+  await openWorkspace(page, DIFF);
+  await onceColoured(page);
+  await expect(showWhole(page)).toHaveCount(0);
+});
+
+test("says that a very large diff is being drawn before the page stops answering", async ({
+  page,
+}) => {
+  test.slow();
+  await serveDiff(page, () => filePatch("src/main.ts", 1, 5_000));
+  await openWorkspace(page, DIFF);
+  await onceColoured(page);
+  await expect(page.getByRole("status").filter({ hasText: "Find and select all" })).toContainText(
+    "Showing all 6,004 takes 3 seconds or more and freezes the page meanwhile.",
+  );
+  // What was painted, and for how long, before the rows are there.
+  await page.evaluate(() => {
+    const seen: { painted: boolean } = { painted: false };
+    Object.assign(window, { seen });
+    const look = () => {
+      const status = [...document.querySelectorAll("[role=status]")].some((element) =>
+        element.textContent?.startsWith("Drawing all 6,004 lines."),
+      );
+      if (status) seen.painted = true;
+      requestAnimationFrame(look);
+    };
+    look();
+  });
+  await showWhole(page).click();
+  await expect(rows(page)).toHaveCount(6_000, { timeout: 30_000 });
+  expect(
+    await page.evaluate(() => (window as unknown as { seen: { painted: boolean } }).seen.painted),
+  ).toBe(true);
+});
+
+for (const [how, answer] of [
+  ["is lost", (route: Route) => route.abort("connectionreset")],
+  ["hangs", () => undefined],
+] as const) {
+  test(`draws the whole text when the connection ${how}`, async ({ page }) => {
+    // The worker cannot start, so no colour was loaded either.
+    await page.route(WORKER, (route) => route.abort("connectionreset"));
+    await serveDiff(page, () => filePatch("src/main.ts", 1, 1_500));
+    await openWorkspace(page, DIFF);
+    await expect(line(page, 1)).toBeVisible();
+    await page.route(/\/assets\//, answer);
+    await showWhole(page).click();
+    await expect(rows(page)).toHaveCount(1_800, { timeout: 15_000 });
+    await expect(line(page, 1500)).toBeAttached();
+  });
+}
