@@ -1654,9 +1654,12 @@ fn announced_features(local: bool) -> Vec<&'static str> {
         SOURCE_CONTROL_V2_FEATURE,
         WORKSPACE_V2_FEATURE,
         "terminal-v1",
-        TERMINAL_FLOW_FEATURE,
         "mcp-proxy-v1",
     ];
+    // Not on Windows, whose console may not take a key while its output waits.
+    if cfg!(unix) {
+        features.push(TERMINAL_FLOW_FEATURE);
+    }
     if local {
         features.extend([PROJECT_CLONE_FEATURE, CHATGPT_V1_FEATURE]);
     } else {
@@ -2818,6 +2821,10 @@ done
     fn announces_the_scripts_only_from_an_instance() {
         assert!(announced_features(false).contains(&"cloud-hooks-v1"));
         assert!(!announced_features(true).contains(&"cloud-hooks-v1"));
+        for local in [true, false] {
+            let paces = announced_features(local).contains(&"terminal-flow-v1");
+            assert_eq!(paces, cfg!(unix));
+        }
     }
 
     #[test]

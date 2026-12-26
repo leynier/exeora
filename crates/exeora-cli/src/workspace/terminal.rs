@@ -22,15 +22,19 @@ use tokio::sync::{
     mpsc::{self, error::TrySendError},
 };
 
-/// What one frame carries at most. The relay replays the last 32 kB of frames,
-/// which two of these fill, so that opening a terminal again shows as much of a
-/// busy one as of a quiet one.
-const OUTPUT_CHUNK_BYTES: usize = 12 * 1024;
+const OUTPUT_CHUNK_BYTES: usize = 16 * 1024;
+/// How far a frame of a busy shell is filled. The relay replays the last 32 kB
+/// of frames, which two of these fill, so that opening a terminal again shows
+/// as much of a busy one as of a quiet one.
+#[cfg(target_os = "linux")]
+const BUSY_CHUNK_BYTES: usize = 12 * 1024;
 /// A shell that printed this much without a pause is busy. The echo of a key,
 /// and most of what a person waits for, is less and goes out at once.
+#[cfg(target_os = "linux")]
 const BUSY_BYTES: usize = 4 * 1024;
 /// How long a busy shell gets to print more for the same frame. A read that
 /// had to wait for longer is the end of a pause.
+#[cfg(target_os = "linux")]
 const BUSY_WAIT: Duration = Duration::from_millis(2);
 /// How long the exit frame waits for the reader to drain the final output. A
 /// background job can hold the PTY open past the shell, so this is bounded.
@@ -50,16 +54,20 @@ struct TerminalSession {
     flow: Arc<Flow>,
 }
 
-/// Tells whether a shell has printed more than was read.
-struct MoreOutput {
+/// Fills the frames of a busy shell, which prints about a kilobyte at a time.
+/// A frame costs the relay the same however little is in it, and a quick viewer
+/// would wait for the relay.
+#[cfg(target_os = "linux")]
+struct FrameFiller {
     /// A descriptor of its own, since the session can be closed meanwhile.
-    #[cfg(unix)]
     master: Option<std::os::fd::OwnedFd>,
+    /// What was printed since the last pause.
+    unbroken: usize,
 }
 
-impl MoreOutput {
-    #[cfg(unix)]
-    fn of(master: &(dyn MasterPty + Send)) -> Self {
+#[cfg(target_os = "linux")]
+impl FrameFiller {
+    fn new(master: &(dyn MasterPty + Send)) -> Self {
         use std::os::fd::BorrowedFd;
         let master = master.as_raw_fd().and_then(|fd| {
             // SAFETY: `master` keeps the descriptor open during this call.
@@ -67,22 +75,49 @@ impl MoreOutput {
                 .try_clone_to_owned()
                 .ok()
         });
-        Self { master }
+        Self {
+            master,
+            unbroken: 0,
+        }
     }
 
-    #[cfg(not(unix))]
-    fn of(_master: &(dyn MasterPty + Send)) -> Self {
-        Self {}
+    /// Reads on after `count` bytes for as long as the shell has more. Returns
+    /// how many there are then.
+    fn fill(
+        &mut self,
+        reader: &mut dyn Read,
+        buffer: &mut [u8],
+        mut count: usize,
+        waited: Duration,
+    ) -> usize {
+        if waited > BUSY_WAIT {
+            self.unbroken = 0;
+        }
+        self.unbroken += count;
+        while count < BUSY_CHUNK_BYTES && self.more_comes() {
+            let read = reader
+                .read(&mut buffer[count..BUSY_CHUNK_BYTES])
+                .unwrap_or(0);
+            if read == 0 {
+                break;
+            }
+            count += read;
+            self.unbroken += read;
+        }
+        count
     }
 
     /// Whether a read would return at once: now or, for a shell that is busy,
     /// in a moment. Unsure is no.
-    #[cfg(unix)]
-    fn comes(&self, busy: bool) -> bool {
+    fn more_comes(&self) -> bool {
         use std::os::fd::AsRawFd;
-        let wait = if busy { BUSY_WAIT } else { Duration::ZERO };
         let Some(master) = &self.master else {
             return false;
+        };
+        let wait = if self.unbroken >= BUSY_BYTES {
+            BUSY_WAIT
+        } else {
+            Duration::ZERO
         };
         let mut poll = libc::pollfd {
             fd: master.as_raw_fd(),
@@ -92,11 +127,6 @@ impl MoreOutput {
         // SAFETY: one entry, which outlives the call, for an open descriptor.
         let ready = unsafe { libc::poll(&raw mut poll, 1, wait.as_millis() as libc::c_int) };
         ready == 1 && poll.revents & libc::POLLIN != 0
-    }
-
-    #[cfg(not(unix))]
-    fn comes(&self, _busy: bool) -> bool {
-        false
     }
 }
 
@@ -219,7 +249,8 @@ impl TerminalRegistry {
         .map_err(|error| ExeoraError::tool(format!("PTY startup failed: {error}")))??;
 
         let (master, mut reader, input, killer, mut child) = opened;
-        let more = MoreOutput::of(master.as_ref());
+        #[cfg(target_os = "linux")]
+        let mut filler = FrameFiller::new(master.as_ref());
         let session_key = Arc::new(StdMutex::new(session_id.clone()));
         let shell = killer.shell();
         let wait_id = session_key.clone();
@@ -254,26 +285,28 @@ impl TerminalRegistry {
         tokio::task::spawn_blocking(move || {
             let _drained = drained;
             let mut buffer = vec![0_u8; OUTPUT_CHUNK_BYTES];
-            let mut unbroken = 0;
             loop {
                 read_flow.wait_for_room();
-                let started = Instant::now();
-                match reader.read(&mut buffer) {
+                #[cfg(target_os = "linux")]
+                let paced = read_flow.is_on().then(std::time::Instant::now);
+                #[cfg(target_os = "linux")]
+                let most = if paced.is_some() {
+                    BUSY_CHUNK_BYTES
+                } else {
+                    OUTPUT_CHUNK_BYTES
+                };
+                #[cfg(not(target_os = "linux"))]
+                let most = OUTPUT_CHUNK_BYTES;
+                match reader.read(&mut buffer[..most]) {
                     Ok(0) | Err(_) => break,
-                    Ok(mut count) => {
-                        // Every frame costs the relay the same, large or small.
-                        if started.elapsed() > BUSY_WAIT {
-                            unbroken = 0;
-                        }
-                        unbroken += count;
-                        while count < buffer.len() && more.comes(unbroken >= BUSY_BYTES) {
-                            let read = reader.read(&mut buffer[count..]).unwrap_or(0);
-                            if read == 0 {
-                                break;
+                    Ok(count) => {
+                        #[cfg(target_os = "linux")]
+                        let count = match paced {
+                            Some(started) => {
+                                filler.fill(&mut reader, &mut buffer, count, started.elapsed())
                             }
-                            count += read;
-                            unbroken += read;
-                        }
+                            None => count,
+                        };
                         let id = session_key.lock().map(|id| id.clone()).unwrap_or_default();
                         let data = STANDARD.encode(&buffer[..count]);
                         let position = read_flow.send(data.len());
@@ -491,7 +524,6 @@ fn invalid(message: impl Into<String>) -> ExeoraError {
 #[cfg(test)]
 mod tests {
     use super::TerminalRegistry;
-    #[cfg(unix)]
     use super::end;
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use tempfile::tempdir;
@@ -536,7 +568,25 @@ mod tests {
         session: &str,
         incoming: &mut mpsc::Receiver<serde_json::Value>,
     ) -> String {
+        text_of(&frames_until_exit(registry, session, incoming).await)
+    }
+
+    fn text_of(frames: &[serde_json::Value]) -> String {
         let mut output = Vec::new();
+        for frame in frames {
+            output.extend(STANDARD.decode(frame["data"].as_str().unwrap()).unwrap());
+        }
+        String::from_utf8_lossy(&output).into_owned()
+    }
+
+    /// The same as the frames that carry it. The shell's exit is the end, since
+    /// on Windows its terminal can stay open for longer.
+    async fn frames_until_exit(
+        registry: &TerminalRegistry,
+        session: &str,
+        incoming: &mut mpsc::Receiver<serde_json::Value>,
+    ) -> Vec<serde_json::Value> {
+        let mut frames = Vec::new();
         let ended = tokio::time::timeout(std::time::Duration::from_secs(20), async {
             while let Some(message) = incoming.recv().await {
                 if message["type"] == "terminal.output" {
@@ -546,22 +596,20 @@ mod tests {
                     if String::from_utf8_lossy(&chunk).contains("\u{1b}[6n") {
                         registry.input(session, b"\x1b[1;1R").await.unwrap();
                     }
-                    output.extend(chunk);
-                }
-                if message["type"] == "terminal.exit" {
+                    frames.push(message);
+                } else if message["type"] == "terminal.exit" {
                     break;
                 }
             }
         })
         .await;
-        let output = String::from_utf8_lossy(&output).into_owned();
         if ended.is_err() {
             // A test waits for the threads that serve its shells, so with one
             // that goes on it would never end, and never say why.
             registry.kill_all().await;
-            panic!("the terminal did not end: {output:?}");
+            panic!("the terminal did not end: {:?}", text_of(&frames));
         }
-        output
+        frames
     }
 
     #[tokio::test]
@@ -735,7 +783,10 @@ mod tests {
         past: u64,
     ) -> (Vec<u8>, u64) {
         let (mut output, mut last) = (Vec::new(), 0);
+        let started = std::time::Instant::now();
         loop {
+            // Longer than any window takes: nothing holds this output.
+            assert!(started.elapsed() < 120 * QUIET, "it never stops");
             // A login shell can take seconds to start on a busy machine.
             let limit = if last > past { QUIET } else { 40 * QUIET };
             let Ok(Some(message)) = tokio::time::timeout(limit, incoming.recv()).await else {
@@ -760,10 +811,8 @@ mod tests {
     const FLOWING: u64 = 100_000;
 
     /// Kills the shells of a test that fails, which it would wait for.
-    #[cfg(unix)]
     struct Ended(TerminalRegistry);
 
-    #[cfg(unix)]
     impl Drop for Ended {
         fn drop(&mut self) {
             if let Ok(mut sessions) = self.0.sessions.try_lock() {
@@ -784,7 +833,7 @@ mod tests {
             .await
             .unwrap();
         registry
-            .input("held", b"stty -echo; seq 1 100000000\n")
+            .input("held", b"stty -echo; echo; seq 1 100000000\n")
             .await
             .unwrap();
         let (output, last) = output_until_quiet(&mut incoming, FLOWING).await;
@@ -864,6 +913,29 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn held_output_goes_on_once_the_viewer_left() {
+        let directory = tempdir().unwrap();
+        let registry = TerminalRegistry::with_limits(None);
+        let _ended = Ended(registry.clone());
+        let (mut incoming, mut output, last) = held_terminal(&registry, directory.path()).await;
+
+        registry.shown("held", None).await;
+        // Long before the reader would give up on a viewer that is only silent.
+        let more = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut position = last;
+            while position < last + 1_000_000 {
+                let message = incoming.recv().await.unwrap();
+                output.extend(STANDARD.decode(message["data"].as_str().unwrap()).unwrap());
+                position = message["position"].as_u64().unwrap();
+            }
+        });
+        more.await.expect("the shell goes on");
+        assert_counts_up(&output);
+        registry.kill_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn held_output_goes_on_after_a_takeover() {
         let directory = tempdir().unwrap();
         let registry = TerminalRegistry::with_limits(None);
@@ -889,18 +961,56 @@ mod tests {
             .open("old".to_owned(), directory.path(), 80, 24, false, outgoing)
             .await
             .unwrap();
-        let mut bytes = 0;
-        while bytes < 3_000_000 {
-            let message = incoming.recv().await.unwrap();
-            bytes += message["data"].as_str().map_or(0, str::len);
-            if message["type"] == "terminal.output" && bytes > 100_000 {
-                assert!(message.get("position").is_none());
+        let on = tokio::time::timeout(120 * QUIET, async {
+            let mut bytes = 0;
+            while bytes < 3_000_000 {
+                let message = incoming.recv().await.unwrap();
+                bytes += message["data"].as_str().map_or(0, str::len);
+                if message["type"] == "terminal.output" && bytes > 100_000 {
+                    assert!(message.get("position").is_none());
+                }
             }
-        }
+        });
+        on.await.expect("the output goes on");
         registry.kill_all().await;
     }
 
-    #[cfg(unix)]
+    /// A gateway or a page that does not know the pace gets what it always got.
+    #[tokio::test]
+    async fn output_that_nobody_paces_is_framed_as_ever() {
+        let directory = tempdir().unwrap();
+        let registry = TerminalRegistry::with_limits(None);
+        let _ended = Ended(registry.clone());
+        let (outgoing, mut incoming) = mpsc::channel(256);
+        registry
+            .open(
+                "plain".to_owned(),
+                directory.path(),
+                80,
+                24,
+                false,
+                outgoing,
+            )
+            .await
+            .unwrap();
+        // Answers nobody asked for, and the word that the viewer left.
+        for position in [Some(1), Some(u64::MAX), None] {
+            registry.shown("plain", position).await;
+        }
+        #[cfg(target_os = "linux")]
+        registry.input("plain", b"seq 1 20000\n").await.unwrap();
+        registry.input("plain", PRINT_AND_LEAVE).await.unwrap();
+        let frames = frames_until_exit(&registry, "plain", &mut incoming).await;
+        assert!(!frames.is_empty());
+        for frame in frames {
+            let data = frame["data"].as_str().unwrap();
+            let before =
+                format!(r#"{{"data":"{data}","sessionId":"plain","type":"terminal.output"}}"#);
+            assert_eq!(frame.to_string(), before);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_busy_shell_fills_its_frames_and_loses_nothing() {
         let directory = tempdir().unwrap();
@@ -908,18 +1018,20 @@ mod tests {
         let _ended = Ended(registry.clone());
         let (outgoing, mut incoming) = mpsc::channel(8);
         registry
-            .open("busy".to_owned(), directory.path(), 80, 24, false, outgoing)
+            .open("busy".to_owned(), directory.path(), 80, 24, true, outgoing)
             .await
             .unwrap();
         registry
             .input(
                 "busy",
-                b"stty -echo; seq 1 100000; printf 'EXEORA_%s\\n' done\n",
+                b"stty -echo; echo; seq 1 100000; printf 'EXEORA_%s\\n' done\n",
             )
             .await
             .unwrap();
         let (mut output, mut largest, mut frames) = (Vec::new(), 0, 0);
-        while !String::from_utf8_lossy(&output[output.len().saturating_sub(200)..])
+        // The prompt that follows can be in the same frame, however long it is.
+        let tail = super::BUSY_CHUNK_BYTES + 100;
+        while !String::from_utf8_lossy(&output[output.len().saturating_sub(tail)..])
             .contains("EXEORA_done")
         {
             let message = tokio::time::timeout(40 * QUIET, incoming.recv())
@@ -927,18 +1039,56 @@ mod tests {
                 .expect("more output")
                 .unwrap();
             if message["type"] == "terminal.output" {
+                registry.shown("busy", message["position"].as_u64()).await;
                 let chunk = STANDARD.decode(message["data"].as_str().unwrap()).unwrap();
                 largest = largest.max(chunk.len());
                 frames += 1;
                 output.extend(chunk);
             }
         }
-        assert!(largest <= super::OUTPUT_CHUNK_BYTES);
+        assert!(largest <= super::BUSY_CHUNK_BYTES);
         // A terminal hands its output over in pieces of about a kilobyte.
-        #[cfg(target_os = "linux")]
         assert!(output.len() / frames > 3_000, "{frames}");
         assert_counts_up(&output);
         assert!(String::from_utf8_lossy(&output).contains("\n100000\r\n"));
+    }
+
+    /// Nothing is held back for a frame that could be fuller.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn what_a_quiet_shell_prints_goes_out_at_once() {
+        let directory = tempdir().unwrap();
+        let registry = TerminalRegistry::with_limits(None);
+        let _ended = Ended(registry.clone());
+        let (outgoing, mut incoming) = mpsc::channel(256);
+        registry
+            .open("quiet".to_owned(), directory.path(), 80, 24, true, outgoing)
+            .await
+            .unwrap();
+        registry
+            .input("quiet", b"stty -echo; printf 'EXEORA_%s' ready; cat\n")
+            .await
+            .unwrap();
+        let mut output = Vec::new();
+        for ending in ["EXEORA_ready", "one\r\n", "two\r\n"] {
+            if !ending.starts_with("EXEORA") {
+                registry
+                    .input("quiet", ending.trim_end().as_bytes())
+                    .await
+                    .unwrap();
+                registry.input("quiet", b"\n").await.unwrap();
+            }
+            // No more output follows, so a reader that waited for some would
+            // never hand this on.
+            while !String::from_utf8_lossy(&output).ends_with(ending) {
+                let message = tokio::time::timeout(40 * QUIET, incoming.recv());
+                let message = message.await.expect("the output").unwrap();
+                if message["type"] == "terminal.output" {
+                    output.extend(STANDARD.decode(message["data"].as_str().unwrap()).unwrap());
+                }
+            }
+        }
+        registry.kill_all().await;
     }
 
     /// Keys that were typed one after another can arrive together, and a shell

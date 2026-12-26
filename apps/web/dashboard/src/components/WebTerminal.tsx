@@ -16,6 +16,8 @@ const HEARTBEAT_TIMEOUT_MS = 90_000;
 // How much output is drawn before the machine hears of it: often enough to keep
 // it flowing, and typing costs no frames of its own.
 const SHOWN_STEP = 32 * 1024;
+// What may wait to be drawn on a page that is not visible.
+const HIDDEN_BACKLOG = 16 * 1024 * 1024;
 
 export function WebTerminal({
   projectId,
@@ -124,6 +126,7 @@ export function WebTerminal({
       // This page says what it has drawn, so that the shell keeps to its pace.
       target.searchParams.set("flow", "1");
       let shown = 0;
+      let drawn: number | undefined;
       const ws = new WebSocket(target);
       socket.current = ws;
       let ended = false;
@@ -161,13 +164,21 @@ export function WebTerminal({
             term.write(base64Bytes(message.data));
             return;
           }
-          term.write(base64Bytes(message.data), () => {
+          drawn ??= position;
+          const say = () => {
             if (position - shown < SHOWN_STEP || ws.readyState !== WebSocket.OPEN) return;
             shown = position;
             ws.send(
               JSON.stringify({ type: "terminal.shown", sessionId: sessionId.current, position }),
             );
+          };
+          term.write(base64Bytes(message.data), () => {
+            drawn = position;
+            say();
           });
+          // Browsers let a page that nobody sees draw once a second or less,
+          // and a command must not slow down for that.
+          if (document.hidden && position - drawn < HIDDEN_BACKLOG) say();
         } else if (message.type === "terminal.exit") {
           ended = true;
           term.write("\r\n\x1b[90m[process exited]\x1b[0m\r\n");

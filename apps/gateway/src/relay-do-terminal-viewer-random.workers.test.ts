@@ -1,5 +1,5 @@
 import { evictDurableObject, runDurableObjectAlarm } from "cloudflare:test";
-import { BASELINE_CAPABILITIES, encodeMessage } from "@exeora/protocol";
+import { BASELINE_CAPABILITIES, encodeMessage, TERMINAL_FLOW_FEATURE } from "@exeora/protocol";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { attachFakeExecutor, eventually, freshRelay, relay } from "./relay-do-fixtures.js";
 import { VIEWER_QUEUE_LIMIT } from "./relay-do-terminal-viewer.js";
@@ -88,8 +88,14 @@ function readScreen(screen: string, label: string): { last: number; gaps: number
   return { last: last ?? -1, gaps };
 }
 
-async function watch(id: string) {
-  const query = `id=${id}&projectId=prj_test&workspaceId=${id}&workspaceSlug=${id}&cols=80&rows=24`;
+interface Frame {
+  type: string;
+  data?: string;
+  position?: number;
+}
+
+async function watch(id: string, paced: boolean) {
+  const query = `id=${id}&projectId=prj_test&workspaceId=${id}&workspaceSlug=${id}&cols=80&rows=24${paced ? "&flow=1" : ""}`;
   const response = await relay().fetch(
     new Request(`https://relay/caller/terminal?${query}`, { headers: { Upgrade: "websocket" } }),
   );
@@ -100,7 +106,7 @@ async function watch(id: string) {
   socket.addEventListener("message", (event: MessageEvent) => {
     frames.push(String(event.data));
   });
-  const parsed = () => frames.map((raw) => JSON.parse(raw) as { type: string; data?: string });
+  const parsed = () => frames.map((raw) => JSON.parse(raw) as Frame);
   const screen = () =>
     parsed()
       .filter((frame) => frame.type === "terminal.output")
@@ -114,14 +120,24 @@ const STEPS = 60;
 it.each([2, 3, 5, 7])(
   "every screen is complete or says what it lacks, seed %i",
   async (seed) => {
+    // Half of the plays with viewers that say how far they have shown.
+    const paced = seed > 3;
     const next = random(seed);
     const pick = <T>(from: readonly T[]) => from[Math.floor(next() * from.length)] as T;
     const cli = await attachFakeExecutor({
-      capabilities: { ...BASELINE_CAPABILITIES, features: ["terminal-v1"], workspaceRouting: true },
+      capabilities: {
+        ...BASELINE_CAPABILITIES,
+        features: ["terminal-v1", TERMINAL_FLOW_FEATURE],
+        workspaceRouting: true,
+      },
     });
     await cli.ack;
+    const sentTo = new Map<string, number>();
     const send = (sessionId: string, text: string) => {
-      const frame = encodeMessage({ type: "terminal.output", sessionId, data: btoa(text) });
+      const data = btoa(text);
+      const position = paced ? (sentTo.get(sessionId) ?? 0) + data.length : undefined;
+      if (position !== undefined) sentTo.set(sessionId, position);
+      const frame = encodeMessage({ type: "terminal.output", sessionId, data, position });
       cli.socket.send(frame);
       return frame;
     };
@@ -129,9 +145,14 @@ it.each([2, 3, 5, 7])(
     // The last one always keeps up: nothing about the others may show in it.
     const ids = ["one", "two", "quick"];
     const terminals = await Promise.all(
-      ids.map(async (id) => ({ id, printed: 0, viewer: await watch(id), sent: [] as string[] })),
+      ids.map(async (id) => ({
+        id,
+        printed: 0,
+        viewer: await watch(id, paced),
+        sent: [] as string[],
+      })),
     );
-    const marker = await watch("marker");
+    const marker = await watch("marker", false);
     let marks = 0;
     /** Waits until the relay has handled everything the machine sent. */
     const handled = async () => {
@@ -171,7 +192,7 @@ it.each([2, 3, 5, 7])(
         gaps += before.gaps;
         waiting.set(terminal.id, 0);
         if (next() < 0.5) terminal.viewer.socket.close(1000, "reload");
-        terminal.viewer = await watch(terminal.id);
+        terminal.viewer = await watch(terminal.id, paced);
       }
     }
 
@@ -189,6 +210,9 @@ it.each([2, 3, 5, 7])(
     for (const { id, printed, viewer, sent } of terminals) {
       if (printed === 0) continue;
       await eventually(() => expect(readScreen(viewer.screen(), id).last).toBe(printed - 1));
+      // Without the last position a viewer could never answer for the end.
+      const positions = viewer.parsed().flatMap(({ position }) => position ?? []);
+      if (paced) expect(positions.at(-1)).toBe(sentTo.get(id));
       if (id === "quick") expect(viewer.frames).toEqual(sent);
       else gaps += readScreen(viewer.screen(), id).gaps;
     }

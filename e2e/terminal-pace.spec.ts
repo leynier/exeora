@@ -57,3 +57,26 @@ test("draws output without positions as before and says nothing", async ({ page 
   await expect(page.locator(".xterm-rows")).toContainText("the end");
   expect(shown()).toEqual([]);
 });
+
+test("does not hold a command back while nobody sees the page", async ({ page }) => {
+  await page.clock.install();
+  const { print, shown } = await terminal(page);
+  // From here on nothing is drawn, as in a tab that a browser slows down.
+  await page.clock.pauseAt(new Date(Date.now() + 60_000));
+  const line = `${"x".repeat(80)}\r\n`;
+  print(line, STEP);
+  print(line, 2 * STEP);
+  await page.waitForTimeout(300);
+  expect(shown()).toEqual([]);
+
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+  });
+  print(line, 3 * STEP);
+  print(line, 4 * STEP);
+  await expect.poll(shown).toEqual([3 * STEP, 4 * STEP]);
+  // A page is never given more than it can keep.
+  print(line, 4 * STEP + 17 * 1024 * 1024);
+  await page.waitForTimeout(300);
+  expect(shown()).toEqual([3 * STEP, 4 * STEP]);
+});

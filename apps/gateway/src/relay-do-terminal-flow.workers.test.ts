@@ -1,4 +1,4 @@
-import { runInDurableObject } from "cloudflare:test";
+import { evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import {
   BASELINE_CAPABILITIES,
   decodeRelayMessage,
@@ -132,28 +132,73 @@ describe("the pace of a terminal", () => {
     cli.socket.close(1000, "done");
   });
 
-  it("is the relay's own while nobody watches", async () => {
+  it("is nobody's while nobody watches, and the next viewer's again", async () => {
     const cli = await machine();
     const viewer = await watch();
     viewer.socket.close(1000, "left");
     await eventually(() => expect(cli.frames.at(-1)).toEqual(alone));
-    const step = 32 * 1024;
-    for (const position of [10, step, step + 10, 2 * step - 1, 2 * step]) {
-      cli.print("on\n", position);
-    }
-    await eventually(() => expect(cli.frames.at(-1)).toEqual({ ...alone, position: 2 * step }));
-    expect(cli.frames.slice(2)).toEqual([
-      { ...alone, position: step },
-      { ...alone, position: 2 * step },
-    ]);
+    // Still on its way when the CLI heard that the viewer left.
+    cli.print("late\n", 100_000);
+    cli.print("on\n");
 
-    // A new shell of the same session counts from the beginning again.
     const next = await watch();
-    next.socket.close(1000, "left");
-    await eventually(() => expect(cli.frames.slice(4)).toEqual([{ ...open, flow: true }, alone]));
-    cli.print("on\n", step);
-    await eventually(() => expect(cli.frames.at(-1)).toEqual({ ...alone, position: step }));
+    await eventually(() =>
+      expect(next.frames.map((frame) => frame.type)).toContain("terminal.output"),
+    );
+    next.say({ type: "terminal.shown", sessionId: "term", position: 200_000 });
+    await eventually(() => expect(cli.frames.at(-1)).toEqual({ ...alone, position: 200_000 }));
+    expect(cli.frames).toEqual([
+      { ...open, flow: true },
+      alone,
+      { ...open, flow: true },
+      { ...alone, position: 200_000 },
+    ]);
     cli.socket.close(1000, "done");
+  });
+
+  it("goes on after the relay slept", async () => {
+    const cli = await machine();
+    const viewer = await watch();
+    cli.print("before\n", 100);
+    await eventually(() => expect(viewer.frames).toHaveLength(1));
+    await runDurableObjectAlarm(relay());
+    await evictDurableObject(relay());
+
+    viewer.say({ type: "terminal.shown", sessionId: "term", position: 100 });
+    await eventually(() => expect(cli.frames.at(-1)).toEqual({ ...alone, position: 100 }));
+    cli.print("after\n", 200);
+    await eventually(() => expect(viewer.frames.at(-1)?.position).toBe(200));
+    await evictDurableObject(relay());
+    viewer.socket.close(1000, "left");
+    await eventually(() => expect(cli.frames.at(-1)).toEqual(alone));
+    cli.socket.close(1000, "done");
+  });
+
+  it("passes on what a viewer says twice or late, for the CLI to judge, in its order", async () => {
+    const cli = await machine();
+    const viewer = await watch();
+    const said = [5, 5, 3, 9];
+    for (const position of said)
+      viewer.say({ type: "terminal.shown", sessionId: "term", position });
+    await eventually(() => expect(cli.frames).toHaveLength(1 + said.length));
+    expect(cli.frames.slice(1).map((frame) => frame.position)).toEqual(said);
+    cli.socket.close(1000, "done");
+  });
+
+  it("ends with the machine, and a page that comes back starts over", async () => {
+    const cli = await machine();
+    const viewer = await watch();
+    cli.socket.close(1000, "restart");
+    await eventually(() => expect(viewer.frames.at(-1)?.type).toBe("terminal.error"));
+
+    // An older CLI after the restart: nothing is asked of it.
+    const older = await machine({ paces: false });
+    const back = await watch();
+    back.say({ type: "terminal.shown", sessionId: "term", position: 7 });
+    back.say(key);
+    await eventually(() => expect(older.frames.at(-1)).toEqual(key));
+    expect(older.frames).toEqual([open, key]);
+    older.socket.close(1000, "done");
   });
 
   it("passes to the window that takes the terminal over, and stays with it", async () => {
