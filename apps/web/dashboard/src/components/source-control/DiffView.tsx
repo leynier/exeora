@@ -79,8 +79,12 @@ export function DiffView({
   useLayoutEffect(() => {
     const scroller = area.current?.lastElementChild;
     scroller?.scrollTo({ top: scrolled.current });
-    // The button that was pressed is gone; the keyboard goes on in the diff.
-    if (answer?.drawn && scroller instanceof HTMLElement) scroller.focus({ preventScroll: true });
+    // The button that was pressed is gone, and with it the focus. The keyboard
+    // goes on in the diff, unless the person is somewhere else by now.
+    const free = document.activeElement === null || document.activeElement === document.body;
+    if (free && answer?.drawn && scroller instanceof HTMLElement) {
+      scroller.focus({ preventScroll: true });
+    }
   }, [partly]);
   const Area = partly ? LargeDiffArea : WholeDiffArea;
   const Patch = partly ? LargePatchDiff : WholePatchDiff;
