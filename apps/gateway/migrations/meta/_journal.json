@@ -204,6 +204,13 @@
       "when": 1791098851992,
       "tag": "0028_plugin_settings",
       "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "6",
+      "when": 1798282583089,
+      "tag": "0029_token_renewals",
+      "breakpoints": true
     }
   ]
 }

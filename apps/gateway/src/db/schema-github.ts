@@ -1,5 +1,12 @@
 import { sql } from "drizzle-orm";
-import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import {
+  index,
+  integer,
+  primaryKey,
+  sqliteTable,
+  text,
+  uniqueIndex,
+} from "drizzle-orm/sqlite-core";
 import { projects, users } from "./schema.js";
 
 /**
@@ -125,3 +132,20 @@ export const githubUserTokens = sqliteTable("github_user_tokens", {
   githubUserId: integer("github_user_id"),
   updatedAt: stamp("updated_at"),
 });
+
+/**
+ * Who is renewing a person's token right now, and until when at most. There
+ * is a row only while somebody is, or died doing it. See `renewal-lease.ts`.
+ */
+export const tokenRenewals = sqliteTable(
+  "token_renewals",
+  {
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    provider: text("provider").notNull(),
+    owner: text("owner").notNull(),
+    expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.userId, table.provider] })],
+);

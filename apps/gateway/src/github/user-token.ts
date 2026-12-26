@@ -1,7 +1,8 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, type SQL } from "drizzle-orm";
 import { decryptSecret, encryptSecret } from "../cloud/credentials.js";
 import { db, schema } from "../db/client.js";
 import "../env.js";
+import { renewedOnce } from "../renewal-lease.js";
 import {
   expectOk,
   type GitHubConfig,
@@ -22,7 +23,10 @@ import {
  * kept, encrypted, and every list, link and credential is checked with it.
  *
  * GitHub issues it for eight hours with a refresh token that is good once.
- * Renewing it replaces both, and both are written back together.
+ * Renewing it replaces both, and ends the old ones at once: so one request
+ * renews and the others wait for it, and both are stored before either is
+ * used. Only GitHub's refusal of the refresh token that is stored takes the
+ * connection away.
  */
 
 export type UserTokenEnv = GitHubEnv & Pick<Env, "DB">;
@@ -38,6 +42,8 @@ export interface GrantedTokens {
 export const TOKEN_ENDPOINT = "https://github.com/login/oauth/access_token";
 /** Renewed this long before it expires, so a request that starts now can finish. */
 const RENEW_MARGIN_MS = 5 * 60_000;
+/** How long to wait before each new try to store what GitHub granted. */
+const STORE_AGAIN_MS = [100, 1_000];
 
 /** Reads a grant out of GitHub's answer, or null for an answer that refuses one. */
 export function parseGrant(body: unknown): GrantedTokens | null {
@@ -77,7 +83,8 @@ export async function storeUserTokens(
     .insert(schema.githubUserTokens)
     .values({ userId, ...values })
     .onConflictDoUpdate({ target: schema.githubUserTokens.userId, set: values })
-    .run();
+    .run()
+    .catch(unwritten);
 }
 
 /** Whether the account has a token at all. Says nothing of whether GitHub still takes it. */
@@ -91,9 +98,10 @@ export async function hasUserToken(env: Pick<Env, "DB">, userId: string): Promis
 }
 
 /**
- * A request to GitHub as the person. A token GitHub refuses outright was
- * revoked there, and is forgotten here, so the account is told to connect
- * again instead of failing the same way on every request.
+ * A request to GitHub as the person. One that GitHub answers with 401 did
+ * nothing there, so it is sent once more with a token that is renewed for it,
+ * or that another request renewed meanwhile. When the token was revoked there
+ * is none to be had, and the account is told to connect again.
  */
 export async function userFetch(
   env: UserTokenEnv,
@@ -103,20 +111,23 @@ export async function userFetch(
   /** A GET without one. A body is sent as given, with the headers named beside it. */
   init: { method?: string; body?: string; headers?: Record<string, string> } = {},
 ): Promise<Response> {
-  const { token, sealedAccess } = await current(env, userId, fetcher, Date.now());
-  const response = await githubFetch(fetcher, url, {
-    ...(init.method ? { method: init.method } : {}),
-    ...(init.body === undefined ? {} : { body: init.body }),
-    // The caller may add content headers, but never replace the account token
-    // with an arbitrary Authorization value.
-    headers: { ...githubHeaders(), ...init.headers, Authorization: `Bearer ${token}` },
-  });
-  if (response.status === 401) {
-    await response.body?.cancel().catch(() => undefined);
-    await forget(env, userId, { access: sealedAccess });
-    throw new GitHubReconnectError();
-  }
-  return response;
+  const send = ({ token }: Current) =>
+    githubFetch(fetcher, url, {
+      ...(init.method ? { method: init.method } : {}),
+      ...(init.body === undefined ? {} : { body: init.body }),
+      // The caller may add content headers, but never replace the account token
+      // with an arbitrary Authorization value.
+      headers: { ...githubHeaders(), ...init.headers, Authorization: `Bearer ${token}` },
+    });
+  const held = await current(env, userId, fetcher, Date.now());
+  const response = await send(held);
+  if (response.status !== 401) return response;
+  await response.body?.cancel().catch(() => undefined);
+
+  const again = await send(await current(env, userId, fetcher, Date.now(), held.sealedAccess));
+  if (again.status !== 401) return again;
+  await again.body?.cancel().catch(() => undefined);
+  throw noAnswer();
 }
 
 /** The person's token as it is handed to something that will hold it for a while. */
@@ -167,69 +178,112 @@ function held(
   };
 }
 
+/** The token to use now. `refused` is the stored form of one that GitHub did not take. */
 async function current(
   env: UserTokenEnv,
   userId: string,
   fetcher: typeof fetch,
   now: number,
+  refused?: string,
 ): Promise<Current> {
   const config = githubConfig(env);
   if (!config) throw new GitHubReconnectError();
-  const row = await read(env, userId);
-  if (!row?.accessCiphertext) throw new GitHubReconnectError();
-
-  const expiresAt = row.accessExpiresAt?.getTime() ?? null;
-  if (expiresAt === null || expiresAt - now > RENEW_MARGIN_MS) {
+  const stored = async () => {
+    const row = await connected(env, userId);
+    const expiresAt = row.accessExpiresAt?.getTime() ?? null;
+    if (row.accessCiphertext === refused) return null;
+    if (expiresAt !== null && expiresAt - now <= RENEW_MARGIN_MS) return null;
     const token = await open(config, row.accessCiphertext);
     if (token !== null) return held(token, row.accessCiphertext, row);
     // Encrypted under a key this gateway no longer has: gone for good.
-    await forget(env, userId, { access: row.accessCiphertext });
+    await forget(env, userId, row);
     throw new GitHubReconnectError();
-  }
+  };
+  return (
+    (await stored()) ??
+    (await renewedOnce(env, userId, "github", {
+      stored,
+      renew: (leased) => renew(env, config, userId, fetcher, now, leased),
+      late: noAnswer,
+    }))
+  );
+}
 
+/** Trades the stored refresh token for a new pair, and stores it before it is used. */
+async function renew(
+  env: UserTokenEnv,
+  config: GitHubConfig,
+  userId: string,
+  fetcher: typeof fetch,
+  now: number,
+  leased: SQL,
+): Promise<Current> {
+  const row = await connected(env, userId);
   const refreshToken = row.refreshCiphertext ? await open(config, row.refreshCiphertext) : null;
-  if (refreshToken === null) {
-    await forget(env, userId, { access: row.accessCiphertext });
-    throw new GitHubReconnectError();
-  }
-  const granted = await refresh(config, refreshToken, fetcher);
+  const granted = refreshToken === null ? null : await refresh(config, refreshToken, fetcher);
   if (granted === null) {
-    // A refresh token is good once. Two requests that both found the token
-    // about to expire both try, and the slower one is refused: what the
-    // faster one stored is then the token to use, not a reason to disconnect.
-    const latest = await read(env, userId);
-    if (latest?.accessCiphertext && latest.accessCiphertext !== row.accessCiphertext) {
-      const token = await open(config, latest.accessCiphertext);
-      if (token !== null) return held(token, latest.accessCiphertext, latest);
-    }
-    await forget(env, userId, { access: row.accessCiphertext });
-    throw new GitHubReconnectError();
+    await forget(env, userId, row, leased);
+    // Still there when the person connected again while GitHub was asked, or
+    // when the lease ran out, and then it is not for this request to say.
+    const latest = await connected(env, userId);
+    if (latest.accessCiphertext === row.accessCiphertext) throw noAnswer();
+    return opened(config, latest);
   }
 
   const values = await sealed(config, granted, now);
-  // Only over the pair that was read, for the same reason as above.
-  const written = await db(env)
-    .update(schema.githubUserTokens)
-    .set(values)
-    .where(
-      and(
-        eq(schema.githubUserTokens.userId, userId),
-        eq(schema.githubUserTokens.accessCiphertext, row.accessCiphertext),
-      ),
-    )
-    .run();
-  if (written.meta.changes === 0) {
-    const latest = await read(env, userId);
-    const token = latest?.accessCiphertext ? await open(config, latest.accessCiphertext) : null;
-    if (latest?.accessCiphertext && token !== null) {
-      return held(token, latest.accessCiphertext, latest);
-    }
-    throw new GitHubReconnectError();
+  // Only over the pair that was read: the person may have connected again.
+  if (await storedOver(env, userId, row, values)) {
+    return held(granted.accessToken, values.accessCiphertext, { ...values, login: row.login });
   }
-  return held(granted.accessToken, values.accessCiphertext, { ...values, login: row.login });
+  return opened(config, await connected(env, userId));
 }
 
-/** Null when GitHub refuses the refresh token itself, which no retry will change. */
+async function opened(config: GitHubConfig, row: Connected): Promise<Current> {
+  const token = await open(config, row.accessCiphertext);
+  if (token === null) throw new GitHubReconnectError();
+  return held(token, row.accessCiphertext, row);
+}
+
+/** Says nothing of the connection: the next request may well be answered. */
+function noAnswer(): GitHubError {
+  return new GitHubError(502, "GitHub could not answer. Try again in a few minutes.");
+}
+
+/** In place of the database's error, which repeats every value it was given. */
+function unwritten(): never {
+  throw noAnswer();
+}
+
+/** False when the stored pair is another one by now. Tried again, since GitHub grants it once. */
+async function storedOver(
+  env: Pick<Env, "DB">,
+  userId: string,
+  row: Connected,
+  values: Awaited<ReturnType<typeof sealed>>,
+): Promise<boolean> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      const written = await db(env)
+        .update(schema.githubUserTokens)
+        .set(values)
+        .where(same(userId, row))
+        .run();
+      if (written.meta.changes > 0) return true;
+      // An attempt that seemed to fail may have been the one that stored it.
+      const latest = attempt === 0 ? undefined : await read(env, userId);
+      return latest?.accessCiphertext === values.accessCiphertext;
+    } catch {
+      const pause = STORE_AGAIN_MS[attempt];
+      if (pause === undefined) return unwritten();
+      await new Promise((resolve) => setTimeout(resolve, pause));
+    }
+  }
+}
+
+/**
+ * Null when GitHub refuses the refresh token itself, which no retry will
+ * change. Whatever else it says is thrown, and says nothing of the token.
+ */
 async function refresh(
   config: GitHubConfig,
   refreshToken: string,
@@ -260,7 +314,12 @@ async function refresh(
       "GitHub refused the credentials of this gateway's app. Whoever runs the gateway has to check the app's client id and secret.",
     );
   }
-  return parseGrant(body);
+  if (body.error === "bad_refresh_token") return null;
+  const granted = parseGrant(body);
+  if (granted === null) {
+    throw noAnswer();
+  }
+  return granted;
 }
 
 /**
@@ -312,11 +371,30 @@ async function read(env: Pick<Env, "DB">, userId: string) {
     .get();
 }
 
+type Row = NonNullable<Awaited<ReturnType<typeof read>>>;
+/** The row of an account that has a token. */
+type Connected = Row & { accessCiphertext: string };
+
+async function connected(env: Pick<Env, "DB">, userId: string): Promise<Connected> {
+  const row = await read(env, userId);
+  if (!row?.accessCiphertext) throw new GitHubReconnectError();
+  return { ...row, accessCiphertext: row.accessCiphertext };
+}
+
+/** The account's row, as long as it still holds the pair that was read. */
+function same(userId: string, row: Connected) {
+  return and(
+    eq(schema.githubUserTokens.userId, userId),
+    eq(schema.githubUserTokens.accessCiphertext, row.accessCiphertext),
+  );
+}
+
 /** Forgets the tokens, as long as they are still the ones that were found wanting. */
 async function forget(
   env: Pick<Env, "DB">,
   userId: string,
-  found: { access: string },
+  found: Connected,
+  leased?: SQL,
 ): Promise<void> {
   await db(env)
     .update(schema.githubUserTokens)
@@ -326,13 +404,9 @@ async function forget(
       refreshCiphertext: null,
       updatedAt: new Date(),
     })
-    .where(
-      and(
-        eq(schema.githubUserTokens.userId, userId),
-        eq(schema.githubUserTokens.accessCiphertext, found.access),
-      ),
-    )
-    .run();
+    .where(and(same(userId, found), leased))
+    .run()
+    .catch(unwritten);
 }
 
 async function sealed(
