@@ -92,13 +92,14 @@ export async function handleHello(
     ? await hooksConfigFor(relay.env, deviceId)
     : undefined;
 
+  const latest = newerVersionFor(message, relay.env.LATEST_CLI_VERSION);
   socket.send(
     encodeMessage({
       type: "hello.ack",
       serverTime: Date.now(),
       heartbeatIntervalMs: HEARTBEAT_INTERVAL_MS,
       heartbeatMode: "auto",
-      ...(relay.env.LATEST_CLI_VERSION ? { latestCliVersion: relay.env.LATEST_CLI_VERSION } : {}),
+      ...(latest ? { latestCliVersion: latest } : {}),
       ...(cloudHooks ? { cloudHooks } : {}),
     }),
   );
@@ -107,6 +108,19 @@ export async function handleHello(
     force: true,
     connected: true,
   });
+}
+
+/**
+ * The version a CLI is told is current. It answers a newer one with "Run
+ * `exeora upgrade`", in words of its own, and 0.21.0 cannot do that on a Mac.
+ * So those are told nothing here: the dashboard shows them the installer.
+ */
+function newerVersionFor(
+  cli: Pick<HelloMessage, "cliVersion" | "platform">,
+  latest: string | undefined,
+): string | undefined {
+  if (cli.platform === "darwin" && cli.cliVersion === "0.21.0") return undefined;
+  return latest || undefined;
 }
 
 export type HookRequest = "sent" | "unsupported" | "offline";
