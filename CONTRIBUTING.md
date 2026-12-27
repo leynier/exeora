@@ -139,11 +139,13 @@ Linux binaries are linked against glibc 2.31 (Ubuntu 20.04 LTS) with `cargo zigb
 
 A stable tag must be at least as new as `LATEST_CLI_VERSION` in `apps/gateway/wrangler.jsonc`; the release workflow refuses to publish a tag older than the gateway's advertised binary. This allows the gateway to keep advertising the currently published CLI while the new crate and release artifacts are being built. After the release workflow succeeds and its artifacts are verified, bump `LATEST_CLI_VERSION` to the new version and let the gateway deploy. Prerelease tags are exempt, since a prerelease should not be advertised as the newest CLI.
 
-Releases are deliberately not tied to `main`: the gateway deploys after CI on every push to `main`, while the CLI ships when a tag says so.
+Releases are deliberately not tied to `main`: the gateway deploys after CI on every push to `main` that changes more than the CLI, while the CLI ships when a tag says so.
 
 ## Deploying the gateway
 
 `.github/workflows/deploy.yml` runs for pushes to `main` and for a manual dispatch from `main`. Both paths first call the reusable `ci.yml` workflow on the exact commit selected for deployment; D1 migrations and the production Worker deployment run only after every CI job passes. The CLI's tests on macOS and Windows are not among them: they run on pull requests and before a CLI release, since the gateway ships no CLI. The production environment remains the boundary for deployment credentials and any configured approval.
+
+**A push that changes only `crates/exeora-cli` is checked and not deployed**, since nothing that is deployed reads that folder. The workflow compares it with the last commit that was really deployed, so a gateway change whose own deploy failed goes out with the next push, whatever that one changes. When it cannot tell, it deploys. A run by hand always deploys: use one after changing a secret of the Worker, which no push shows. The workflow uploads the secrets before the code, and a changed one is a deployment of its own, with Cloudflare's five minutes for busy machines and not the day of the code.
 
 **A deploy does not cut the machines that are at work.** When its relay closes a connection, the CLI ends every command and terminal of that machine. An idle relay takes the new code and keeps its connections; a busy one may go on with the old code for up to a day (`code_update_strategy` in `apps/gateway/wrangler.jsonc`) until it has been quiet for about ten seconds. Cloudflare calls this best effort, so a cut is still possible. Three things follow:
 

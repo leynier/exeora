@@ -33,9 +33,51 @@ jobs:
       # The CLI is released on its own, and its workflow runs them.
       cli-platforms: false
 
+  # Nothing that is deployed reads the CLI's folder, and every deploy can cut a
+  # machine that is at work. So a push that changes nothing else is not
+  # deployed. It is compared with the last commit that was really deployed, not
+  # with the push before it, whose deploy may have failed or left the queue.
+  # The runs of this workflow never overlap, so that commit cannot change
+  # meanwhile. Whatever goes wrong here leaves the answer out: then it deploys.
+  compare:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      deployments: read
+    outputs:
+      only-cli: ${{ steps.changes.outputs.only-cli }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Compare with what is deployed
+        id: changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          deployed="$(gh api graphql -F owner='{owner}' -F name='{repo}' -f query='
+            query($owner: String!, $name: String!) {
+              repository(owner: $owner, name: $name) {
+                deployments(environments: ["production"], last: 20, orderBy: {field: CREATED_AT, direction: ASC}) {
+                  nodes { commitOid latestStatus { state } }
+                }
+              }
+            }' --jq '[.data.repository.deployments.nodes[] | select(.latestStatus.state == "SUCCESS")] | last | .commitOid // ""')" || deployed=""
+          if sh scripts/only-cli-changed.sh "$deployed" "$GITHUB_SHA"; then
+            echo 'only-cli=true' >> "$GITHUB_OUTPUT"
+          fi
+
   deploy:
-    needs: check
-    if: github.ref == 'refs/heads/main'
+    needs: [check, compare]
+    # `compare` is skipped for a run by hand, which always deploys. Without
+    # `!cancelled()` that skip, or a failure there, would keep this job from
+    # running at all.
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && needs.check.result == 'success' &&
+      needs.compare.outputs.only-cli != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: production
