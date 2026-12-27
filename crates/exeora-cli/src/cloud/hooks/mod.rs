@@ -581,6 +581,9 @@ impl HookRunner {
         if let Some(kind) = kind {
             env.push(("EXEORA_RESUME_KIND".to_owned(), kind.to_owned()));
         }
+        // Not the file that whoever runs the tests has for their own scripts.
+        #[cfg(test)]
+        env.push(("BASH_ENV".to_owned(), String::new()));
         // Nobody is there to answer git, so git is told not to ask.
         env.extend(
             quiet_environment(&self.settings.checkout)

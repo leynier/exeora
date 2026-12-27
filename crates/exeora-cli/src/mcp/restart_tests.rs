@@ -486,8 +486,24 @@ async fn only_a_session_in_doubt_is_asked_about() {
     let given_up = tokio::time::timeout(Duration::from_millis(50), fixture.call("echo"));
     assert!(given_up.await.is_err());
     drop(turn);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    fixture.http.asked();
+    // The server is told that the call was given up, once, and maybe late.
+    let told = tokio::time::timeout(Duration::from_secs(10), async {
+        while !fixture
+            .http
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|method| method == "notifications/cancelled")
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    told.await.expect("the server is told");
+    assert_eq!(
+        fixture.http.asked(),
+        ["tools/call", "notifications/cancelled"]
+    );
     fixture.call("echo").await.unwrap();
     assert_eq!(fixture.http.asked(), ["tools/call"]);
     stop(serving).await;

@@ -1,4 +1,5 @@
 pub mod clone;
+mod closing;
 mod files;
 mod git;
 mod ignored;
@@ -7,6 +8,7 @@ mod search;
 mod terminal;
 mod turns;
 
+pub use closing::finish as finish_closing;
 pub(crate) use terminal::send_control;
 
 use crate::error::ExeoraError;

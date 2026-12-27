@@ -2,6 +2,7 @@ use super::keys::{Keys, Printed, Typed, mode_of};
 use crate::{
     cgroup::{CommandLimits, Leaf, oom_notice},
     error::{ErrorCode, ExeoraError},
+    workspace::closing::Closing,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -128,6 +129,8 @@ impl TerminalRegistry {
             command.cwd(&open_root);
             command.env("TERM", "xterm-256color");
             command.env("COLORTERM", "truecolor");
+            #[cfg(all(test, unix))]
+            tests::live_in(&mut command, &open_root);
             let child = pair.slave.spawn_command(command).map_err(|error| {
                 ExeoraError::tool(format!("Could not start the shell: {error}"))
             })?;
@@ -140,10 +143,11 @@ impl TerminalRegistry {
             })?;
             let (input, keystrokes) = std_mpsc::channel::<Typed>();
             let mut keys = Keys::new(writer, mode_of(pair.master.as_ref()), printed);
+            let over = keys.over();
             std::thread::spawn(move || {
                 let _ = keys.run(&keystrokes);
             });
-            let killer = child.clone_killer();
+            let killer = Closing::new(child.as_ref(), pair.master.as_ref(), input.clone(), over);
             Ok::<_, ExeoraError>((pair.master, reader, input, killer, child))
         })
         .await
@@ -151,13 +155,14 @@ impl TerminalRegistry {
 
         let (master, mut reader, input, killer, mut child) = opened;
         let session_key = Arc::new(StdMutex::new(session_id.clone()));
+        let shell = killer.shell();
         let wait_id = session_key.clone();
         let session = Arc::new(TerminalSession {
             id: session_key.clone(),
             root,
             master: StdMutex::new(master),
             input,
-            killer: StdMutex::new(killer),
+            killer: StdMutex::new(Box::new(killer)),
             leaf: leaf.clone(),
         });
         self.sessions
@@ -205,6 +210,7 @@ impl TerminalRegistry {
         let sessions = self.sessions.clone();
         let wait_leaf = leaf;
         tokio::task::spawn_blocking(move || {
+            shell.wait();
             let exit_code = child.wait().ok().map(|status| status.exit_code());
             // The reader and this thread race. Without the wait, the exit frame
             // can overtake the last chunk and the browser drops the tail.
@@ -387,6 +393,28 @@ mod tests {
     use tempfile::tempdir;
     use tokio::sync::mpsc;
 
+    /// Gives the shell of a test its temporary project as its home. In the real
+    /// one it would write every line that a test types to the history of whoever
+    /// runs the tests, and push out their own.
+    #[cfg(unix)]
+    pub(super) fn live_in(command: &mut portable_pty::CommandBuilder, root: &std::path::Path) {
+        for name in [
+            "HISTFILE",
+            "ZDOTDIR",
+            "ENV",
+            "BASH_ENV",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+        ] {
+            command.env_remove(name);
+        }
+        command.env("HOME", root);
+        // Without any settings zsh asks which ones to make.
+        std::fs::write(root.join(".zshrc"), "").expect("the settings of the shell");
+    }
+
     /// Prints `PRINTED` and leaves, in the shell a terminal opens. What is
     /// typed is echoed as well, so the two are not the same text.
     #[cfg(not(windows))]
@@ -449,6 +477,32 @@ mod tests {
             .unwrap();
         let output = output_until_exit(&registry, "session_test", &mut incoming).await;
         assert!(output.contains(PRINTED), "{output:?}");
+        registry.kill_all().await;
+    }
+
+    /// Whoever runs the tests keeps their own shell history.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_test_shell_lives_in_its_temporary_project() {
+        let directory = tempdir().unwrap();
+        let registry = TerminalRegistry::with_limits(None);
+        let (outgoing, mut incoming) = mpsc::channel(256);
+        registry
+            .open("home".to_owned(), directory.path(), 200, 24, outgoing)
+            .await
+            .unwrap();
+        let ask = b"printf 'EXEORA_%s_' \"$HOME\" \"$HISTFILE\"; exit\n";
+        registry.input("home", ask).await.unwrap();
+        let output = output_until_exit(&registry, "home", &mut incoming).await;
+        let home = std::fs::canonicalize(directory.path()).unwrap();
+        let home = home.to_str().unwrap();
+        assert!(output.contains(&format!("EXEORA_{home}_")), "{output:?}");
+        // Named by the shell itself or by the settings of the machine.
+        let own = format!("EXEORA_{home}/.");
+        assert!(
+            output.contains("EXEORA__") || output.contains(&own),
+            "{output:?}"
+        );
         registry.kill_all().await;
     }
 

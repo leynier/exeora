@@ -9,6 +9,7 @@
 //! Ctrl+C and the keys around it are written one after another, each once the
 //! shell is done with the one before.
 
+use super::closing::Over;
 use std::{
     collections::VecDeque,
     io::{Result, Write},
@@ -88,6 +89,7 @@ pub(crate) struct Keys<W, M> {
     printed: Printed,
     last: Option<Written>,
     waiting: VecDeque<Typed>,
+    over: Over,
 }
 
 impl<W: Write, M: Fn() -> Mode> Keys<W, M> {
@@ -98,7 +100,13 @@ impl<W: Write, M: Fn() -> Mode> Keys<W, M> {
             printed,
             last: None,
             waiting: VecDeque::new(),
+            over: Over::default(),
         }
+    }
+
+    /// Once this is set nothing more is written, and nothing waited for.
+    pub(crate) fn over(&self) -> Over {
+        self.over.clone()
     }
 
     /// Writes what is typed until nobody can type any more.
@@ -145,6 +153,10 @@ impl<W: Write, M: Fn() -> Mode> Keys<W, M> {
             }
         }
         let now = self.take(count);
+        if self.over.is_set() {
+            self.waiting.clear();
+            return Ok(());
+        }
         if now.is_empty() {
             return Ok(());
         }
@@ -210,7 +222,7 @@ impl<W: Write, M: Fn() -> Mode> Keys<W, M> {
     /// that would miss it. Whether there was anything to wait for.
     fn wait_for_answer(&self, last: &Written) -> bool {
         let waits = last.since.elapsed() < ANSWER_MAX;
-        while last.since.elapsed() < ANSWER_MAX {
+        while last.since.elapsed() < ANSWER_MAX && !self.over.is_set() {
             let mode = (self.mode)();
             let started = !last.interrupts && mode.foreground != last.foreground;
             let answered = mode.edits && self.printed.count() != last.printed;
@@ -494,5 +506,49 @@ mod tests {
             assert!(started.elapsed() < AT_ONCE);
             assert_eq!(terminal.bytes(), b"\x03q".repeat(20));
         }
+    }
+
+    #[test]
+    fn nothing_is_written_once_the_terminal_is_over() {
+        let terminal = Terminal::default();
+        let mut keys = Keys::new(terminal.clone(), || EDITS, Printed::default());
+        let over = keys.over();
+        let (queue, waiting) = std::sync::mpsc::channel();
+        // Commands that are each cut off, sent at once.
+        for number in 0..600 {
+            let keys: &[u8] = if number % 2 == 0 { b"ls\r" } else { b"\x03" };
+            queue.send((Instant::now(), keys.to_vec())).unwrap();
+        }
+        let writer = std::thread::spawn(move || keys.run(&waiting));
+        std::thread::sleep(ANSWER_MIN);
+        over.set();
+        let written = terminal.bytes().len();
+        std::thread::sleep(3 * ANSWER_MAX);
+        // But for one that was on its way.
+        assert!(terminal.bytes().len() <= written + 3);
+        // The terminal gets the end of the keys only when nobody can type any
+        // more, and that is after the hangup.
+        assert!(!writer.is_finished());
+        drop(queue);
+        let ended = Instant::now();
+        writer.join().unwrap().unwrap();
+        assert!(ended.elapsed() < AT_ONCE);
+        assert!(terminal.bytes().len() <= written + 3);
+    }
+
+    #[test]
+    fn a_wait_for_the_shell_ends_with_the_terminal() {
+        assert!(is_quick(|| {
+            let mut keys = Keys::new(Terminal::default(), || EDITS, Printed::default());
+            let over = keys.over();
+            let started = Instant::now();
+            keys.write(b"\x03").unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(ANSWER_MIN);
+                over.set();
+            });
+            keys.write(b"ls\r").unwrap();
+            started.elapsed()
+        }));
     }
 }
