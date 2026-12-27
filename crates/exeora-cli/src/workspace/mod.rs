@@ -2,6 +2,7 @@ pub mod clone;
 mod files;
 mod git;
 mod ignored;
+mod keys;
 mod search;
 mod terminal;
 mod turns;

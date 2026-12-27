@@ -1,0 +1,500 @@
+//! What a person types, on its way to the shell.
+//!
+//! A shell that edits a line loses a key beside a Ctrl+C when both are there at
+//! the same moment. Bash and zsh read the key that comes after it first, then
+//! see the signal, and throw away the line that they had just put it in. And
+//! while bash still takes in the keys that came before, it can miss the signal
+//! until the next key, and throws that one away. Nobody types that fast, but
+//! keys that waited together somewhere on their way arrive together. So a
+//! Ctrl+C and the keys around it are written one after another, each once the
+//! shell is done with the one before.
+
+use std::{
+    collections::VecDeque,
+    io::{Result, Write},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc::Receiver,
+    },
+    time::{Duration, Instant},
+};
+
+/// How far apart they are at least. Output sooner than this may be from before,
+/// on a busy machine, and a command that has just begun may not have come to
+/// the point where a Ctrl+C ends it. Nobody types one this close to another key.
+const ANSWER_MIN: Duration = Duration::from_millis(20);
+/// A shell that says nothing is not waited for any longer.
+const ANSWER_MAX: Duration = Duration::from_millis(100);
+/// How long keys may pile up behind each other. After that everything before the
+/// last Ctrl+C goes out at once, since that one ends it anyway. The last one and
+/// the keys behind it still go out apart: a shell that got many at once can miss
+/// one of them. So no key is held for longer than this and three times `ANSWER_MAX`,
+/// however many there are: a Ctrl+C that is held down in a program that does not
+/// answer, or a pasted text that is full of them.
+const PILE_MAX: Duration = Duration::from_millis(200);
+const LOOK_AGAIN: Duration = Duration::from_micros(500);
+
+/// How often the terminal was read, counted by its reader.
+#[derive(Clone, Default)]
+pub(crate) struct Printed(Arc<AtomicU64>);
+
+impl Printed {
+    pub(crate) fn add(&self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+
+    fn count(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// What the terminal does with the keys right now.
+#[derive(Clone, Copy)]
+pub(crate) struct Mode {
+    /// The key that interrupts, while there is one.
+    interrupt: Option<u8>,
+    /// A shell, or another program, edits a line and reads key by key.
+    edits: bool,
+    /// The process group that a Ctrl+C reaches.
+    foreground: i32,
+}
+
+/// The last keys that a terminal got.
+struct Written {
+    since: Instant,
+    /// How often the terminal had been read by then.
+    printed: u64,
+    interrupts: bool,
+    /// Keys that had piled up, so that an answer does not say to which.
+    pile: bool,
+    edits: bool,
+    foreground: i32,
+}
+
+/// Keys, and when they arrived.
+pub(crate) type Typed = (Instant, Vec<u8>);
+
+/// Writes keys to a terminal: all of them, once each and in their order.
+pub(crate) struct Keys<W, M> {
+    terminal: W,
+    mode: M,
+    printed: Printed,
+    last: Option<Written>,
+    waiting: VecDeque<Typed>,
+}
+
+impl<W: Write, M: Fn() -> Mode> Keys<W, M> {
+    pub(crate) fn new(terminal: W, mode: M, printed: Printed) -> Self {
+        Self {
+            terminal,
+            mode,
+            printed,
+            last: None,
+            waiting: VecDeque::new(),
+        }
+    }
+
+    /// Writes what is typed until nobody can type any more.
+    pub(crate) fn run(&mut self, typed: &Receiver<Typed>) -> Result<()> {
+        while let Ok(keys) = typed.recv() {
+            self.waiting.push_back(keys);
+            while !self.waiting.is_empty() {
+                self.waiting.extend(typed.try_iter());
+                self.write_next()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the first of the waiting keys, as many as can go out together.
+    fn write_next(&mut self) -> Result<()> {
+        let Some((arrived, first)) = self.waiting.front() else {
+            return Ok(());
+        };
+        let interrupt = (self.mode)().interrupt;
+        let position = interrupt.and_then(|key| first.iter().position(|other| *other == key));
+        let mut interrupts = position == Some(0);
+        let mut count = match position {
+            Some(0) => 1,
+            Some(at) => at,
+            None => first.len(),
+        };
+        let mut pile = false;
+        let mut waited = false;
+        if let Some(last) = &self.last
+            && last.edits
+            && (last.interrupts || interrupts)
+        {
+            let piled_up = arrived.elapsed() >= PILE_MAX;
+            match self.before_the_last(interrupt).filter(|_| piled_up) {
+                Some(all) => (count, interrupts, pile, waited) = (all, false, true, true),
+                None => waited = self.wait_for_answer(last),
+            }
+        }
+        let now = self.take(count);
+        if now.is_empty() {
+            return Ok(());
+        }
+        let before = (self.mode)();
+        let printed = self.printed.count();
+        self.terminal.write_all(&now)?;
+        self.terminal.flush()?;
+        self.last = Some(Written {
+            since: Instant::now(),
+            printed,
+            interrupts,
+            pile,
+            // Looked at twice, since the shell may just be taking over from a
+            // command that ended. One that has only just begun counts as well,
+            // since the shell is still busy with it.
+            edits: waited || before.edits || (self.mode)().edits,
+            foreground: before.foreground,
+        });
+        Ok(())
+    }
+
+    /// How many of the waiting keys there are before the last Ctrl+C, if any.
+    fn before_the_last(&self, interrupt: Option<u8>) -> Option<usize> {
+        let interrupt = interrupt?;
+        let (mut before, mut count) = (0, 0);
+        for (_, keys) in &self.waiting {
+            if let Some(at) = keys.iter().rposition(|key| *key == interrupt) {
+                count = before + at;
+            }
+            before += keys.len();
+        }
+        (count > 0).then_some(count)
+    }
+
+    /// Takes that many of the waiting keys. For none, an empty message goes.
+    fn take(&mut self, count: usize) -> Vec<u8> {
+        let mut taken = Vec::new();
+        while let Some((arrived, mut keys)) = self.waiting.pop_front() {
+            let rest = keys.split_off(keys.len().min(count - taken.len()));
+            taken.append(&mut keys);
+            if !rest.is_empty() {
+                self.waiting.push_front((arrived, rest));
+            }
+            if taken.len() == count {
+                break;
+            }
+        }
+        taken
+    }
+
+    /// Until the shell has dealt with the last keys and edits a line again. Or
+    /// they started a command, and it has the terminal by now: a Ctrl+C before
+    /// that would miss it. Whether there was anything to wait for.
+    fn wait_for_answer(&self, last: &Written) -> bool {
+        let waits = last.since.elapsed() < ANSWER_MAX;
+        while last.since.elapsed() < ANSWER_MAX {
+            let mode = (self.mode)();
+            let started = !last.interrupts && mode.foreground != last.foreground;
+            let answered = mode.edits && self.printed.count() != last.printed;
+            if !last.pile && (started || answered) && last.since.elapsed() >= ANSWER_MIN {
+                break;
+            }
+            std::thread::sleep(LOOK_AGAIN);
+        }
+        waits
+    }
+}
+
+/// Asks the terminal behind `master` for its mode, every time anew.
+#[cfg(unix)]
+pub(crate) fn mode_of(master: &dyn portable_pty::MasterPty) -> impl Fn() -> Mode + Send + use<> {
+    use std::os::fd::{AsRawFd, BorrowedFd};
+    // A descriptor of its own, since the session can be closed meanwhile.
+    let terminal = master.as_raw_fd().and_then(|fd| {
+        // SAFETY: `master` keeps the descriptor open during this call.
+        unsafe { BorrowedFd::borrow_raw(fd) }
+            .try_clone_to_owned()
+            .ok()
+    });
+    move || {
+        let mut state = std::mem::MaybeUninit::<libc::termios>::uninit();
+        let known = terminal.as_ref().is_some_and(|terminal| {
+            // SAFETY: the descriptor is open, and there is room for the answer.
+            unsafe { libc::tcgetattr(terminal.as_raw_fd(), state.as_mut_ptr()) == 0 }
+        });
+        if !known {
+            return Mode {
+                interrupt: None,
+                edits: false,
+                foreground: 0,
+            };
+        }
+        // SAFETY: filled in by the call that succeeded.
+        let state = unsafe { state.assume_init() };
+        let foreground = terminal.as_ref().map_or(0, |terminal| {
+            // SAFETY: the descriptor is open.
+            unsafe { libc::tcgetpgrp(terminal.as_raw_fd()) }
+        });
+        let key = state.c_cc[libc::VINTR];
+        let signals = state.c_lflag & libc::ISIG != 0 && key != libc::_POSIX_VDISABLE;
+        Mode {
+            interrupt: signals.then_some(key),
+            edits: signals && state.c_lflag & libc::ICANON == 0,
+            foreground,
+        }
+    }
+}
+
+/// Windows has no signal that overtakes the keys behind it.
+#[cfg(not(unix))]
+pub(crate) fn mode_of(_master: &dyn portable_pty::MasterPty) -> impl Fn() -> Mode + Send + use<> {
+    || Mode {
+        interrupt: None,
+        edits: false,
+        foreground: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ANSWER_MAX, ANSWER_MIN, Keys, Mode, PILE_MAX, Printed};
+    use std::{
+        io::{Result, Write},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicI32, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    const EDITS: Mode = Mode {
+        interrupt: Some(3),
+        edits: true,
+        foreground: 1,
+    };
+
+    /// Far less than if every key waited, and enough for a busy machine.
+    const AT_ONCE: Duration = Duration::from_secs(1);
+
+    /// Whether it is quick once in a few tries, since a busy machine can hold
+    /// any single one up.
+    fn is_quick(once: impl Fn() -> Duration) -> bool {
+        (0..10).any(|_| once() < ANSWER_MAX)
+    }
+
+    type Written = (Instant, Vec<u8>);
+
+    impl<W: Write, M: Fn() -> Mode> Keys<W, M> {
+        /// Keys that arrive now, with nothing behind them.
+        fn write(&mut self, keys: &[u8]) -> Result<()> {
+            self.waiting.push_back((Instant::now(), keys.to_vec()));
+            while !self.waiting.is_empty() {
+                self.write_next()?;
+            }
+            Ok(())
+        }
+    }
+
+    /// A terminal that notes what it gets and when, and may answer.
+    #[derive(Clone, Default)]
+    struct Terminal {
+        got: Arc<Mutex<Vec<Written>>>,
+        answers: Option<Printed>,
+    }
+
+    impl Write for Terminal {
+        fn write(&mut self, keys: &[u8]) -> Result<usize> {
+            let mut got = self.got.lock().unwrap();
+            got.push((Instant::now(), keys.to_vec()));
+            if let Some(printed) = &self.answers {
+                printed.add();
+            }
+            Ok(keys.len())
+        }
+
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Terminal {
+        fn bytes(&self) -> Vec<u8> {
+            let got = self.got.lock().unwrap();
+            got.iter().flat_map(|(_, keys)| keys.clone()).collect()
+        }
+
+        /// From one write to the next.
+        fn gaps(&self) -> Vec<Duration> {
+            let got = self.got.lock().unwrap();
+            got.windows(2).map(|two| two[1].0 - two[0].0).collect()
+        }
+    }
+
+    #[test]
+    fn every_key_is_written_once_and_in_its_order() {
+        let printed = Printed::default();
+        let terminal = Terminal {
+            answers: Some(printed.clone()),
+            ..Terminal::default()
+        };
+        let mut keys = Keys::new(terminal.clone(), || EDITS, printed);
+        let (queue, waiting) = std::sync::mpsc::channel();
+        let mut typed = Vec::new();
+        let mut state = 7_u32;
+        for _ in 0..100 {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let length = (state >> 16) as usize % 6;
+            // One key in four interrupts, also at both ends and in a row.
+            let chunk: Vec<u8> = (0..length)
+                .map(|at| match (state >> (at * 3)) % 4 {
+                    0 => 3,
+                    other => b'a' + other as u8 + at as u8,
+                })
+                .collect();
+            keys.write(&chunk).unwrap();
+            queue.send((Instant::now(), chunk.clone())).unwrap();
+            typed.extend(chunk);
+        }
+        assert!(typed.iter().filter(|key| **key == 3).count() > 25);
+        assert_eq!(terminal.bytes(), typed);
+        // And all of them once more, piled up.
+        drop(queue);
+        keys.run(&waiting).unwrap();
+        assert_eq!(terminal.bytes(), typed.repeat(2));
+    }
+
+    #[test]
+    fn an_interrupt_and_the_keys_around_it_arrive_apart() {
+        let printed = Printed::default();
+        let terminal = Terminal {
+            answers: Some(printed.clone()),
+            ..Terminal::default()
+        };
+        let mut keys = Keys::new(terminal.clone(), || EDITS, printed);
+        keys.write(b"ls\r\x03\x03pwd\r").unwrap();
+        assert_eq!(terminal.bytes(), b"ls\r\x03\x03pwd\r");
+        let gaps = terminal.gaps();
+        assert_eq!(gaps.len(), 3);
+        for gap in gaps {
+            assert!(gap >= ANSWER_MIN, "{gap:?}");
+        }
+    }
+
+    #[test]
+    fn other_keys_never_wait_and_nobody_waits_for_long() {
+        let terminal = Terminal::default();
+        let mut keys = Keys::new(terminal.clone(), || EDITS, Printed::default());
+        let started = Instant::now();
+        for _ in 0..1_000 {
+            keys.write(b"typed").unwrap();
+        }
+        assert!(started.elapsed() < AT_ONCE);
+
+        // This terminal never answers, and the keys go on all the same.
+        std::thread::sleep(ANSWER_MAX);
+        keys.write(b"\x03").unwrap();
+        keys.write(b"l").unwrap();
+        assert!(*terminal.gaps().last().unwrap() >= ANSWER_MAX);
+        assert!(terminal.bytes().ends_with(b"typed\x03l"));
+        // A person takes longer than that, and then nothing waits.
+        let keys = std::cell::RefCell::new(keys);
+        assert!(is_quick(|| {
+            std::thread::sleep(ANSWER_MAX);
+            let typed = Instant::now();
+            keys.borrow_mut().write(b"\x03").unwrap();
+            typed.elapsed()
+        }));
+    }
+
+    #[test]
+    fn keys_that_pile_up_go_out_after_a_moment_and_the_last_ones_apart() {
+        let text = b"x\x03".to_vec();
+        // Held down, sent at once, and pasted as one text.
+        let command = b"\x03ls\r".to_vec();
+        let paste = [text.repeat(400), command.clone()].concat();
+        let held = (vec![text.clone(); 200], 5, command.clone());
+        let sent = (vec![text; 400], 0, command);
+        let pasted = (vec![], 0, paste);
+        for (messages, gap, end) in [held, sent, pasted] {
+            for answers in [None, Some(Printed::default())] {
+                let printed = answers.clone().unwrap_or_default();
+                let terminal = Terminal {
+                    answers: answers.clone(),
+                    ..Terminal::default()
+                };
+                let mut keys = Keys::new(terminal.clone(), || EDITS, printed);
+                let (queue, waiting) = std::sync::mpsc::channel();
+                let writer = std::thread::spawn(move || keys.run(&waiting));
+                for message in &messages {
+                    queue.send((Instant::now(), message.clone())).unwrap();
+                    std::thread::sleep(Duration::from_millis(gap));
+                }
+                let typed = Instant::now();
+                queue.send((typed, end.clone())).unwrap();
+                drop(queue);
+                writer.join().unwrap().unwrap();
+                // One after another they would take 8 seconds and more.
+                assert!(typed.elapsed() < PILE_MAX + 3 * ANSWER_MAX + AT_ONCE);
+                let expected = [messages.concat(), end.clone()].concat();
+                assert_eq!(terminal.bytes(), expected);
+                let got = terminal.got.lock().unwrap().clone();
+                let [.., (pile, _), (last, interrupt), (after, command)] = &got[..] else {
+                    panic!("{got:?}");
+                };
+                assert_eq!(interrupt, b"\x03");
+                assert_eq!(command, b"ls\r");
+                // Held down, the last one need not come behind a pile.
+                let waited = if gap == 0 { ANSWER_MAX } else { ANSWER_MIN };
+                assert!(*last - *pile >= waited);
+                let apart = answers.map_or(ANSWER_MAX, |_| ANSWER_MIN);
+                assert!(*after - *last >= apart);
+            }
+        }
+    }
+
+    #[test]
+    fn an_interrupt_goes_out_once_the_command_has_the_terminal() {
+        assert!(is_quick(|| {
+            let started = Arc::new(AtomicI32::new(1));
+            let foreground = started.clone();
+            let has_terminal = started.clone();
+            let mode = move || Mode {
+                foreground: foreground.load(Ordering::SeqCst),
+                ..EDITS
+            };
+            let terminal = Terminal::default();
+            let mut keys = Keys::new(terminal.clone(), mode, Printed::default());
+            let shell = std::thread::spawn(move || {
+                std::thread::sleep(2 * ANSWER_MIN);
+                started.store(2, Ordering::SeqCst);
+            });
+            keys.write(b"sleep 9\r\x03").unwrap();
+            let in_time = has_terminal.load(Ordering::SeqCst) == 2;
+            shell.join().unwrap();
+            let gap = terminal.gaps()[0];
+            assert!(in_time || gap >= ANSWER_MAX, "{gap:?}");
+            gap
+        }));
+    }
+
+    #[test]
+    fn nothing_waits_when_a_command_or_a_full_screen_program_has_the_keys() {
+        for mode in [
+            Mode {
+                interrupt: Some(3),
+                edits: false,
+                foreground: 1,
+            },
+            Mode {
+                interrupt: None,
+                edits: false,
+                foreground: 1,
+            },
+        ] {
+            let terminal = Terminal::default();
+            let mut keys = Keys::new(terminal.clone(), move || mode, Printed::default());
+            let started = Instant::now();
+            for _ in 0..20 {
+                keys.write(b"\x03q").unwrap();
+            }
+            assert!(started.elapsed() < AT_ONCE);
+            assert_eq!(terminal.bytes(), b"\x03q".repeat(20));
+        }
+    }
+}
