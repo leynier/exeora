@@ -2,7 +2,7 @@ use super::keys::{Keys, Printed, Typed, mode_of};
 use crate::{
     cgroup::{CommandLimits, Leaf, oom_notice},
     error::{ErrorCode, ExeoraError},
-    workspace::closing::Closing,
+    workspace::closing::{Closing, wait_for_shells},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -338,6 +338,8 @@ impl TerminalRegistry {
         for session in sessions {
             end(&session);
         }
+        // The folder may be removed next.
+        let _ = tokio::task::spawn_blocking(wait_for_shells).await;
     }
 
     async fn session(&self, session_id: &str) -> Result<Arc<TerminalSession>, ExeoraError> {
@@ -529,6 +531,42 @@ mod tests {
         assert!(registry.input("first", b"pwd\n").await.is_err());
         assert!(registry.input("second", b"printf ok\n").await.is_ok());
         registry.kill_all().await;
+    }
+
+    /// A folder that a shell goes on writing into cannot be removed whole.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nothing_is_written_into_a_removed_root_any_more() {
+        let registry = TerminalRegistry::with_limits(None);
+        let mut terminals = tokio::task::JoinSet::new();
+        for number in 0..24 {
+            let registry = registry.clone();
+            terminals.spawn(async move {
+                let directory = tempdir().unwrap();
+                let root = directory.path().join("root");
+                std::fs::create_dir(&root).unwrap();
+                let (outgoing, mut incoming) = mpsc::channel(4096);
+                let session = format!("writes{number}");
+                registry
+                    .open(session.clone(), &root, 80, 24, outgoing)
+                    .await
+                    .unwrap();
+                tokio::spawn(async move { while incoming.recv().await.is_some() {} });
+                let line = b"i=0; while [ $i -lt 200000 ]; do i=$((i+1)); echo > file$i; done\n";
+                registry.input(&session, line).await.unwrap();
+                while !root.join("file50").exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                registry.kill_root(&root).await;
+                std::fs::remove_dir_all(&root).map_err(|error| error.to_string())
+            });
+        }
+        let removed = terminals.join_all().await;
+        let failed: Vec<_> = removed
+            .iter()
+            .filter_map(|one| one.as_ref().err())
+            .collect();
+        assert!(failed.is_empty(), "{} of 24: {failed:?}", failed.len());
     }
 
     #[tokio::test]

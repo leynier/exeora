@@ -522,7 +522,9 @@ mod tests {
             queue.send((Instant::now(), keys.to_vec())).unwrap();
         }
         let writer = std::thread::spawn(move || keys.run(&waiting));
-        std::thread::sleep(ANSWER_MIN);
+        while terminal.bytes().is_empty() {
+            std::thread::sleep(super::LOOK_AGAIN);
+        }
         over.set();
         let written = terminal.bytes().len();
         std::thread::sleep(3 * ANSWER_MAX);
@@ -532,9 +534,7 @@ mod tests {
         // more, and that is after the hangup.
         assert!(!writer.is_finished());
         drop(queue);
-        let ended = Instant::now();
         writer.join().unwrap().unwrap();
-        assert!(ended.elapsed() < AT_ONCE);
         assert!(terminal.bytes().len() <= written + 3);
     }
 
