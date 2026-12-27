@@ -489,7 +489,10 @@ async fn only_a_session_in_doubt_is_asked_about() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     fixture.http.asked();
     fixture.call("echo").await.unwrap();
-    assert_eq!(fixture.http.asked(), ["tools/call"]);
+    let mut asked = fixture.http.asked();
+    // That the first call was given up can also be told this late.
+    asked.retain(|method| method != "notifications/cancelled");
+    assert_eq!(asked, ["tools/call"]);
     stop(serving).await;
 }
 
