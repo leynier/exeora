@@ -629,13 +629,15 @@ mod tests {
         let started = std::time::Instant::now();
         registry.kill_root(directory.path()).await;
         registry.wait_for_shells(other.path()).await;
-        assert!(started.elapsed() < super::SHELLS_END_TIMEOUT);
-        assert!(!file("saved").exists());
+        let (waited, saved) = (started.elapsed(), file("saved").exists());
         let waiting = registry.clone();
         let root = directory.path().to_owned();
         let removal = tokio::spawn(async move { waiting.wait_for_shells(&root).await });
         std::fs::write(file("go"), "").unwrap();
         removal.await.unwrap();
+        // Only now, since a panic waits for the shell to end.
+        assert!(waited < super::SHELLS_END_TIMEOUT);
+        assert!(!saved);
         assert!(file("saved").exists());
     }
 

@@ -3702,6 +3702,55 @@ done
         assert_eq!(output["result"]["ok"], false, "{output}");
     }
 
+    /// The loop that takes a call also carries every other terminal.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn taking_the_removal_of_a_workspace_waits_for_no_shell() {
+        let mut machine = SlowGit::new().await;
+        let id = machine.connected(&["old"]).await.remove(0);
+        let root = machine.workspaces().remove(0).git_root;
+        let (outgoing, mut incoming) = mpsc::channel(4096);
+        machine
+            .workspace
+            .terminal_open("saves".to_owned(), &root, 80, 24, outgoing)
+            .await
+            .unwrap();
+        tokio::spawn(async move { while incoming.recv().await.is_some() {} });
+        let file = |name: &str| machine.directory.path().join(name);
+        // It ends when it may.
+        let line = format!(
+            "trap 'while [ ! -e {} ]; do sleep 0.05; done' EXIT; echo > {}\n",
+            file("may-end").display(),
+            file("ready").display()
+        );
+        machine
+            .workspace
+            .terminal_input("saves", line.as_bytes())
+            .await
+            .unwrap();
+        while !file("ready").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let started = std::time::Instant::now();
+        // Forced, since the shell has its settings in there.
+        let force = json!({ "force": true });
+        machine
+            .tool_in("req_remove", "prj_1", Some(&id), "remove_workspace", force)
+            .await;
+        let taken = started.elapsed();
+        fs::write(file("may-end"), "").unwrap();
+        let (removed, _) = machine.answer().await;
+        // Only now, since a panic waits for the shell to end. Whoever waits for
+        // it before it may end waits for two seconds.
+        assert!(taken < Duration::from_secs(2), "{taken:?}");
+        assert_eq!(
+            removed["result"]["value"]["outcome"], "removed",
+            "{removed}"
+        );
+        assert!(machine.checkouts().is_empty());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_call_cancelled_while_it_waits_for_its_turn_never_starts() {
