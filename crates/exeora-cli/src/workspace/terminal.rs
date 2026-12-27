@@ -1,3 +1,4 @@
+use super::keys::{Keys, Printed, mode_of};
 use crate::{
     cgroup::{CommandLimits, Leaf, oom_notice},
     error::{ErrorCode, ExeoraError},
@@ -7,7 +8,7 @@ use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_s
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex, mpsc as std_mpsc},
     time::Duration,
@@ -102,6 +103,8 @@ impl TerminalRegistry {
         };
         let open_root = root.clone();
         let spawn_leaf = leaf.clone();
+        let printed = Printed::default();
+        let read_printed = printed.clone();
         let opened = tokio::task::spawn_blocking(move || {
             let pair = native_pty_system()
                 .openpty(PtySize {
@@ -132,17 +135,14 @@ impl TerminalRegistry {
             let reader = pair.master.try_clone_reader().map_err(|error| {
                 ExeoraError::tool(format!("Could not read from the PTY: {error}"))
             })?;
-            let mut writer = pair.master.take_writer().map_err(|error| {
+            let writer = pair.master.take_writer().map_err(|error| {
                 ExeoraError::tool(format!("Could not write to the PTY: {error}"))
             })?;
             let (input, keystrokes) = std_mpsc::channel::<Vec<u8>>();
+            let mut keys = Keys::new(writer, mode_of(pair.master.as_ref()), printed);
             std::thread::spawn(move || {
                 while let Ok(data) = keystrokes.recv() {
-                    if writer
-                        .write_all(&data)
-                        .and_then(|_| writer.flush())
-                        .is_err()
-                    {
+                    if keys.write(&data).is_err() {
                         break;
                     }
                 }
@@ -188,6 +188,7 @@ impl TerminalRegistry {
                 match reader.read(&mut buffer) {
                     Ok(0) | Err(_) => break,
                     Ok(count) => {
+                        read_printed.add();
                         let id = session_key.lock().map(|id| id.clone()).unwrap_or_default();
                         if read_outgoing
                             .blocking_send(json!({
@@ -541,5 +542,69 @@ mod tests {
         assert!(registry.input("first", b"pwd\n").await.is_err());
         assert!(registry.input("second", b"printf ok\n").await.is_ok());
         registry.kill_all().await;
+    }
+
+    /// Keys that were typed one after another can arrive together, and a shell
+    /// at its prompt must not lose the one that comes behind a Ctrl+C.
+    #[cfg(unix)]
+    async fn runs_what_is_typed_right_after_an_interrupt(shell: &str) {
+        const ROUNDS: usize = 10;
+        let directory = tempdir().unwrap();
+        let registry = TerminalRegistry::with_limits(None);
+        let (outgoing, mut incoming) = mpsc::channel(4096);
+        registry
+            .open("keys".to_owned(), directory.path(), 80, 24, outgoing)
+            .await
+            .unwrap();
+        let print = |round: usize| format!("printf 'EXEORA_%s_\\n' {round}\n");
+        // Without the files of whoever runs this.
+        for keys in [format!("exec {shell}\n"), print(0)] {
+            registry.input("keys", keys.as_bytes()).await.unwrap();
+        }
+        for round in 0..=ROUNDS {
+            // Until the command before has run, and then to the next prompt,
+            // which is there once nothing was printed for a while.
+            let ran = format!("EXEORA_{round}_");
+            let mut output = String::new();
+            loop {
+                let there = output.contains(&ran);
+                let quiet = std::time::Duration::from_millis(if there { 400 } else { 10_000 });
+                let Ok(message) = tokio::time::timeout(quiet, incoming.recv()).await else {
+                    // Before a panic, which would wait for the shell to end.
+                    if !there {
+                        registry.kill_all().await;
+                    }
+                    assert!(there, "round {round} was lost: {output:?}");
+                    break;
+                };
+                let message = message.expect("the shell is still there");
+                if message["type"] == "terminal.output" {
+                    let chunk = STANDARD.decode(message["data"].as_str().unwrap()).unwrap();
+                    output.push_str(&String::from_utf8_lossy(&chunk));
+                }
+            }
+            // Half of the time behind a command that has to be stopped.
+            let before: &[u8] = if round % 2 == 0 { b"" } else { b"sleep 30\n" };
+            for keys in [before, b"\x03", print(round + 1).as_bytes()] {
+                registry.input("keys", keys).await.unwrap();
+            }
+        }
+        registry.kill_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_runs_what_is_typed_right_after_an_interrupt() {
+        runs_what_is_typed_right_after_an_interrupt("bash --norc --noprofile -i").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn zsh_runs_what_is_typed_right_after_an_interrupt() {
+        // Not every machine has it; macOS does.
+        let known = std::process::Command::new("zsh").arg("--version").output();
+        if known.is_ok_and(|output| output.status.success()) {
+            runs_what_is_typed_right_after_an_interrupt("zsh -f -i").await;
+        }
     }
 }
