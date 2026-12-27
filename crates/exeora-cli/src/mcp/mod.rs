@@ -12,7 +12,7 @@ use crate::config::ProjectEntry;
 use anyhow::{Context, Result, anyhow, bail};
 use config::{ResolvedServer, effective_servers, validate_server};
 use futures_util::future::join_all;
-use names::{exposed_name, publishable_catalog};
+use names::{NameSpace, exposed_name, publishable_catalog};
 use rmcp::{ServiceError, model::CallToolRequestParams};
 use serde_json::{Map, Value};
 use sessions::{ClientKey, Sessions};
@@ -99,7 +99,17 @@ pub struct McpManager {
     discovery: Mutex<()>,
     sessions: Sessions,
     warnings: Vec<String>,
+    /// Answers for the servers, so a test decides when and what.
+    #[cfg(test)]
+    pub stand_in: Option<StandIn>,
 }
+
+#[cfg(test)]
+pub type StandIn = Box<
+    dyn Fn(&str, &str) -> futures_util::future::BoxFuture<'static, Result<Vec<McpToolDescriptor>>>
+        + Send
+        + Sync,
+>;
 
 /// The servers of one project, and what had to be left out of them.
 fn project_servers(user: &McpUserConfig, project: &ProjectEntry) -> (ProjectServers, Vec<String>) {
@@ -150,6 +160,8 @@ impl McpManager {
             discovery: Mutex::new(()),
             sessions: Sessions::default(),
             warnings,
+            #[cfg(test)]
+            stand_in: None,
         }
     }
 
@@ -257,46 +269,83 @@ impl McpManager {
                 .collect::<Vec<_>>()
         };
 
-        let outcomes = join_all(pending.into_iter().map(|(entry, name, server)| async move {
+        // Each answer counts from the moment it comes, so that what is known
+        // can be told while others are late.
+        let messages = join_all(pending.into_iter().map(|(entry, name, server)| async move {
             let result = self
                 .list_tools(&entry.project, name, server)
                 .await
                 .map_err(|error| error_text::shown(&error, name, server));
-            ((entry.project.id.clone(), name.clone()), entry, result)
+            self.learn(entry, name, result)
         }))
         .await;
+        messages.into_iter().flatten().collect()
+    }
 
+    /// Takes the answer of one server. Returns a message for a failure that
+    /// is new or changed.
+    fn learn(
+        &self,
+        entry: &Arc<ProjectServers>,
+        name: &str,
+        result: Result<Vec<McpToolDescriptor>>,
+    ) -> Option<String> {
         // What was asked of a project that left while its servers were
         // answering is dropped: there is nobody to publish it for.
         let served = self.projects();
-        let mut messages = Vec::new();
+        if !served.iter().any(|current| Arc::ptr_eq(current, entry)) {
+            return None;
+        }
+        let key = (entry.project.id.clone(), name.to_owned());
         let mut discovered = self.discovered();
-        for (key, entry, result) in outcomes {
-            if !served.iter().any(|current| Arc::ptr_eq(current, entry)) {
-                continue;
+        match result {
+            Ok(tools) => {
+                discovered.failures.remove(&key);
+                discovered.tools.insert(key, tools);
+                None
             }
-            match result {
-                Ok(tools) => {
-                    discovered.failures.remove(&key);
-                    discovered.tools.insert(key, tools);
-                }
-                Err(error) => {
-                    let message = format!(
-                        "MCP server `{}` for {} is unavailable: {error:#}",
-                        key.1, entry.project.slug
-                    );
-                    let changed = discovered
-                        .failures
-                        .get(&key)
-                        .is_none_or(|(previous, _)| previous != &message);
-                    if changed {
-                        messages.push(message.clone());
-                    }
-                    discovered.failures.insert(key, (message, Instant::now()));
-                }
+            Err(error) => {
+                let message = format!(
+                    "MCP server `{name}` for {} is unavailable: {error:#}",
+                    entry.project.slug
+                );
+                let changed = discovered
+                    .failures
+                    .get(&key)
+                    .is_none_or(|(previous, _)| previous != &message);
+                discovered
+                    .failures
+                    .insert(key, (message.clone(), Instant::now()));
+                changed.then_some(message)
             }
         }
-        messages
+    }
+
+    /// The tools of each project that can be offered while some of its servers
+    /// have not answered. Projects without any are left out.
+    ///
+    /// Two tools that want the same name both get another one, so a tool whose
+    /// name a missing server could still want is held back. Every other name
+    /// is the one the tool will have in the end.
+    pub fn known_catalogs(&self) -> Vec<(String, Vec<McpToolDescriptor>)> {
+        let discovered = self.discovered();
+        let known = |entry: &Arc<ProjectServers>| {
+            let id = &entry.project.id;
+            let missing = entry
+                .servers
+                .keys()
+                .filter(|name| {
+                    !discovered
+                        .tools
+                        .contains_key(&(id.clone(), (*name).clone()))
+                })
+                .map(|name| NameSpace::of(name))
+                .collect::<Vec<_>>();
+            let (mut tools, _) = discovered.catalog(entry);
+            tools.retain(|tool| !missing.iter().any(|names| names.holds(&tool.exposed_name)));
+            (!tools.is_empty()).then(|| (id.clone(), tools))
+        };
+        self.projects().iter().filter_map(known).collect()
     }
 
     /// Every project's publishable catalog, and a warning for each one that
@@ -424,6 +473,10 @@ impl McpManager {
         server_name: &str,
         server: &ResolvedServer,
     ) -> Result<Vec<McpToolDescriptor>> {
+        #[cfg(test)]
+        if let Some(stand_in) = &self.stand_in {
+            return stand_in(&project.id, server_name).await;
+        }
         let client = self
             .client_for(project, &project.root, server_name, server)
             .await?;

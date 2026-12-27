@@ -381,3 +381,145 @@ fn a_lookup_builds_the_catalog_of_its_own_project_only() {
     assert_eq!(built("prj_24"), 1);
     assert_eq!(built("prj_none"), 0);
 }
+
+/// Names made to clash: with another server's, with one that is only equal
+/// once shortened, and with the hashed name another clash ends in.
+fn clashing(numbers: &mut Numbers, server: &str) -> Vec<McpToolDescriptor> {
+    let hashed = |server: &str, name: &str| {
+        let mut two = ["x", server].map(|server| McpToolDescriptor {
+            exposed_name: "mcp__a_b__read".to_owned(),
+            server: server.to_owned(),
+            name: name.to_owned(),
+            title: None,
+            description: None,
+            input_schema: Value::Null,
+            annotations: None,
+        });
+        super::names::resolve_exposed_name_collisions(&mut two);
+        two[1].exposed_name["mcp__a_b__".len()..].to_owned()
+    };
+    let shortened = exposed_name("a_b", &"t".repeat(300))["mcp__a_b__".len()..].to_owned();
+    let mut pool = tool_names();
+    pool.extend([
+        hashed("a.b", "read"),
+        hashed("a/b", "read"),
+        hashed("a/b", "re.ad"),
+        shortened,
+    ]);
+    let mut tools = listed(numbers, "prj_a", server);
+    for tool in &mut tools {
+        numbers.pick(&pool).clone_into(&mut tool.name);
+        tool.exposed_name = exposed_name(server, &tool.name);
+    }
+    if numbers.one_in(4) {
+        // Enough to push others over the budget of a project.
+        let more = numbers.below(MAX_MCP_TOOLS_PER_PROJECT);
+        tools.extend((0..more).map(|index| McpToolDescriptor {
+            exposed_name: exposed_name(server, &format!("many{index}")),
+            server: server.to_owned(),
+            name: format!("many{index}"),
+            title: None,
+            description: None,
+            input_schema: Value::Null,
+            annotations: None,
+        }));
+    }
+    tools
+}
+
+/// Who a name means: the first tool that has it, which is the one the relay
+/// takes.
+fn meanings(tools: &[McpToolDescriptor]) -> HashMap<String, (String, String)> {
+    let mut meanings = HashMap::new();
+    for tool in tools {
+        meanings
+            .entry(tool.exposed_name.clone())
+            .or_insert_with(|| (tool.server.clone(), tool.name.clone()));
+    }
+    meanings
+}
+
+/// Whatever order the servers answer in, the catalog ends as the one that is
+/// made from all of them at once, and on the way there no name is offered
+/// that ends up meaning another tool, and no tool under a name it loses to a
+/// clash.
+#[tokio::test]
+async fn no_name_offered_on_the_way_means_another_tool_in_the_end() {
+    let (mut offered, mut held_back, mut left_out) = (0, 0, 0);
+    for round in 1..=400_u64 {
+        let numbers = &mut Numbers(round.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let root = tempdir().unwrap();
+        let mcp_servers = ["a.b", "a/b", "a_b", "a_b__c", "a", "fs", &"a".repeat(64)]
+            .into_iter()
+            .filter(|_| !numbers.one_in(4))
+            .map(|name| {
+                let server = McpServerConfig {
+                    command: Some("never-started".to_owned()),
+                    ..Default::default()
+                };
+                (name.to_owned(), server)
+            })
+            .collect::<BTreeMap<_, _>>();
+        let answers = mcp_servers
+            .keys()
+            .map(|name| {
+                let answer = (!numbers.one_in(6)).then(|| clashing(numbers, name));
+                (name.clone(), answer)
+            })
+            .collect::<HashMap<_, _>>();
+        let user = McpUserConfig {
+            mcp_servers,
+            trust_project_servers: false,
+        };
+        let mut finals = Vec::new();
+        for _ in 0..3 {
+            let manager = McpManager::new(&user, &[project("prj_a", root.path())]);
+            let entry = manager.projects()[0].clone();
+            let mut asked = entry.servers.keys().cloned().collect::<Vec<_>>();
+            let mut partial = Vec::new();
+            while !asked.is_empty() {
+                let known = manager.known_catalogs();
+                partial.push(
+                    known
+                        .into_iter()
+                        .map(|(_, tools)| tools)
+                        .next()
+                        .unwrap_or_default(),
+                );
+                let next = asked.swap_remove(numbers.below(asked.len()));
+                let answer = answers[&next].clone();
+                let _ = manager.learn(&entry, &next, answer.ok_or_else(|| anyhow!("unavailable")));
+            }
+            let (every, _) = every_catalog(&manager);
+            let last = manager.catalogs().0.remove(0).1;
+            assert!(every[0].1 == last, "round {round}");
+            let known = manager.discovered().tools.values().map(Vec::len).sum();
+            let meant = meanings(&last);
+            let names = last
+                .iter()
+                .map(|tool| ((&tool.server, &tool.name), &tool.exposed_name))
+                .collect::<HashMap<_, _>>();
+            for partial in partial {
+                held_back += usize::from(partial.len() < known);
+                for (name, tool) in meanings(&partial) {
+                    offered += 1;
+                    match meant.get(&name) {
+                        Some(end) => assert_eq!(end, &tool, "round {round}: {name}"),
+                        // Only the budgets take a tool back, never a clash.
+                        None => {
+                            left_out += 1;
+                            assert!(!names.contains_key(&(&tool.0, &tool.1)), "{name}");
+                            assert_eq!(last.len(), MAX_MCP_TOOLS_PER_PROJECT);
+                        }
+                    }
+                }
+            }
+            finals.push(last);
+        }
+        assert!(
+            finals.iter().all(|last| *last == finals[0]),
+            "round {round}"
+        );
+    }
+    assert!(offered > 0 && held_back > 0 && left_out > 0);
+}
