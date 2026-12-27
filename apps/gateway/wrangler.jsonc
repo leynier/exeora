@@ -22,7 +22,11 @@
       // step on alarms and tears it down the same way.
       { "name": "CLOUD_MACHINE", "class_name": "CloudMachine" },
       { "name": "WORKSPACE_PANEL_RELAY", "class_name": "WorkspacePanelRelay" }
-    ]
+    ],
+    // A relay takes new code once it is idle, and keeps its connections. One
+    // that stays busy is cut when this time is over, in seconds, and that ends
+    // every command and terminal of its machine. The default is five minutes.
+    "code_update_strategy": { "mode": "deferred", "max_delay": 86400 }
   },
   "migrations": [
     {
