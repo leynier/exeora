@@ -55,6 +55,8 @@ struct State {
     on: bool,
     /// The shell is over: nothing waits any more, whoever comes.
     over: bool,
+    /// The terminal was closed, so nobody sees what is still printed.
+    closed: bool,
     /// The viewer was silent for too long. Holds until it has caught up.
     silent: bool,
     sent: u64,
@@ -116,6 +118,7 @@ impl Flow {
             state: Mutex::new(State {
                 on,
                 over: false,
+                closed: false,
                 silent: false,
                 sent: 0,
                 shown: 0,
@@ -165,6 +168,17 @@ impl Flow {
     pub(crate) fn end(&self) {
         self.state().over = true;
         self.changed.notify_all();
+    }
+
+    /// The terminal is closed: what it still prints goes nowhere. It is read all
+    /// the same, since a shell that waits for its terminal could not end.
+    pub(crate) fn close(&self) {
+        self.state().closed = true;
+        self.end();
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.state().closed
     }
 
     /// The viewer has shown everything up to `position`. One that was never

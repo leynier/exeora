@@ -299,6 +299,9 @@ impl TerminalRegistry {
                 let most = OUTPUT_CHUNK_BYTES;
                 match reader.read(&mut buffer[..most]) {
                     Ok(0) | Err(_) => break,
+                    // Nobody at the other end any more: the CLI stops.
+                    Ok(_) if read_flow.is_closed() && read_outgoing.is_closed() => break,
+                    Ok(_) if read_flow.is_closed() => {}
                     Ok(count) => {
                         #[cfg(target_os = "linux")]
                         let count = match paced {
@@ -487,7 +490,7 @@ impl TerminalRegistry {
 /// Ends a session: the whole leaf first, which also reaches jobs the shell
 /// put in the background, then the shell itself.
 fn end(session: &TerminalSession) {
-    session.flow.end();
+    session.flow.close();
     if let Some(leaf) = &session.leaf {
         leaf.kill();
     }
@@ -909,6 +912,104 @@ mod tests {
             ended.await.expect("both threads end");
             assert_eq!(registry.len().await, 0);
         }
+    }
+
+    /// However it is closed: nothing of what it held or still prints goes out,
+    /// and the shell is over soon, also when it prints by itself.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_held_terminal_that_is_closed_sends_only_its_exit() {
+        for (way, typed) in [
+            ("close", "yes"),
+            ("all", "while :; do echo again; done"),
+            ("root", "yes"),
+        ] {
+            let directory = tempdir().unwrap();
+            let registry = TerminalRegistry::with_limits(None);
+            let _ended = Ended(registry.clone());
+            let mut incoming = held_by(&registry, directory.path(), typed).await;
+            match way {
+                "close" => registry.close("held").await,
+                "all" => registry.kill_all().await,
+                _ => registry.kill_root(directory.path()).await,
+            }
+            let rest = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let mut rest = Vec::new();
+                while let Some(message) = incoming.recv().await {
+                    rest.push(message["type"].as_str().unwrap().to_owned());
+                }
+                rest
+            });
+            let rest = rest.await.expect("the shell and both threads end");
+            assert_eq!(rest, ["terminal.exit"], "{way}");
+        }
+    }
+
+    /// A program in front may print a lot while it saves, more than a terminal
+    /// takes when nobody reads it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_program_can_print_and_save_after_its_held_terminal_is_closed() {
+        let directory = tempdir().unwrap();
+        let registry = TerminalRegistry::with_limits(None);
+        let _ended = Ended(registry.clone());
+        let front =
+            "trap 'yes | head -200000; echo > saved; exit' HUP\nwhile :; do echo again; done\n";
+        std::fs::write(directory.path().join("front"), front).unwrap();
+        let _incoming = held_by(&registry, directory.path(), "sh ./front").await;
+        registry.close("held").await;
+        let saved = directory.path().join("saved");
+        for _ in 0..500 {
+            if saved.exists() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("it could not save");
+    }
+
+    /// The CLI stops: nobody takes any output any more, and a command that wants
+    /// no hangup must not hold up the end.
+    #[cfg(unix)]
+    #[test]
+    fn a_held_terminal_does_not_hold_up_the_end_of_the_cli() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let directory = tempdir().unwrap();
+        runtime.block_on(async {
+            let registry = TerminalRegistry::with_limits(None);
+            let typed = "trap '' HUP; yes";
+            let _incoming = held_by(&registry, directory.path(), typed).await;
+            registry.kill_all().await;
+        });
+        let (ended, end) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(runtime);
+            let _ = ended.send(());
+        });
+        // Not joined, so that a fault fails here instead of waiting for ever.
+        end.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the threads of the terminal end");
+    }
+
+    /// A terminal whose viewer shows nothing, held behind what this prints.
+    #[cfg(unix)]
+    async fn held_by(
+        registry: &TerminalRegistry,
+        root: &std::path::Path,
+        typed: &str,
+    ) -> mpsc::Receiver<serde_json::Value> {
+        let (outgoing, mut incoming) = mpsc::channel(4096);
+        registry
+            .open("held".to_owned(), root, 80, 24, true, outgoing)
+            .await
+            .unwrap();
+        let typed = format!("{typed}\n");
+        registry.input("held", typed.as_bytes()).await.unwrap();
+        output_until_quiet(&mut incoming, FLOWING).await;
+        incoming
     }
 
     #[cfg(unix)]
