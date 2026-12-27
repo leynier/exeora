@@ -223,11 +223,23 @@ impl<W: Write, M: Fn() -> Mode> Keys<W, M> {
     }
 }
 
-/// Whether this is one key: a character, or what a key like an arrow sends. A
-/// page sends each key by itself, and a pasted text as a whole.
+/// Whether this is one key: a character, also with Alt, or a key like an arrow.
+/// A page sends each key by itself, and a pasted text as a whole. What the
+/// terminal answers by itself is no key, since a program may wait for it.
 fn is_one_key(keys: &[u8]) -> bool {
-    let arrow = keys.len() <= 8 && keys.starts_with(b"\x1b");
-    arrow || std::str::from_utf8(keys).is_ok_and(|text| text.chars().count() <= 1)
+    match keys {
+        [0x1b, b'O', key] => b"ABCDEFHPQRS".contains(key),
+        // `R` is Shift and F3, but also where the cursor is. A number of three
+        // digits marks an end of a pasted text.
+        [0x1b, b'[', numbers @ .., key] => {
+            let mut numbers = numbers.split(|byte| *byte == b';');
+            b"ABCDEFHPQSZ~".contains(key)
+                && numbers.all(|one| one.len() <= 2 && one.iter().all(u8::is_ascii_digit))
+        }
+        [0x1b, character @ ..] | character => {
+            std::str::from_utf8(character).is_ok_and(|text| text.chars().count() <= 1)
+        }
+    }
 }
 
 /// Asks the terminal behind `master` for its mode, every time anew.
