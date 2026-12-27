@@ -125,6 +125,8 @@ impl TerminalRegistry {
             command.cwd(&open_root);
             command.env("TERM", "xterm-256color");
             command.env("COLORTERM", "truecolor");
+            #[cfg(all(test, unix))]
+            tests::live_in(&mut command, &open_root);
             let child = pair.slave.spawn_command(command).map_err(|error| {
                 ExeoraError::tool(format!("Could not start the shell: {error}"))
             })?;
@@ -390,6 +392,19 @@ mod tests {
     use tempfile::tempdir;
     use tokio::sync::mpsc;
 
+    /// Gives the shell of a test its temporary project as its home. In the real
+    /// one it would write every line that a test types to the history of whoever
+    /// runs the tests, and push out their own.
+    #[cfg(unix)]
+    pub(super) fn live_in(command: &mut portable_pty::CommandBuilder, root: &std::path::Path) {
+        for name in ["HISTFILE", "ZDOTDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+            command.env_remove(name);
+        }
+        command.env("HOME", root);
+        // Without any settings zsh asks which ones to make.
+        std::fs::write(root.join(".zshrc"), "").expect("the settings of the shell");
+    }
+
     /// Prints `PRINTED` and leaves, in the shell a terminal opens. What is
     /// typed is echoed as well, so the two are not the same text.
     #[cfg(not(windows))]
@@ -452,6 +467,32 @@ mod tests {
             .unwrap();
         let output = output_until_exit(&registry, "session_test", &mut incoming).await;
         assert!(output.contains(PRINTED), "{output:?}");
+        registry.kill_all().await;
+    }
+
+    /// Whoever runs the tests keeps their own shell history.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_test_shell_lives_in_its_temporary_project() {
+        let directory = tempdir().unwrap();
+        let registry = TerminalRegistry::with_limits(None);
+        let (outgoing, mut incoming) = mpsc::channel(256);
+        registry
+            .open("home".to_owned(), directory.path(), 200, 24, outgoing)
+            .await
+            .unwrap();
+        let ask = b"printf 'EXEORA_%s_' \"$HOME\" \"${HISTFILE:-none}\"; exit\n";
+        registry.input("home", ask).await.unwrap();
+        let output = output_until_exit(&registry, "home", &mut incoming).await;
+        let home = std::fs::canonicalize(directory.path()).unwrap();
+        let home = home.to_str().unwrap();
+        assert!(output.contains(&format!("EXEORA_{home}_")), "{output:?}");
+        // Named by the shell itself or by the settings of the machine.
+        let own = format!("EXEORA_{home}/.");
+        assert!(
+            output.contains("EXEORA_none_") || output.contains(&own),
+            "{output:?}"
+        );
         registry.kill_all().await;
     }
 
