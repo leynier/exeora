@@ -243,6 +243,7 @@ impl Sink for FileSink<'_> {
             }
             true
         });
+        let mut text = LineText::new(line, &ranges);
         for (start, end) in ranges {
             if self.remaining == 0 {
                 self.overflow = true;
@@ -252,7 +253,10 @@ impl Sink for FileSink<'_> {
                 self.truncated = true;
                 return Ok(false);
             }
-            let (column, length, preview, offset) = preview(line, start, end);
+            let (column, length, preview, offset) = match &mut text {
+                Some(text) => text.preview(start, end),
+                None => preview(line, start, end),
+            };
             self.bytes += preview.len() + 80;
             self.matches.push(json!({
                 "line": number,
@@ -281,6 +285,8 @@ fn line_body(line: &[u8]) -> &[u8] {
 /// the whole line when it is short, else up to 200 characters that start a
 /// little before the match. Leading whitespace is left out of the window.
 fn preview(line: &[u8], start: usize, end: usize) -> (usize, usize, String, usize) {
+    #[cfg(test)]
+    tests::LINES_COPIED.with(|copied| copied.set(copied.get() + 1));
     let before = String::from_utf8_lossy(&line[..start]).chars().count();
     let length = String::from_utf8_lossy(&line[start..end]).chars().count();
     let chars = String::from_utf8_lossy(line).chars().collect::<Vec<_>>();
@@ -303,6 +309,58 @@ fn preview(line: &[u8], start: usize, end: usize) -> (usize, usize, String, usiz
         .iter()
         .collect::<String>();
     (before + 1, length, text, before - window_start)
+}
+
+/// A line whose characters are counted once, however many matches it has: in
+/// a minified file the line is the whole file.
+struct LineText<'a> {
+    text: &'a str,
+    total: usize,
+    leading: usize,
+    /// Where the last match started: its byte, and the characters before it.
+    last: (usize, usize),
+}
+
+impl<'a> LineText<'a> {
+    /// `None` when the line is not UTF-8 or a match ends inside a character,
+    /// which is left to [`preview`].
+    fn new(line: &'a [u8], matches: &[(usize, usize)]) -> Option<Self> {
+        let text = std::str::from_utf8(line).ok()?;
+        let whole = |&(start, end): &(usize, usize)| {
+            text.is_char_boundary(start) && text.is_char_boundary(end)
+        };
+        matches.iter().all(whole).then(|| Self {
+            text,
+            total: text.chars().count(),
+            leading: text.chars().take_while(|c| c.is_whitespace()).count(),
+            last: (0, 0),
+        })
+    }
+
+    /// The same as [`preview`]. Matches have to be asked about in order.
+    fn preview(&mut self, start: usize, end: usize) -> (usize, usize, String, usize) {
+        let (last_start, last_before) = self.last;
+        let before = last_before + self.text[last_start..start].chars().count();
+        self.last = (start, before);
+        let length = self.text[start..end].chars().count();
+        let leading = self.leading.min(before);
+        let window_start = if self.total - leading <= PREVIEW_CHARS {
+            leading
+        } else {
+            let latest = self.total - PREVIEW_CHARS;
+            before.saturating_sub(PREVIEW_BEFORE).clamp(leading, latest)
+        };
+        let offset = before - window_start;
+        let window = match offset.checked_sub(1) {
+            None => start,
+            Some(back) => {
+                let mut earlier = self.text[..start].char_indices().rev();
+                earlier.nth(back).map_or(0, |(at, _)| at)
+            }
+        };
+        let text = self.text[window..].chars().take(PREVIEW_CHARS).collect();
+        (before + 1, length, text, offset)
+    }
 }
 
 #[derive(Deserialize)]
@@ -462,7 +520,140 @@ fn with_case_of(matched: &[u8], replacement: Vec<u8>) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Query, preview, replace_in, with_case_of};
+    use super::{LineText, Query, preview, replace_in, search, with_case_of};
+    use grep_matcher::Matcher;
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+
+    thread_local! {
+        /// How often this thread copied a whole line for one match.
+        pub static LINES_COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Numbers that look random and are the same on every run.
+    struct Dice(u64);
+
+    impl Dice {
+        fn roll(&mut self, sides: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % sides as u64) as usize
+        }
+
+        fn line(&mut self, with_other_bytes: bool) -> Vec<u8> {
+            const PIECES: [&str; 14] = [
+                "a",
+                "ab",
+                "return",
+                " ",
+                "\t",
+                "\u{a0}",
+                "é",
+                "e\u{301}",
+                "日本",
+                "😀",
+                "İ",
+                ";",
+                "\r",
+                "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            ];
+            let mut line = Vec::new();
+            for _ in 0..[self.roll(8), self.roll(40), 200 + self.roll(200)][self.roll(3)] {
+                if with_other_bytes && self.roll(20) == 0 {
+                    line.extend([b"\xff".as_slice(), b"\xc3", b"\xe6\x97"][self.roll(3)]);
+                }
+                line.extend(PIECES[self.roll(PIECES.len())].as_bytes());
+            }
+            line
+        }
+    }
+
+    #[test]
+    fn previews_of_a_line_counted_once_are_those_of_a_line_copied_each_time() {
+        let queries = [
+            "a",
+            "ab",
+            "return",
+            "é",
+            "日",
+            "😀",
+            ";",
+            r"\s",
+            r"\s+",
+            ".",
+            ".+",
+            r"\w+",
+            r"\p{L}+",
+            "^.",
+            ".$",
+            "x{40}.{0,300}",
+            r"(?-u:[\x80-\xff])",
+            r"(?-u:\xff)",
+            // The first half of a character, in a line that is UTF-8.
+            r"(?-u:\xc3)",
+        ];
+        let matchers = queries.map(|query| {
+            let query = Query {
+                query: query.to_owned(),
+                regex: true,
+                case_sensitive: true,
+                whole_word: false,
+            };
+            query.matcher().unwrap()
+        });
+        let mut dice = Dice(0x10);
+        let (mut counted, mut copied) = (0, 0);
+        for round in 0..120 {
+            let line = dice.line(round % 4 == 0);
+            for (query, matcher) in queries.iter().zip(&matchers) {
+                let mut ranges = Vec::new();
+                matcher
+                    .find_iter(&line, |found| {
+                        if found.end() > found.start() {
+                            ranges.push((found.start(), found.end()));
+                        }
+                        true
+                    })
+                    .unwrap();
+                let Some(mut text) = LineText::new(&line, &ranges) else {
+                    copied += 1;
+                    continue;
+                };
+                for (start, end) in ranges {
+                    counted += 1;
+                    assert_eq!(
+                        text.preview(start, end),
+                        preview(&line, start, end),
+                        "{query} at {start}..{end} of {line:?}"
+                    );
+                }
+            }
+        }
+        assert!(counted > 30_000 && copied > 100, "{counted} and {copied}");
+    }
+
+    #[test]
+    fn a_line_is_not_copied_for_each_of_its_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = "  let é = 1; return é;".repeat(100);
+        std::fs::write(dir.path().join("a.min.js"), &line).unwrap();
+        // Not UTF-8, which is still answered, the old way.
+        std::fs::write(dir.path().join("b.txt"), b"return \xff return").unwrap();
+        let args = serde_json::from_value(json!({ "query": "return" })).unwrap();
+        LINES_COPIED.set(0);
+        let found = search(dir.path(), args, &CancellationToken::new()).unwrap();
+        assert_eq!(LINES_COPIED.get(), 2);
+        let matches = |file: usize| found["files"][file]["matches"].as_array().unwrap();
+        assert_eq!((matches(0).len(), matches(1).len()), (50, 2));
+        for (index, found) in matches(0).iter().enumerate() {
+            let column = 14 + index * 22;
+            assert_eq!(found["column"], column);
+            let text = found["preview"].as_str().unwrap().chars();
+            let offset = found["previewOffset"].as_u64().unwrap() as usize;
+            assert_eq!(text.skip(offset).take(6).collect::<String>(), "return");
+        }
+    }
 
     #[test]
     fn previews_a_window_around_a_match_on_a_long_line() {
