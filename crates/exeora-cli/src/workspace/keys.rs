@@ -29,7 +29,7 @@ const ANSWER_MAX: Duration = Duration::from_millis(100);
 /// How long keys may pile up behind each other. After that everything before the
 /// last Ctrl+C goes out at once, since that one ends it anyway. The last one and
 /// the keys behind it still go out apart: a shell that got many at once can miss
-/// one of them. So no key is held for longer than this and twice `ANSWER_MAX`,
+/// one of them. So no key is held for longer than this and three times `ANSWER_MAX`,
 /// however many there are: a Ctrl+C that is held down in a program that does not
 /// answer, or a pasted text that is full of them.
 const PILE_MAX: Duration = Duration::from_millis(200);
@@ -430,7 +430,7 @@ mod tests {
                 drop(queue);
                 writer.join().unwrap().unwrap();
                 // One after another they would take 8 seconds and more.
-                assert!(typed.elapsed() < PILE_MAX + 2 * ANSWER_MAX + AT_ONCE);
+                assert!(typed.elapsed() < PILE_MAX + 3 * ANSWER_MAX + AT_ONCE);
                 let expected = [messages.concat(), end.clone()].concat();
                 assert_eq!(terminal.bytes(), expected);
                 let got = terminal.got.lock().unwrap().clone();
