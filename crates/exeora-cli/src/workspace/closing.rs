@@ -269,7 +269,6 @@ mod tests {
     use crate::workspace::keys::{Keys, Printed, Typed, mode_of};
     use portable_pty::{Child, ChildKiller, CommandBuilder, PtySize, native_pty_system};
     use std::{
-        cell::Cell,
         io::Read,
         path::Path,
         sync::{
@@ -371,25 +370,22 @@ mod tests {
 
     #[test]
     fn the_hangup_waits_for_the_shell_but_not_for_ever() {
-        let look = Duration::from_millis(1);
-        // Who has the terminal at each look, and how long that takes at least.
-        type Looks = fn(u32) -> Option<libc::pid_t>;
+        let ms = Duration::from_millis;
+        // Who has the terminal after how many milliseconds, and how long the
+        // wait takes at least. A system can sleep longer than it was asked to.
+        type Looks = fn(u128) -> Option<libc::pid_t>;
         let cases: [(Looks, Duration); 4] = [
             (|_| Some(1), QUIET),
-            (|look| (look > 30).then_some(2), 30 * look + QUIET),
+            (|after| (after >= 30).then_some(2), ms(30) + QUIET),
             (
-                |look| Some(if look > 10 { 2 } else { 1 }),
-                10 * look + QUIET,
+                |after| Some(if after >= 10 { 2 } else { 1 }),
+                ms(10) + QUIET,
             ),
-            (|look| (look > 5000).then_some(2), AT_MOST),
+            (|after| (after >= 5000).then_some(2), AT_MOST),
         ];
         for (number, (foreground, at_least)) in cases.into_iter().enumerate() {
-            let looks = Cell::new(0);
             let started = Instant::now();
-            wait_until_handed_over(|| {
-                looks.set(looks.get() + 1);
-                foreground(looks.get())
-            });
+            wait_until_handed_over(|| foreground(started.elapsed().as_millis()));
             let took = started.elapsed();
             assert!(took >= at_least, "{number} {took:?}");
             assert!(took < Duration::from_secs(3), "{number} {took:?}");
@@ -413,7 +409,7 @@ mod tests {
     async fn a_command_that_prints_ends_when_nobody_reads_it_any_more() {
         let directory = tempdir().unwrap();
         let shell = Terminal::open(directory.path());
-        shell.type_line("trap '' HUP; echo > ready; seq 1 1000000000; echo > over");
+        shell.type_line("trap '' HUP; echo > ready; yes; echo > over");
         wait_for(&directory.path().join("ready")).await;
         shell.reads.store(false, Ordering::Relaxed);
         shell.close();
