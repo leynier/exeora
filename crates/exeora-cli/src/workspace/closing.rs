@@ -421,7 +421,7 @@ mod tests {
     async fn a_command_that_prints_ends_when_nobody_reads_it_any_more() {
         let directory = tempdir().unwrap();
         let shell = Terminal::open(directory.path());
-        shell.type_line("trap '' HUP; echo > ready; seq 1 1000000000; echo > over");
+        shell.type_line("trap '' HUP; echo > ready; yes; echo > over");
         wait_for(&directory.path().join("ready")).await;
         shell.reads.store(false, Ordering::Relaxed);
         shell.close();
