@@ -1154,4 +1154,85 @@ mod tests {
             runs_what_is_typed_right_after_an_interrupt("zsh -f -i").await;
         }
     }
+
+    /// The same while the output is held for a viewer that is behind, and the
+    /// shell's answers are not read: first with a command that never stops
+    /// printing, then at the prompt behind its output. What ran is in a file,
+    /// since a Ctrl+C throws away what was printed and not read.
+    #[cfg(unix)]
+    async fn a_held_terminal_loses_no_key(shell: &str) {
+        let directory = tempdir().unwrap();
+        let ran = directory.path().join("ran");
+        let registry = TerminalRegistry::with_limits(None);
+        let _ended = Ended(registry.clone());
+        let (outgoing, mut incoming) = mpsc::channel(4096);
+        registry
+            .open("held".to_owned(), directory.path(), 80, 24, true, outgoing)
+            .await
+            .unwrap();
+        let note = |round: usize| format!("echo {round} >> ran\n");
+        let until_noted = async |rounds: usize| {
+            let expected: String = (0..=rounds).map(|round| format!("{round}\n")).collect();
+            for _ in 0..1_000 {
+                let noted = std::fs::read_to_string(&ran).unwrap_or_default();
+                if noted == expected {
+                    return;
+                }
+                assert!(expected.starts_with(&noted), "{noted:?}");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("round {rounds} was lost");
+        };
+        for keys in [format!("exec {shell}\n"), note(0)] {
+            registry.input("held", keys.as_bytes()).await.unwrap();
+        }
+        until_noted(0).await;
+        registry.input("held", b"seq 1 100000000\n").await.unwrap();
+        let (_, last) = output_until_quiet(&mut incoming, FLOWING).await;
+        for round in 1..=5 {
+            registry
+                .input("held", format!("\x03{}", note(round)).as_bytes())
+                .await
+                .unwrap();
+            until_noted(round).await;
+            // Back at the prompt.
+            tokio::time::sleep(QUIET).await;
+        }
+        // A Ctrl+C that is held down arrives faster than a held terminal can
+        // answer, and what is typed behind it must not wait for all of them.
+        for _ in 0..60 {
+            registry.input("held", b"\x03").await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let typed = std::time::Instant::now();
+        registry.input("held", note(6).as_bytes()).await.unwrap();
+        until_noted(6).await;
+        // One after another they would take about five seconds.
+        let waited = typed.elapsed();
+        assert!(waited < std::time::Duration::from_secs(2), "{waited:?}");
+        // Nothing went out: the terminal was held all the time.
+        assert!(incoming.try_recv().is_err());
+        registry.shown("held", Some(last)).await;
+        registry
+            .input("held", format!("\x03{}", note(7)).as_bytes())
+            .await
+            .unwrap();
+        until_noted(7).await;
+        registry.kill_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_loses_no_key_while_its_output_is_held() {
+        a_held_terminal_loses_no_key("bash --norc --noprofile -i").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn zsh_loses_no_key_while_its_output_is_held() {
+        let known = std::process::Command::new("zsh").arg("--version").output();
+        if known.is_ok_and(|output| output.status.success()) {
+            a_held_terminal_loses_no_key("zsh -f -i").await;
+        }
+    }
 }

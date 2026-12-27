@@ -438,6 +438,18 @@ mod tests {
     }
 
     #[test]
+    fn every_read_of_the_terminal_counts() {
+        let printed = Printed::default();
+        let mut terminal = printed.counting(&b"four"[..]);
+        let mut buffer = [0; 2];
+        for reads in 1..=3 {
+            // Several of them can go into one frame.
+            std::io::Read::read(&mut terminal, &mut buffer).unwrap();
+            assert_eq!(printed.count(), reads);
+        }
+    }
+
+    #[test]
     fn an_interrupt_and_the_keys_around_it_arrive_apart() {
         let printed = Printed::default();
         let terminal = Terminal {
