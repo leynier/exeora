@@ -584,7 +584,8 @@ mod tests {
                     .await
                     .unwrap();
                 tokio::spawn(async move { while incoming.recv().await.is_some() {} });
-                let line = b"i=0; while [ $i -lt 200000 ]; do i=$((i+1)); echo > file$i; done\n";
+                // Always the same few names, or a slow machine gets a million files.
+                let line = b"while :; do i=$(((i+1)%200)); echo > file$i; done\n";
                 registry.input(&session, line).await.unwrap();
                 while !root.join("file50").exists() {
                     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
