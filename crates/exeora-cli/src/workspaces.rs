@@ -6,6 +6,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 use std::{
     env, fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -140,13 +141,22 @@ pub fn create(
     validate_slug(&slug)?;
     ensure_unique(config, project, &slug, None)?;
 
+    let reserved = input.path.is_none();
     let destination = match input.path {
-        Some(path) => path,
-        None => free_folder(&config.workspace_root()?.join(&project.slug), &slug),
+        Some(path) => absolute(path)?,
+        None => reserve_folder(
+            &absolute(config.workspace_root()?.join(&project.slug))?,
+            &slug,
+        )?,
     };
-    let destination = absolute(destination)?;
-    validate_destination(config, &destination)?;
-    if destination.exists() {
+    // Only an empty one goes this way.
+    let give_back = || {
+        if reserved {
+            let _ = fs::remove_dir(&destination);
+        }
+    };
+    validate_destination(config, &destination).inspect_err(|_| give_back())?;
+    if !reserved && destination.exists() {
         bail!("{} already exists.", destination.display());
     }
     if let Some(parent) = destination.parent() {
@@ -168,7 +178,7 @@ pub fn create(
         .filter(|path| path.is_dir())
         .or_else(|| current_repository_for(project))
         .unwrap_or_else(|| project.root.clone());
-    git_checked(&source, &args)?;
+    git_checked(&source, &args).inspect_err(|_| give_back())?;
 
     match entry_for_path(
         config,
@@ -194,16 +204,25 @@ pub fn create(
     }
 }
 
-/// The folder for a new workspace: named after it, or with a number behind when
-/// something is there already, such as what a removal had to leave.
-fn free_folder(parent: &Path, slug: &str) -> PathBuf {
+/// Makes the folder for a new workspace: named after it, or with a number behind
+/// when something is there already, such as what a removal had to leave. It is
+/// made at once, so that nobody else takes the same one; git fills an empty one.
+fn reserve_folder(parent: &Path, slug: &str) -> Result<PathBuf> {
+    fs::create_dir_all(parent)?;
     let mut folder = parent.join(slug);
     let mut number = 2;
-    while fs::symlink_metadata(&folder).is_ok() {
-        folder = parent.join(format!("{slug}-{number}"));
-        number += 1;
+    loop {
+        match fs::create_dir(&folder) {
+            Ok(()) => return Ok(folder),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                folder = parent.join(format!("{slug}-{number}"));
+                number += 1;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("Could not make {}", folder.display()));
+            }
+        }
     }
-    folder
 }
 
 fn current_repository_for(project: &ProjectEntry) -> Option<PathBuf> {
@@ -429,10 +448,10 @@ pub async fn remove_checkout(
     leaving: impl Future<Output = ()>,
 ) -> Result<RemovedCheckout> {
     let (from, checked) = (project.clone(), entry.clone());
-    let (mut forgotten, dirty) = apart(move || {
+    let (record, dirty) = apart(move || {
+        let record = git_record(&from, &checked);
         // Nothing will be deleted then, so nothing can be lost.
-        let forgotten = forgotten_by_git(&from, &checked);
-        Ok((forgotten, !forgotten && is_dirty(&checked)?))
+        Ok((record, !record.is_gone() && is_dirty(&checked)?))
     })
     .await?;
     if dirty && !force {
@@ -441,7 +460,7 @@ pub async fn remove_checkout(
             entry.slug
         );
     }
-    let branch = if delete_branch_after {
+    let mut branch = if delete_branch_after {
         Some(
             entry
                 .branch
@@ -455,10 +474,14 @@ pub async fn remove_checkout(
     config.upsert_workspace(entry.clone());
     config.save()?;
     leaving.await;
+    let mut forgotten = record.is_gone();
     if !forgotten {
         let (from, removing) = (project.clone(), entry.clone());
         let removal = apart(move || match remove_git_worktree(&from, &removing, force) {
-            Err(_) if forgotten_by_git(&from, &removing) => Ok(true),
+            // It was there a moment ago, so it is this repository that forgot.
+            Err(_) if record == GitRecord::Kept && git_record(&from, &removing).is_gone() => {
+                Ok(true)
+            }
             result => result.map(|()| false),
         });
         match removal.await {
@@ -471,12 +494,20 @@ pub async fn remove_checkout(
             }
         }
     }
-    let note = forgotten.then(|| {
+    let mut note = forgotten.then(|| {
         format!(
             "The folder {} is still there. Git no longer knows it as a workspace, so nothing that is left in it was deleted.",
             entry.git_root.display()
         )
     });
+    // The branch of that name could be one of another repository.
+    if record == GitRecord::Untold
+        && let (Some(note), Some(branch)) = (&mut note, branch.take())
+    {
+        note.push_str(&format!(
+            " The branch {branch} was kept, since the folder does not say which repository it belonged to."
+        ));
+    }
     entry.sync_state = WorkspaceSyncState::PendingDelete;
     config.upsert_workspace(entry.clone());
     config.save()?;
@@ -672,27 +703,80 @@ pub fn is_dirty(entry: &WorkspaceEntry) -> Result<bool> {
     Ok(!git_output(&entry.git_root, &["status", "--porcelain"])?.is_empty())
 }
 
-/// Whether a folder that Exeora made is there, and git itself says that it has
-/// no such worktree. No answer from git is not that answer.
-fn forgotten_by_git(project: &ProjectEntry, entry: &WorkspaceEntry) -> bool {
-    entry.managed && entry.git_root.is_dir() && unknown_to_git(project, entry).unwrap_or(false)
+/// Any of these makes git answer for another repository than the one that is
+/// there.
+const GIT_VARIABLES: [&str; 3] = ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"];
+
+/// What git still has of a workspace that Exeora made and whose folder is there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GitRecord {
+    /// The repository of the project lists it.
+    Kept,
+    /// The folder names that repository, which has no record of it any more.
+    Dropped,
+    /// The same, except that nothing in the folder says whose it was: git had
+    /// already deleted that.
+    Untold,
+    /// Anything else, an error and another repository included.
+    Unsure,
 }
 
-fn unknown_to_git(project: &ProjectEntry, entry: &WorkspaceEntry) -> Result<bool> {
+impl GitRecord {
+    fn is_gone(self) -> bool {
+        matches!(self, Self::Dropped | Self::Untold)
+    }
+}
+
+fn git_record(project: &ProjectEntry, entry: &WorkspaceEntry) -> GitRecord {
+    let redirected = GIT_VARIABLES.iter().any(|name| env::var_os(name).is_some());
+    // The list ends a path with a line break in it early.
+    let plain = !entry.git_root.to_string_lossy().contains('\n');
+    if redirected || !plain || !entry.managed || !entry.git_root.is_dir() {
+        return GitRecord::Unsure;
+    }
+    ask_git(project, entry).unwrap_or(GitRecord::Unsure)
+}
+
+fn ask_git(project: &ProjectEntry, entry: &WorkspaceEntry) -> Result<GitRecord> {
     let folder = fs::canonicalize(&entry.git_root)?;
     let listed = git_output(&project.root, &["worktree", "list", "--porcelain"])?;
-    let known = parse_worktree_porcelain(&listed).into_iter().any(|item| {
+    if parse_worktree_porcelain(&listed).into_iter().any(|item| {
         item.path == entry.git_root || fs::canonicalize(&item.path).is_ok_and(|path| path == folder)
-    });
-    // The list ends such a path early.
-    if known || entry.git_root.to_string_lossy().contains('\n') {
-        return Ok(false);
+    }) {
+        return Ok(GitRecord::Kept);
     }
     // A repository that is gone can lie inside another one, which would answer
     // in its place. The workspace has the project where its repository has it.
     let top = git_path(&project.root, &["rev-parse", "--show-toplevel"])?;
     let place = entry.root.strip_prefix(&entry.git_root)?;
-    Ok(fs::canonicalize(top)?.join(place) == fs::canonicalize(&project.root)?)
+    if fs::canonicalize(top)?.join(place) != fs::canonicalize(&project.root)? {
+        return Ok(GitRecord::Unsure);
+    }
+    let link = match fs::read_to_string(folder.join(".git")) {
+        Ok(link) => link,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(GitRecord::Untold),
+        Err(error) => return Err(error.into()),
+    };
+    // `<repository>/worktrees/<name>`, which git deletes to forget it.
+    let record = folder.join(
+        link.trim_end()
+            .strip_prefix("gitdir: ")
+            .context("Not the link of a worktree")?,
+    );
+    let gone = fs::symlink_metadata(&record)
+        .is_err_and(|error| matches!(error.kind(), ErrorKind::NotFound));
+    let owner = record
+        .ancestors()
+        .nth(2)
+        .context("Not the record of a worktree")?;
+    let repository = git_path(&project.root, &["rev-parse", "--git-common-dir"])?;
+    Ok(
+        if gone && fs::canonicalize(owner)? == fs::canonicalize(repository)? {
+            GitRecord::Dropped
+        } else {
+            GitRecord::Unsure
+        },
+    )
 }
 
 pub fn remove_git_worktree(
@@ -819,7 +903,7 @@ fn git_checked(cwd: &Path, args: &[String]) -> Result<()> {
 mod tests {
     use super::{
         CreateWorkspace, adopt_registration, attach, create, discover, is_dirty, path_for_branch,
-        persist, record, remove, remove_git_worktree, slugify,
+        persist, record, remove, remove_git_worktree, reserve_folder, slugify,
     };
     use crate::{
         config::{ConfigStore, ProjectEntry, WorkspaceEntry, WorkspaceSyncState},
@@ -1198,16 +1282,137 @@ mod tests {
         assert!(next.root.join("tracked.txt").is_file());
         assert_eq!(fs::read_to_string(&saved).expect("kept"), "mine\n");
 
-        // Its branch goes only when that was asked for, and is refused as ever.
+        // Nothing there says whose branch it is, so it stays when asked for too.
         forget(&project, &next);
-        git(&project.root, &["checkout", "--quiet", "fix/login"]);
-        let refused = remove(&mut config, &api, &project, next.clone(), false, true)
+        let outcome = remove(&mut config, &api, &project, next.clone(), false, true)
             .await
-            .err()
-            .expect("git keeps a branch that is checked out")
-            .to_string();
-        assert!(refused.starts_with("git branch -d"), "{refused}");
-        assert!(refused.contains(&next.git_root.display().to_string()));
+            .expect("removed");
+        assert!(!outcome.branch_deleted);
+        let note = outcome.note.expect("a note");
+        assert!(note.contains("The branch fix/login was kept"), "{note}");
+        git(
+            &project.root,
+            &["rev-parse", "--verify", "--quiet", "fix/login"],
+        );
+    }
+
+    #[tokio::test]
+    async fn the_folder_says_whose_it_was_and_its_branch_goes_as_ever() {
+        for refused in [false, true] {
+            let temp = tempdir().expect("temp directory");
+            let (mut config, project, entry, gateway) = removable(temp.path()).await;
+            let api = gateway.api().await;
+            let link = fs::read(entry.git_root.join(".git")).expect("link");
+            forget(&project, &entry);
+            fs::write(entry.git_root.join(".git"), link).expect("link");
+            if refused {
+                git(&project.root, &["checkout", "--quiet", "fix/login"]);
+            }
+
+            let outcome = remove(&mut config, &api, &project, entry.clone(), false, true).await;
+
+            assert!(entry.git_root.join("saved.txt").exists());
+            assert!(config.data().workspaces.is_empty());
+            let folder = entry.git_root.display().to_string();
+            if refused {
+                let error = outcome.err().expect("checked out").to_string();
+                assert!(error.starts_with("git branch -d"), "{error}");
+                assert!(error.contains(&folder), "{error}");
+            } else {
+                let outcome = outcome.expect("removed");
+                assert!(outcome.branch_deleted);
+                assert!(outcome.note.expect("a note").contains(&folder));
+            }
+        }
+    }
+
+    /// Runs itself again, with a git that is sent to another repository. That
+    /// one has a merged branch of the same name.
+    #[tokio::test]
+    async fn a_git_that_is_sent_elsewhere_removes_nothing() {
+        const FOLDER: &str = "EXEORA_TEST_SENT_ELSEWHERE";
+        if let Some(folder) = std::env::var_os(FOLDER) {
+            let mut config =
+                ConfigStore::load_from(Path::new(&folder).join("config.json")).expect("config");
+            let project = config.data().projects[0].clone();
+            let entry = config.data().workspaces[0].clone();
+            let gateway = Gateway::start(|_, _, _| (200, json!({ "removed": true }))).await;
+            let api = gateway.api().await;
+            for force in [false, true] {
+                let outcome = remove(&mut config, &api, &project, entry.clone(), force, true).await;
+                assert!(outcome.is_err(), "{force}");
+                assert_eq!(config.data().workspaces.len(), 1);
+            }
+            assert!(gateway.received().is_empty());
+            return;
+        }
+        for (variable, forgotten) in [
+            ("GIT_DIR", false),
+            ("GIT_DIR", true),
+            ("GIT_COMMON_DIR", false),
+            ("GIT_COMMON_DIR", true),
+        ] {
+            let temp = tempdir().expect("temp directory");
+            let (_, project, entry, _) = removable(temp.path()).await;
+            fs::write(entry.git_root.join("new.txt"), "mine\n").expect("file");
+            if forgotten {
+                forget(&project, &entry);
+            }
+            let other = temp.path().join("other");
+            git(
+                &project.root,
+                &["clone", "--quiet", ".", &other.display().to_string()],
+            );
+            git(&other, &["branch", "fix/login"]);
+            let run = std::process::Command::new(std::env::current_exe().expect("this program"))
+                .args([
+                    "--exact",
+                    "workspaces::tests::a_git_that_is_sent_elsewhere_removes_nothing",
+                ])
+                .env(FOLDER, temp.path())
+                .env(variable, other.join(".git"))
+                .output()
+                .expect("run");
+            let said = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success(), "{variable}, {forgotten}: {said}");
+            assert!(said.contains("1 passed"), "{said}");
+            assert!(entry.git_root.is_dir());
+            git(&other, &["rev-parse", "--verify", "--quiet", "fix/login"]);
+        }
+    }
+
+    #[test]
+    fn two_workspaces_never_get_the_same_folder() {
+        let temp = tempdir().expect("temp directory");
+        let parent = temp.path().join("workspaces");
+        let mut folders: Vec<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..16)
+                .map(|_| scope.spawn(|| reserve_folder(&parent, "same").expect("a folder")))
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| thread.join().expect("thread"))
+                .collect()
+        });
+        folders.sort();
+        folders.dedup();
+        assert_eq!(folders.len(), 16);
+    }
+
+    #[tokio::test]
+    async fn a_workspace_that_could_not_be_made_leaves_no_folder() {
+        let temp = tempdir().expect("temp directory");
+        let (config, project, entry, _) = removable(temp.path()).await;
+        let failed = create(
+            &config,
+            &project,
+            CreateWorkspace {
+                branch: "nowhere".to_owned(),
+                ..again()
+            },
+        );
+        assert!(failed.is_err());
+        assert!(!entry.git_root.with_file_name("nowhere").exists());
     }
 
     #[cfg(unix)]
@@ -1238,7 +1443,7 @@ mod tests {
     #[tokio::test]
     async fn a_removal_fails_as_before_unless_git_says_that_it_forgot_the_folder() {
         type Break = fn(&ProjectEntry, &mut WorkspaceEntry);
-        let cases: [(&str, Break); 5] = [
+        let cases: [(&str, Break); 8] = [
             ("changes are there", |_, entry| {
                 fs::write(entry.git_root.join("new.txt"), "new\n").unwrap();
             }),
@@ -1248,6 +1453,39 @@ mod tests {
             ("Exeora did not make it", |project, entry| {
                 forget(project, entry);
                 entry.managed = false;
+            }),
+            ("the project is another clone now", |project, entry| {
+                fs::write(entry.git_root.join("new.txt"), "new\n").unwrap();
+                let old = project.root.with_file_name("old");
+                fs::rename(&project.root, &old).unwrap();
+                git(&old, &["worktree", "repair"]);
+                let from = old.display().to_string();
+                let to = project.root.display().to_string();
+                git(&old, &["clone", "--quiet", &from, &to]);
+                git(&project.root, &["branch", "fix/login"]);
+            }),
+            ("the record is of another folder now", |project, entry| {
+                let link = fs::read(entry.git_root.join(".git")).unwrap();
+                let from = entry.git_root.display().to_string();
+                let to = entry.git_root.with_file_name("moved").display().to_string();
+                git(&project.root, &["worktree", "move", &from, &to]);
+                fs::create_dir(&entry.git_root).unwrap();
+                fs::write(entry.git_root.join(".git"), link).unwrap();
+            }),
+            ("another clone's record is gone", |project, entry| {
+                let link = fs::read(entry.git_root.join(".git")).unwrap();
+                forget(project, entry);
+                let old = project.root.with_file_name("old");
+                let link = String::from_utf8(link).unwrap().replace(
+                    &project.root.display().to_string(),
+                    &old.display().to_string(),
+                );
+                fs::write(entry.git_root.join(".git"), link).unwrap();
+                fs::rename(&project.root, &old).unwrap();
+                let from = old.display().to_string();
+                let to = project.root.display().to_string();
+                git(&old, &["clone", "--quiet", &from, &to]);
+                git(&project.root, &["branch", "fix/login"]);
             }),
             ("the repository is gone", |project, entry| {
                 forget(project, entry);
