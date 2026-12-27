@@ -20,8 +20,9 @@ jobs:
   check:
     uses: ./.github/workflows/ci.yml
 
+  # Beside the checks, not after them: it only reads the code and is given no
+  # secret. `publish` is what waits for both.
   build-native:
-    needs: check
     strategy:
       fail-fast: false
       matrix:
@@ -46,28 +47,22 @@ jobs:
             target: x86_64-pc-windows-msvc
             suffix: .exe
     runs-on: ${{ matrix.runner }}
+    env:
+      RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      # GitHub-hosted macOS images pre-tap aws/tap. Homebrew 6 requires
-      # explicit trust for third-party taps, so every brew call — including
-      # `brew install bash` inside setup-rust-toolchain — annotates the job.
-      # We do not use that tap; drop it before any brew call.
-      - name: Untap unused Homebrew aws/tap
-        if: runner.os == 'macOS'
-        env:
-          HOMEBREW_NO_REQUIRE_TAP_TRUST: "1"
-        run: brew untap --force aws/tap || true
-
-      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
-        with:
-          target: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: ${{ matrix.target }}
+      # The runners bring rustup, and rust-toolchain.toml names the version.
+      # Not setup-rust-toolchain: on macOS it installs bash with Homebrew first,
+      # which compiles it from source on Intel, for ten minutes. No cache
+      # either: one made on a tag can be read from that tag only.
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install --no-self-update
+          rustup target add ${{ matrix.target }}
 
       - name: Install Zig
         if: runner.os == 'Linux'
@@ -133,10 +128,11 @@ jobs:
           if-no-files-found: error
 
   publish:
-    # crates.io publication cannot be rolled back. Wait for every native target
-    # to build before making that irreversible step, so a platform failure does
-    # not leave a crate published without a matching binary release.
-    needs: build-native
+    # crates.io publication cannot be rolled back. Wait for every check to pass
+    # and every native target to build before making that irreversible step, so
+    # a platform failure does not leave a crate published without a matching
+    # binary release.
+    needs: [check, build-native]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
