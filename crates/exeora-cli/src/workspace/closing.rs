@@ -62,6 +62,10 @@ pub(crate) struct Closing {
     /// The keys end with the terminal, and their end ends a shell at its prompt
     /// as well. That must not come before the hangup, which its jobs get too.
     keys: Arc<dyn Any + Send + Sync>,
+    /// Let go of with the hangup. While anybody has the terminal open and nobody
+    /// reads it, a command that prints would wait for ever.
+    #[cfg(unix)]
+    terminal: Option<Arc<unix::Terminal>>,
 }
 
 /// Whether a terminal is over: closed, or without its shell.
@@ -89,7 +93,7 @@ struct Inner {
     /// Keys that still wait for a shell that is closed or gone go nowhere.
     over: Over,
     #[cfg(unix)]
-    terminal: Option<unix::Terminal>,
+    number: Option<libc::pid_t>,
 }
 
 impl Closing {
@@ -101,14 +105,20 @@ impl Closing {
     ) -> Self {
         #[cfg(not(unix))]
         let _ = master;
+        #[cfg(unix)]
+        let number = shell.process_id().and_then(|number| number.try_into().ok());
         Self {
             shell: Shell(Arc::new(Inner {
                 killer: Mutex::new(Some(shell.clone_killer())),
                 over,
                 #[cfg(unix)]
-                terminal: unix::Terminal::of(shell, master),
+                number,
             })),
             keys: Arc::new(keys),
+            #[cfg(unix)]
+            terminal: number
+                .and_then(|shell| unix::Terminal::of(shell, master))
+                .map(Arc::new),
         }
     }
 
@@ -122,8 +132,8 @@ impl Shell {
     /// it gets no hangup any more.
     pub(crate) fn wait(&self) {
         #[cfg(unix)]
-        if let Some(terminal) = &self.0.terminal {
-            terminal.wait_for_shell();
+        if let Some(number) = self.0.number {
+            unix::wait_for(number);
             self.lock().take();
             self.0.over.set();
         }
@@ -153,13 +163,12 @@ impl ChildKiller for Closing {
     fn kill(&mut self) -> Result<()> {
         self.shell.0.over.set();
         #[cfg(unix)]
-        if self.shell.0.terminal.is_some() {
+        if let Some(terminal) = self.terminal.take() {
             let (shell, keys) = (self.shell(), self.keys.clone());
             let waiting = Waiting::new();
             let later = std::thread::Builder::new().spawn(move || {
-                if let Some(terminal) = &shell.0.terminal {
-                    unix::wait_until_handed_over(|| terminal.foreground());
-                }
+                unix::wait_until_handed_over(|| terminal.foreground());
+                drop(terminal);
                 let _ = shell.hang_up();
                 drop(keys);
                 drop(waiting);
@@ -175,6 +184,8 @@ impl ChildKiller for Closing {
         Box::new(Self {
             shell: self.shell(),
             keys: self.keys.clone(),
+            #[cfg(unix)]
+            terminal: self.terminal.clone(),
         })
     }
 }
@@ -182,7 +193,7 @@ impl ChildKiller for Closing {
 #[cfg(unix)]
 mod unix {
     use super::{AT_MOST, LOOK_AGAIN};
-    use portable_pty::{Child, MasterPty};
+    use portable_pty::MasterPty;
     use std::{
         mem::MaybeUninit,
         os::fd::{AsRawFd, BorrowedFd, OwnedFd},
@@ -211,11 +222,7 @@ mod unix {
     }
 
     impl Terminal {
-        pub(super) fn of(
-            shell: &(dyn Child + Send + Sync),
-            master: &(dyn MasterPty + Send),
-        ) -> Option<Self> {
-            let shell = libc::pid_t::try_from(shell.process_id()?).ok()?;
+        pub(super) fn of(shell: libc::pid_t, master: &(dyn MasterPty + Send)) -> Option<Self> {
             // SAFETY: `master` keeps the descriptor open during this call.
             let master = unsafe { BorrowedFd::borrow_raw(master.as_raw_fd()?) };
             let master = master.try_clone_to_owned().ok()?;
@@ -238,24 +245,18 @@ mod unix {
                 (!between).then_some(group)
             }
         }
+    }
 
-        pub(super) fn wait_for_shell(&self) {
-            let mut state = MaybeUninit::<libc::siginfo_t>::uninit();
-            let ended = libc::WEXITED | libc::WNOWAIT;
-            // SAFETY: the shell is a child that nobody has waited for yet, and
-            // there is room for the answer, which nobody reads.
-            while unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    self.shell as libc::id_t,
-                    state.as_mut_ptr(),
-                    ended,
-                )
-            } == -1
-                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-            {
-            }
-        }
+    /// Waits for the shell to end, and leaves its number taken.
+    pub(super) fn wait_for(shell: libc::pid_t) {
+        let mut state = MaybeUninit::<libc::siginfo_t>::uninit();
+        let ended = libc::WEXITED | libc::WNOWAIT;
+        // SAFETY: the shell is a child that nobody has waited for yet, and
+        // there is room for the answer, which nobody reads.
+        while unsafe { libc::waitid(libc::P_PID, shell as libc::id_t, state.as_mut_ptr(), ended) }
+            == -1
+            && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+        {}
     }
 }
 
@@ -271,7 +272,11 @@ mod tests {
         cell::Cell,
         io::Read,
         path::Path,
-        sync::mpsc::{Sender, channel},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc::{Sender, channel},
+        },
         time::{Duration, Instant},
     };
     use tempfile::tempdir;
@@ -402,12 +407,26 @@ mod tests {
         assert!(took >= QUIET && took < Duration::from_secs(3), "{took:?}");
     }
 
+    /// As when the connection is lost: nobody reads the terminal any more, and
+    /// the command that prints into it wants no hangup.
+    #[tokio::test]
+    async fn a_command_that_prints_ends_when_nobody_reads_it_any_more() {
+        let directory = tempdir().unwrap();
+        let shell = Terminal::open(directory.path());
+        shell.type_line("trap '' HUP; echo > ready; seq 1 1000000000; echo > over");
+        wait_for(&directory.path().join("ready")).await;
+        shell.reads.store(false, Ordering::Relaxed);
+        shell.close();
+        wait_for(&directory.path().join("over")).await;
+    }
+
     /// What the registry has of a terminal.
     struct Terminal {
         child: Box<dyn Child + Send + Sync>,
         closing: Closing,
         keys: Sender<Typed>,
         over: oneshot::Receiver<()>,
+        reads: Arc<AtomicBool>,
     }
 
     impl Terminal {
@@ -422,9 +441,13 @@ mod tests {
             let child = pair.slave.spawn_command(command).unwrap();
             let mut output = pair.master.try_clone_reader().unwrap();
             let (ended, over) = oneshot::channel();
+            let reads = Arc::new(AtomicBool::new(true));
+            let reads_on = reads.clone();
             std::thread::spawn(move || {
                 let mut buffer = [0; 4096];
-                while output.read(&mut buffer).is_ok_and(|count| count > 0) {}
+                while output.read(&mut buffer).is_ok_and(|count| count > 0)
+                    && reads_on.load(Ordering::Relaxed)
+                {}
                 let _ = ended.send(());
             });
             let input = pair.master.take_writer().unwrap();
@@ -438,6 +461,7 @@ mod tests {
                 child,
                 keys,
                 over,
+                reads,
             }
         }
 
