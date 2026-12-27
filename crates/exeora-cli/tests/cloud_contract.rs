@@ -9,6 +9,7 @@ fn exeora(home: &Path) -> Command {
         .env("EXEORA_CREDENTIAL_PATH", home.join("credentials.json"))
         .env("EXEORA_GATEWAY_URL", "http://127.0.0.1:9")
         .env("EXEORA_CLOUD_FATAL_DELAY_MS", "0")
+        .env_remove("BASH_ENV")
         .env_remove("EXEORA_MACHINE_TOKEN_FILE")
         .env_remove("EXEORA_CLOUD");
     command
@@ -301,6 +302,7 @@ exit 0
         command
             .env("HOME", home)
             .env("PATH", "/usr/bin:/bin")
+            .env_remove("BASH_ENV")
             .env_remove("GH_TOKEN")
             .env_remove("GITHUB_TOKEN")
             .env_remove("GH_HOST")
@@ -469,6 +471,7 @@ exit 0
             .env("PATH", &path)
             .env("HOME", home.path())
             .env("EXEORA_CONFIG_PATH", home.path().join("config.json"))
+            .env_remove("BASH_ENV")
             .env_remove("GH_TOKEN")
             .env_remove("GITHUB_TOKEN")
             .env_remove("EXEORA_REAL_GH")
@@ -784,6 +787,7 @@ mod service {
             .env("EXEORA_CLOUD_HTTP_PORT", "0")
             .env("EXEORA_SPRITE_API_SOCKET", home.join("api.sock"))
             .env("EXEORA_CLOUD_FATAL_DELAY_MS", "0")
+            .env_remove("BASH_ENV")
             .env_remove("EXEORA_CGROUP_ROOT")
             .env_remove("EXEORA_CLOUD")
             .env("NO_PROXY", "127.0.0.1")

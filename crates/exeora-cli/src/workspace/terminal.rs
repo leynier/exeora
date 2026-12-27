@@ -397,7 +397,16 @@ mod tests {
     /// runs the tests, and push out their own.
     #[cfg(unix)]
     pub(super) fn live_in(command: &mut portable_pty::CommandBuilder, root: &std::path::Path) {
-        for name in ["HISTFILE", "ZDOTDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+        for name in [
+            "HISTFILE",
+            "ZDOTDIR",
+            "ENV",
+            "BASH_ENV",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+        ] {
             command.env_remove(name);
         }
         command.env("HOME", root);
@@ -481,7 +490,7 @@ mod tests {
             .open("home".to_owned(), directory.path(), 200, 24, outgoing)
             .await
             .unwrap();
-        let ask = b"printf 'EXEORA_%s_' \"$HOME\" \"${HISTFILE:-none}\"; exit\n";
+        let ask = b"printf 'EXEORA_%s_' \"$HOME\" \"$HISTFILE\"; exit\n";
         registry.input("home", ask).await.unwrap();
         let output = output_until_exit(&registry, "home", &mut incoming).await;
         let home = std::fs::canonicalize(directory.path()).unwrap();
@@ -490,7 +499,7 @@ mod tests {
         // Named by the shell itself or by the settings of the machine.
         let own = format!("EXEORA_{home}/.");
         assert!(
-            output.contains("EXEORA_none_") || output.contains(&own),
+            output.contains("EXEORA__") || output.contains(&own),
             "{output:?}"
         );
         registry.kill_all().await;
