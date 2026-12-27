@@ -139,11 +139,19 @@ Linux binaries are linked against glibc 2.31 (Ubuntu 20.04 LTS) with `cargo zigb
 
 A stable tag must be at least as new as `LATEST_CLI_VERSION` in `apps/gateway/wrangler.jsonc`; the release workflow refuses to publish a tag older than the gateway's advertised binary. This allows the gateway to keep advertising the currently published CLI while the new crate and release artifacts are being built. After the release workflow succeeds and its artifacts are verified, bump `LATEST_CLI_VERSION` to the new version and let the gateway deploy. Prerelease tags are exempt, since a prerelease should not be advertised as the newest CLI.
 
-Releases are deliberately not tied to `main`: the gateway deploys after CI on every push to `main`, while the CLI ships when a tag says so.
+Releases are deliberately not tied to `main`: the gateway deploys after CI on every push to `main` that changes more than the CLI, while the CLI ships when a tag says so.
 
 ## Deploying the gateway
 
 `.github/workflows/deploy.yml` runs for pushes to `main` and for a manual dispatch from `main`. Both paths first call the reusable `ci.yml` workflow on the exact commit selected for deployment; D1 migrations and the production Worker deployment run only after every CI job passes. The CLI's tests on macOS and Windows are not among them: they run on pull requests and before a CLI release, since the gateway ships no CLI. The production environment remains the boundary for deployment credentials and any configured approval.
+
+**A push that changes only `crates/exeora-cli` is checked and not deployed**, since nothing that is deployed reads that folder. The workflow compares it with the commit of the newest deployment, not with the push before it. When that deployment did not end well, nobody knows what is live, so the next push is deployed whatever it changes. The same goes for whatever else the workflow cannot tell. A run by hand always deploys: use one after changing a secret of the Worker, which no push shows. The workflow uploads the secrets before the code, and a changed one is a deployment of its own, with Cloudflare's five minutes for busy machines and not the day of the code.
+
+**A deploy does not cut the machines that are at work.** When its relay closes a connection, the CLI ends every command and terminal of that machine. An idle relay takes the new code and keeps its connections; a busy one may go on with the old code for up to a day (`code_update_strategy` in `apps/gateway/wrangler.jsonc`) until it has been quiet for about ten seconds. With several deploys in one day, a relay that stays busy is cut one day after the first of them, not after the last. Cloudflare calls this best effort, so a cut is still possible. Three things follow:
+
+- **An urgent security fix must not wait a day.** Run the workflow by hand from `main` with `immediate` checked. It deploys with `--durable-objects-code-update-mode immediate`, which ends the commands and terminals of every busy machine.
+- **A database migration has to keep working with the code before it for that whole day.** Add first, and rename or drop in a later release.
+- **The Worker is new at once and a relay may be a day older.** A new method or frame between the two needs an answer for a relay that does not know it yet.
 
 After the release artifacts are verified, set `LATEST_CLI_VERSION` in `apps/gateway/wrangler.jsonc` to the published version and let the gateway deploy. It tells that version to every executor in the `hello.ack`, and `connect` prints a line when a newer one exists. It is told rather than looked up so connecting never depends on an external release service being reachable.
 
