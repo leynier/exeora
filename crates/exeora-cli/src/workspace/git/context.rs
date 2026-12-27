@@ -27,7 +27,9 @@ impl GitWorkspace {
         let mut args = staged.to_vec();
         args.extend(PATCH_FLAGS);
         args.extend(["--", "."]);
-        let output = self.run(root, &args, None, cancel).await?;
+        let output = self
+            .run_patch(CONTEXT_PATCH_LIMIT, root, &args, cancel)
+            .await?;
         ensure_success(&output)?;
         let (patch, truncated) = bounded_patch(&output.stdout, CONTEXT_PATCH_LIMIT);
         Ok(json!({
@@ -78,7 +80,9 @@ impl GitWorkspace {
         let mut args = range.to_vec();
         args.extend(PATCH_FLAGS);
         args.extend(["--", "."]);
-        let output = self.run(root, &args, None, cancel).await?;
+        let output = self
+            .run_patch(CONTEXT_PATCH_LIMIT, root, &args, cancel)
+            .await?;
         ensure_success(&output)?;
         let (patch, truncated) = bounded_patch(&output.stdout, CONTEXT_PATCH_LIMIT);
         Ok(json!({
