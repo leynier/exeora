@@ -503,7 +503,8 @@ mod tests {
         ));
 
         let mut future = claims();
-        future.iat = Some(jsonwebtoken::get_current_timestamp() + MAX_CLOCK_SKEW_SECS + 1);
+        // Signing can take a second or more on a busy machine, and the clock goes on.
+        future.iat = Some(jsonwebtoken::get_current_timestamp() + MAX_CLOCK_SKEW_SECS + 60);
         assert!(matches!(
             verify(&token(&future)),
             Err(VerifyError::Invalid(_))
