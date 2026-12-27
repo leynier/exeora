@@ -1,4 +1,4 @@
-use super::{config::ResolvedServer, http_client::HttpClient};
+use super::{bounded, config::ResolvedServer, http_client::HttpClient};
 use crate::CLI_VERSION;
 use anyhow::{Context, Result};
 use http::{HeaderName, HeaderValue, header::AUTHORIZATION};
@@ -10,7 +10,7 @@ use process_wrap::tokio::{CommandWrap, KillOnDrop};
 use rmcp::{
     ClientLifecycleMode, ClientServiceExt,
     model::{ClientCapabilities, ClientConfig, Implementation, ProtocolVersion},
-    service::{RoleClient, RunningService},
+    service::{ClientInitializeError, RoleClient, RunningService},
     transport::{
         StreamableHttpClientTransport, TokioChildProcess,
         streamable_http_client::StreamableHttpClientTransportConfig,
@@ -20,22 +20,101 @@ use std::{
     collections::HashMap,
     ffi::OsStr,
     path::{Path, PathBuf},
+    time::Duration,
 };
-use tokio::process::Command;
+use tokio::{process::Command, time::Instant};
 
 pub type McpClient = RunningService<RoleClient, ClientConfig>;
 
+/// How long a server has to begin a session once it is told `initialize`. A
+/// process has it for the question as well.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a server has to answer `server/discover`, the first question of
+/// the current protocol. Then rmcp says `initialize`, the older way to begin.
+pub const QUESTION_LIMIT: Duration = Duration::from_secs(10);
+/// How soon after `initialize` a server reacts that was there all the time and
+/// ignored the question. One that takes longer may only be slow to start, and
+/// is treated as ever.
+const AT_ONCE: Duration = Duration::from_secs(2);
+
+/// How a session begins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handshake {
+    /// Ask with `server/discover` which protocol the server speaks.
+    Ask,
+    /// Begin with `initialize`, the older way.
+    Older,
+}
+
+/// Connects to an upstream server. Also says how to begin the next time.
+///
+/// Some servers say nothing to a question they do not know, and the ones made
+/// with the official Python SDK up to 1.9.0 then end when `initialize` follows
+/// it. A process that was silent and ended right then is started once more and
+/// only told `initialize`.
+pub async fn connect_server(
+    server: &ResolvedServer,
+    root: &Path,
+    handshake: Handshake,
+) -> (Result<McpClient>, Handshake) {
+    let begun = Instant::now();
+    // Over HTTP the question is given up while its answer may be on the way. A
+    // server that is waking up may need as long again for what follows, so that
+    // has the whole time a connection had before.
+    let limit = if handshake == Handshake::Ask && server.config.url.is_some() {
+        QUESTION_LIMIT + CONNECT_TIMEOUT
+    } else {
+        CONNECT_TIMEOUT
+    };
+    let mut opened = bounded(limit, open(server, root, handshake)).await;
+    let took = begun.elapsed();
+    let was_silent = (QUESTION_LIMIT..QUESTION_LIMIT + AT_ONCE).contains(&took);
+    let mut older = handshake == Handshake::Older || was_silent;
+    if handshake == Handshake::Ask
+        && was_silent
+        && server.config.command.is_some()
+        && opened.as_ref().is_err_and(ended)
+    {
+        opened = bounded(CONNECT_TIMEOUT, open(server, root, Handshake::Older)).await;
+    }
+    // What does not work is not worth remembering.
+    older &= opened.is_ok();
+    let next = if older {
+        Handshake::Older
+    } else {
+        Handshake::Ask
+    };
+    (opened, next)
+}
+
+/// Whether the process went away while the session was being opened.
+fn ended(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref(),
+        Some(
+            ClientInitializeError::ConnectionClosed(_)
+                | ClientInitializeError::TransportError { .. }
+        )
+    )
+}
+
 /// Opens one upstream server: a child process in `root` for a `command`, or a
 /// Streamable HTTP session for a `url`.
-pub async fn connect_server(server: &ResolvedServer, root: &Path) -> Result<McpClient> {
+async fn open(server: &ResolvedServer, root: &Path, handshake: Handshake) -> Result<McpClient> {
     let config = &server.config;
-    let info = ClientConfig::new(
+    let mut info = ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::new("exeora", CLI_VERSION),
     );
-    let lifecycle = || ClientLifecycleMode::Auto {
-        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-        legacy_version: Some(ProtocolVersion::V_2025_11_25),
+    let lifecycle = match handshake {
+        Handshake::Ask => ClientLifecycleMode::Auto {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            legacy_version: Some(ProtocolVersion::V_2025_11_25),
+        },
+        Handshake::Older => {
+            info.protocol_version = ProtocolVersion::V_2025_11_25;
+            ClientLifecycleMode::Initialize
+        }
     };
 
     if let Some(program) = &config.command {
@@ -52,7 +131,7 @@ pub async fn connect_server(server: &ResolvedServer, root: &Path) -> Result<McpC
         let transport = TokioChildProcess::new(wrap_stdio_command(command))
             .context("Could not start MCP server")?;
         return info
-            .serve_with_lifecycle(transport, lifecycle())
+            .serve_with_lifecycle(transport, lifecycle)
             .await
             .context("Could not initialize stdio MCP server");
     }
@@ -86,7 +165,7 @@ pub async fn connect_server(server: &ResolvedServer, root: &Path) -> Result<McpC
     }
     let transport =
         StreamableHttpClientTransport::with_client(HttpClient::new()?, transport_config);
-    info.serve_with_lifecycle(transport, lifecycle())
+    info.serve_with_lifecycle(transport, lifecycle)
         .await
         .context("Could not initialize HTTP MCP server")
 }

@@ -109,7 +109,7 @@ fn address_values(address: &str, values: &mut Vec<String>) {
 mod tests {
     use super::super::{
         config::{McpServerConfig, ServerOrigin},
-        transport::connect_server,
+        transport::{Handshake, connect_server},
     };
     use super::*;
     use anyhow::{Context, anyhow};
@@ -140,7 +140,7 @@ mod tests {
 
     async fn failure(server: &ResolvedServer) -> (String, String) {
         let root = tempfile::tempdir().expect("tempdir");
-        let error = match connect_server(server, root.path()).await {
+        let error = match connect_server(server, root.path(), Handshake::Ask).await.0 {
             Ok(_) => panic!("nobody is there"),
             Err(error) => error.context("Could not connect to MCP server `notes`"),
         };
