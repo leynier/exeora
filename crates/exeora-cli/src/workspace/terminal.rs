@@ -2,6 +2,7 @@ use super::keys::{Keys, Printed, Typed, mode_of};
 use crate::{
     cgroup::{CommandLimits, Leaf, oom_notice},
     error::{ErrorCode, ExeoraError},
+    workspace::closing::Closing,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -142,10 +143,11 @@ impl TerminalRegistry {
             })?;
             let (input, keystrokes) = std_mpsc::channel::<Typed>();
             let mut keys = Keys::new(writer, mode_of(pair.master.as_ref()), printed);
+            let over = keys.over();
             std::thread::spawn(move || {
                 let _ = keys.run(&keystrokes);
             });
-            let killer = child.clone_killer();
+            let killer = Closing::new(child.as_ref(), pair.master.as_ref(), input.clone(), over);
             Ok::<_, ExeoraError>((pair.master, reader, input, killer, child))
         })
         .await
@@ -153,13 +155,14 @@ impl TerminalRegistry {
 
         let (master, mut reader, input, killer, mut child) = opened;
         let session_key = Arc::new(StdMutex::new(session_id.clone()));
+        let shell = killer.shell();
         let wait_id = session_key.clone();
         let session = Arc::new(TerminalSession {
             id: session_key.clone(),
             root,
             master: StdMutex::new(master),
             input,
-            killer: StdMutex::new(killer),
+            killer: StdMutex::new(Box::new(killer)),
             leaf: leaf.clone(),
         });
         self.sessions
@@ -207,6 +210,7 @@ impl TerminalRegistry {
         let sessions = self.sessions.clone();
         let wait_leaf = leaf;
         tokio::task::spawn_blocking(move || {
+            shell.wait();
             let exit_code = child.wait().ok().map(|status| status.exit_code());
             // The reader and this thread race. Without the wait, the exit frame
             // can overtake the last chunk and the browser drops the tail.
