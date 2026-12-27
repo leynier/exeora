@@ -57,6 +57,8 @@ struct State {
     over: bool,
     /// The terminal was closed, so nobody sees what is still printed.
     closed: bool,
+    /// One more read goes ahead, however far behind the viewer is.
+    asked: bool,
     /// The viewer was silent for too long. Holds until it has caught up.
     silent: bool,
     sent: u64,
@@ -119,6 +121,7 @@ impl Flow {
                 on,
                 over: false,
                 closed: false,
+                asked: false,
                 silent: false,
                 sent: 0,
                 shown: 0,
@@ -197,11 +200,18 @@ impl Flow {
         self.changed.notify_all();
     }
 
+    /// Lets the reader go ahead once. What a shell says to a key can be waited
+    /// for, and is little.
+    pub(crate) fn let_one_through(&self) {
+        self.state().asked = true;
+        self.changed.notify_all();
+    }
+
     /// Waits until the viewer is close enough behind for more output.
     pub(crate) fn wait_for_room(&self) {
         let mut state = self.state();
         let mut heard = (state.shown, Instant::now());
-        while state.on && !state.over && state.is_full() {
+        while state.on && !state.over && state.is_full() && !state.asked {
             if state.silent {
                 state.done = state.sent;
                 drop(state);
@@ -222,6 +232,7 @@ impl Flow {
                 heard = (state.shown, Instant::now());
             }
         }
+        state.asked = false;
     }
 
     /// Counts a frame that is about to go out. Its position, when the viewer
@@ -315,6 +326,16 @@ mod tests {
         let reader = waiting(&flow);
         flow.shown(last);
         goes_on_now(reader);
+    }
+
+    #[test]
+    fn a_reader_that_is_asked_goes_ahead_once() {
+        let flow = Arc::new(Flow::new(true));
+        fill(&flow);
+        let reader = waiting(&flow);
+        flow.let_one_through();
+        goes_on_now(reader);
+        assert!(!goes_on(&flow, SOON));
     }
 
     #[test]

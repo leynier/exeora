@@ -199,7 +199,8 @@ impl TerminalRegistry {
         };
         let open_root = root.clone();
         let spawn_leaf = leaf.clone();
-        let printed = Printed::default();
+        let flow = Arc::new(Flow::new(flow));
+        let printed = Printed::held_by(flow.clone());
         let opened = tokio::task::spawn_blocking(move || {
             let pair = native_pty_system()
                 .openpty(PtySize {
@@ -254,7 +255,6 @@ impl TerminalRegistry {
         let session_key = Arc::new(StdMutex::new(session_id.clone()));
         let shell = killer.shell();
         let wait_id = session_key.clone();
-        let flow = Arc::new(Flow::new(flow));
         let session = Arc::new(TerminalSession {
             id: session_key.clone(),
             root,
@@ -1256,8 +1256,8 @@ mod tests {
         }
     }
 
-    /// The same while the output is held for a viewer that is behind, and the
-    /// shell's answers are not read: first with a command that never stops
+    /// The same while the output is held for a viewer that is behind, and only
+    /// what the shell answers to a key is read: first with a command that never stops
     /// printing, then at the prompt behind its output. What ran is in a file,
     /// since a Ctrl+C throws away what was printed and not read.
     #[cfg(unix)]
@@ -1311,14 +1311,27 @@ mod tests {
         // One after another they would take about five seconds.
         let waited = typed.elapsed();
         assert!(waited < std::time::Duration::from_secs(2), "{waited:?}");
-        // Nothing went out: the terminal was held all the time.
-        assert!(incoming.try_recv().is_err());
+        // Commands with a Ctrl+C behind each, all at once and one key a message
+        // as a page sends them. Any that waits for too long would be left out.
+        for round in 7..=17 {
+            let typed = note(round).replace('\n', if round < 17 { "\r\x03" } else { "\r" });
+            for key in typed.as_bytes().chunks(1) {
+                registry.input("held", key).await.unwrap();
+            }
+        }
+        until_noted(17).await;
+        // Hardly anything went out: the terminal was held all the time.
+        let mut bytes = 0;
+        while let Ok(message) = incoming.try_recv() {
+            bytes += message["data"].as_str().unwrap().len();
+        }
+        assert!(bytes < 200_000, "{bytes}");
         registry.shown("held", Some(last)).await;
         registry
-            .input("held", format!("\x03{}", note(7)).as_bytes())
+            .input("held", format!("\x03{}", note(18)).as_bytes())
             .await
             .unwrap();
-        until_noted(7).await;
+        until_noted(18).await;
         registry.kill_all().await;
     }
 

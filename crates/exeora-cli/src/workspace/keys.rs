@@ -9,7 +9,7 @@
 //! Ctrl+C and the keys around it are written one after another, each once the
 //! shell is done with the one before.
 
-use super::closing::Over;
+use super::{closing::Over, flow::Flow};
 use std::{
     collections::VecDeque,
     io::{Read, Result, Write},
@@ -43,9 +43,28 @@ const LOOK_AGAIN: Duration = Duration::from_micros(500);
 
 /// How often the terminal was read, counted by its reader.
 #[derive(Clone, Default)]
-pub(crate) struct Printed(Arc<AtomicU64>);
+pub(crate) struct Printed {
+    count: Arc<AtomicU64>,
+    /// What can hold the reader back.
+    flow: Option<Arc<Flow>>,
+}
 
 impl Printed {
+    pub(crate) fn held_by(flow: Arc<Flow>) -> Self {
+        Self {
+            flow: Some(flow),
+            ..Self::default()
+        }
+    }
+
+    /// An answer is waited for: one read goes ahead, also while the output is
+    /// held back for a viewer that is behind.
+    fn ask(&self) {
+        if let Some(flow) = &self.flow {
+            flow.let_one_through();
+        }
+    }
+
     /// The reader of the terminal, with each of its reads counted, however
     /// many of them go into one frame.
     pub(crate) fn counting<R: Read>(&self, terminal: R) -> impl Read + use<R> {
@@ -56,11 +75,11 @@ impl Printed {
     }
 
     fn add(&self) {
-        self.0.fetch_add(1, Ordering::Release);
+        self.count.fetch_add(1, Ordering::Release);
     }
 
     fn count(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
+        self.count.load(Ordering::Acquire)
     }
 }
 
@@ -244,6 +263,9 @@ impl<W: Write, M: Fn() -> Mode> Keys<W, M> {
     /// that would miss it. Whether there was anything to wait for.
     fn wait_for_answer(&self, last: &Written) -> bool {
         let waits = last.since.elapsed() < ANSWER_MAX;
+        if waits {
+            self.printed.ask();
+        }
         while last.since.elapsed() < ANSWER_MAX && !self.over.is_set() {
             let mode = (self.mode)();
             let started = !last.interrupts && mode.foreground != last.foreground;
