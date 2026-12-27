@@ -1,4 +1,4 @@
-use super::keys::{Keys, Printed, mode_of};
+use super::keys::{Keys, Printed, Typed, mode_of};
 use crate::{
     cgroup::{CommandLimits, Leaf, oom_notice},
     error::{ErrorCode, ExeoraError},
@@ -11,7 +11,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex, mpsc as std_mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{
     Mutex,
@@ -29,7 +29,7 @@ struct TerminalSession {
     master: StdMutex<Box<dyn MasterPty + Send>>,
     /// Keystrokes go to a writer thread. A shell that is not reading its input
     /// fills the PTY buffer, and writing inline would stall the relay loop.
-    input: std_mpsc::Sender<Vec<u8>>,
+    input: std_mpsc::Sender<Typed>,
     killer: StdMutex<Box<dyn ChildKiller + Send + Sync>>,
     /// The cgroup leaf the shell runs in, when the machine caps memory.
     leaf: Option<Arc<Leaf>>,
@@ -138,14 +138,10 @@ impl TerminalRegistry {
             let writer = pair.master.take_writer().map_err(|error| {
                 ExeoraError::tool(format!("Could not write to the PTY: {error}"))
             })?;
-            let (input, keystrokes) = std_mpsc::channel::<Vec<u8>>();
+            let (input, keystrokes) = std_mpsc::channel::<Typed>();
             let mut keys = Keys::new(writer, mode_of(pair.master.as_ref()), printed);
             std::thread::spawn(move || {
-                while let Ok(data) = keystrokes.recv() {
-                    if keys.write(&data).is_err() {
-                        break;
-                    }
-                }
+                let _ = keys.run(&keystrokes);
             });
             let killer = child.clone_killer();
             Ok::<_, ExeoraError>((pair.master, reader, input, killer, child))
@@ -280,7 +276,7 @@ impl TerminalRegistry {
         let session = self.session(session_id).await?;
         session
             .input
-            .send(data.to_vec())
+            .send((Instant::now(), data.to_vec()))
             .map_err(|_| ExeoraError::tool("Could not write to the terminal."))
     }
 
@@ -583,8 +579,8 @@ mod tests {
                     output.push_str(&String::from_utf8_lossy(&chunk));
                 }
             }
-            // Half of the time behind a command that has to be stopped.
-            let before: &[u8] = if round % 2 == 0 { b"" } else { b"sleep 30\n" };
+            // Also behind a command that has to be stopped, and many of them.
+            let before: &[u8] = [b"", &b"sleep 30\n"[..], &[3; 60]][round % 3];
             for keys in [before, b"\x03", print(round + 1).as_bytes()] {
                 registry.input("keys", keys).await.unwrap();
             }
