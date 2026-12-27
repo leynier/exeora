@@ -36,7 +36,8 @@ jobs:
   # Nothing that is deployed reads the CLI's folder, and every deploy can cut a
   # machine that is at work. So a push that changes nothing else is not
   # deployed. It is compared with the last commit that was really deployed, not
-  # with the push before it, whose deploy may have failed or left the queue.
+  # with the push before it, which may have left the queue. After a deploy that
+  # did not end well nobody knows what is live, so then everything is deployed.
   # The runs of this workflow never overlap, so that commit cannot change
   # meanwhile. Whatever goes wrong here leaves the answer out: then it deploys.
   compare:
@@ -61,11 +62,11 @@ jobs:
           deployed="$(gh api graphql -F owner='{owner}' -F name='{repo}' -f query='
             query($owner: String!, $name: String!) {
               repository(owner: $owner, name: $name) {
-                deployments(environments: ["production"], last: 20, orderBy: {field: CREATED_AT, direction: ASC}) {
+                deployments(environments: ["production"], last: 1, orderBy: {field: CREATED_AT, direction: ASC}) {
                   nodes { commitOid latestStatus { state } }
                 }
               }
-            }' --jq '[.data.repository.deployments.nodes[] | select(.latestStatus.state == "SUCCESS")] | last | .commitOid // ""')" || deployed=""
+            }' --jq '.data.repository.deployments.nodes[] | select(.latestStatus.state == "SUCCESS") | .commitOid')" || deployed=""
           if sh scripts/only-cli-changed.sh "$deployed" "$GITHUB_SHA"; then
             echo 'only-cli=true' >> "$GITHUB_OUTPUT"
           fi
