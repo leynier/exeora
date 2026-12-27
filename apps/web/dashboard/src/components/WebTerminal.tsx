@@ -4,6 +4,7 @@ import "@xterm/xterm/css/xterm.css";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api.js";
 import { ticketSocketUrl } from "../socket-url.js";
+import { TerminalOutput } from "../terminal-output.js";
 import { ConfirmDialog } from "./ConfirmDialog.js";
 import { useToast } from "./toast.js";
 
@@ -16,8 +17,6 @@ const HEARTBEAT_TIMEOUT_MS = 90_000;
 // How much output is drawn before the machine hears of it: often enough to keep
 // it flowing, and typing costs no frames of its own.
 const SHOWN_STEP = 32 * 1024;
-// What may wait to be drawn on a page that is not visible.
-const HIDDEN_BACKLOG = 16 * 1024 * 1024;
 
 export function WebTerminal({
   projectId,
@@ -125,10 +124,32 @@ export function WebTerminal({
       target.searchParams.set("rows", String(term.rows));
       // This page says what it has drawn, so that the shell keeps to its pace.
       target.searchParams.set("flow", "1");
-      let shown = 0;
-      let drawn: number | undefined;
       const ws = new WebSocket(target);
       socket.current = ws;
+      let shown = 0;
+      let drawn: number | undefined;
+      const say = (what: { position?: number; hidden?: boolean }) => {
+        if (ws.readyState !== WebSocket.OPEN || !sessionId.current) return;
+        shown = what.position ?? shown;
+        ws.send(JSON.stringify({ type: "terminal.shown", sessionId: sessionId.current, ...what }));
+      };
+      const output = new TerminalOutput(
+        term,
+        () => document.hidden,
+        (position) => {
+          drawn = position;
+          if (position - shown >= SHOWN_STEP) say({ position });
+        },
+      );
+      // Browsers let a page that nobody sees draw once a second or less, and a
+      // command must not wait for that.
+      const seen = () => {
+        if (attempt.current === opening) say({ position: drawn, hidden: document.hidden });
+      };
+      document.addEventListener("visibilitychange", seen);
+      ws.addEventListener("close", () => document.removeEventListener("visibilitychange", seen), {
+        once: true,
+      });
       let ended = false;
       let lastAck = Date.now();
       const heartbeat = window.setInterval(() => {
@@ -150,43 +171,29 @@ export function WebTerminal({
           // Another window took this shell over. It keeps running there, so
           // this viewer stops without closing the session.
           ended = true;
-          term.write(`\r\n\x1b[90m${message.message}\x1b[0m\r\n`);
+          output.show(`\r\n\x1b[90m${message.message}\x1b[0m\r\n`);
           setConnected(false);
           setConnecting(false);
         } else if (message.type === "terminal.opened" && typeof message.sessionId === "string") {
           sessionId.current = message.sessionId;
+          if (document.hidden) seen();
           setConnected(true);
           setConnecting(false);
           term.focus();
         } else if (message.type === "terminal.output" && typeof message.data === "string") {
           const { position } = message;
-          if (typeof position !== "number") {
-            term.write(base64Bytes(message.data));
-            return;
-          }
-          drawn ??= position;
-          const say = () => {
-            if (position - shown < SHOWN_STEP || ws.readyState !== WebSocket.OPEN) return;
-            shown = position;
-            ws.send(
-              JSON.stringify({ type: "terminal.shown", sessionId: sessionId.current, position }),
-            );
-          };
-          term.write(base64Bytes(message.data), () => {
-            drawn = position;
-            say();
-          });
-          // Browsers let a page that nobody sees draw once a second or less,
-          // and a command must not slow down for that.
-          if (document.hidden && position - drawn < HIDDEN_BACKLOG) say();
+          output.show(
+            base64Bytes(message.data),
+            typeof position === "number" ? position : undefined,
+          );
         } else if (message.type === "terminal.exit") {
           ended = true;
-          term.write("\r\n\x1b[90m[process exited]\x1b[0m\r\n");
+          output.show("\r\n\x1b[90m[process exited]\x1b[0m\r\n");
           setConnected(false);
           onExitRef.current?.();
         } else if (message.type === "terminal.error" && typeof message.message === "string") {
           ended = true;
-          term.write(`\r\n\x1b[31m${message.message}\x1b[0m\r\n`);
+          output.show(`\r\n\x1b[31m${message.message}\x1b[0m\r\n`);
           toast(message.message, "error");
           setConnecting(false);
           onExitRef.current?.();
@@ -195,7 +202,7 @@ export function WebTerminal({
       ws.addEventListener("close", () => {
         if (attempt.current !== opening) return;
         if (!ended && sessionId.current) {
-          term.write("\r\n\x1b[90m[connection lost; reopen the terminal to reattach]\x1b[0m\r\n");
+          output.show("\r\n\x1b[90m[connection lost; reopen the terminal to reattach]\x1b[0m\r\n");
         }
         setConnected(false);
         setConnecting(false);

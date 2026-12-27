@@ -6,7 +6,7 @@ const STEP = 32 * 1024;
 /** Opens the terminal of the project against a machine the spec plays. */
 async function terminal(page: import("@playwright/test").Page) {
   const urls: string[] = [];
-  const said: Array<{ type: string; position?: number }> = [];
+  const messages: Array<{ type: string; position?: number; hidden?: boolean }> = [];
   let server: WebSocketRoute | undefined;
   await signedIn(page);
   await mockApi(page);
@@ -18,7 +18,7 @@ async function terminal(page: import("@playwright/test").Page) {
     urls.push(socket.url());
     server = socket;
     socket.onMessage((message) => {
-      said.push(JSON.parse(String(message)));
+      messages.push(JSON.parse(String(message)));
     });
     socket.send(JSON.stringify({ type: "terminal.opened", sessionId: "term" }));
   });
@@ -30,9 +30,15 @@ async function terminal(page: import("@playwright/test").Page) {
     server?.send(
       JSON.stringify({ type: "terminal.output", sessionId: "term", data: btoa(text), position }),
     );
-  const shown = () =>
-    said.filter((frame) => frame.type === "terminal.shown").map((frame) => frame.position);
-  return { urls, print, shown };
+  const said = () =>
+    messages
+      .filter((frame) => frame.type === "terminal.shown")
+      .map(({ position, hidden }) => ({
+        ...(position === undefined ? {} : { position }),
+        ...(hidden === undefined ? {} : { hidden }),
+      }));
+  const shown = () => said().map((frame) => frame.position);
+  return { urls, print, said, shown };
 }
 
 test("says what it has drawn, once for every step and not for every key", async ({ page }) => {
@@ -58,25 +64,52 @@ test("draws output without positions as before and says nothing", async ({ page 
   expect(shown()).toEqual([]);
 });
 
-test("does not hold a command back while nobody sees the page", async ({ page }) => {
-  await page.clock.install();
-  const { print, shown } = await terminal(page);
-  // From here on nothing is drawn, as in a tab that a browser slows down.
-  await page.clock.pauseAt(new Date(Date.now() + 60_000));
-  const line = `${"x".repeat(80)}\r\n`;
-  print(line, STEP);
-  print(line, 2 * STEP);
-  await page.waitForTimeout(300);
-  expect(shown()).toEqual([]);
+/** What a browser tells a page when its tab is hidden or shown. */
+async function turn(page: import("@playwright/test").Page, hidden: boolean) {
+  await page.evaluate((hidden) => {
+    Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, hidden);
+}
 
-  await page.evaluate(() => {
+test("says when nobody sees it, and has the end once somebody does", async ({ page }) => {
+  test.slow();
+  const { print, said } = await terminal(page);
+  print("before\r\n", STEP);
+  await expect.poll(said).toEqual([{ position: STEP }]);
+  // From here on nothing is drawn, as in a tab that a browser slows down.
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 60_000));
+  await turn(page, true);
+  await expect.poll(said).toEqual([{ position: STEP }, { position: STEP, hidden: true }]);
+
+  // More than xterm keeps, 60 MB, and the end of it.
+  const line = `${"x".repeat(78)}\r\n`;
+  const frame = line.repeat(6_250);
+  let position = STEP;
+  for (let n = 0; n < 120; n += 1) {
+    position += frame.length;
+    print(frame, position);
+  }
+  position += 100;
+  print("the very end $ ", position);
+  await page.clock.resume();
+  await turn(page, false);
+  const rows = page.locator(".xterm-rows");
+  await expect(rows).toContainText("the very end $", { timeout: 60_000 });
+  const all = said();
+  expect(all.filter((frame) => frame.hidden === false)).toHaveLength(1);
+  expect(Math.max(...all.map((frame) => frame.position ?? 0))).toBeGreaterThan(position - STEP);
+  print("and on", position + 100);
+  await expect(rows).toContainText("the very end $ and on");
+});
+
+test("says so at once when it opens while nobody sees it", async ({ page }) => {
+  await page.addInitScript(() => {
     Object.defineProperty(document, "hidden", { configurable: true, value: true });
   });
-  print(line, 3 * STEP);
-  print(line, 4 * STEP);
-  await expect.poll(shown).toEqual([3 * STEP, 4 * STEP]);
-  // A page is never given more than it can keep.
-  print(line, 4 * STEP + 17 * 1024 * 1024);
-  await page.waitForTimeout(300);
-  expect(shown()).toEqual([3 * STEP, 4 * STEP]);
+  const { said } = await terminal(page);
+  await expect.poll(said).toEqual([{ hidden: true }]);
+  await turn(page, false);
+  await expect.poll(said).toEqual([{ hidden: true }, { hidden: false }]);
 });

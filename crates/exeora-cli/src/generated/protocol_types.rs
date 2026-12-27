@@ -4632,6 +4632,9 @@ pub mod error {
 ///            "type"
 ///          ],
 ///          "properties": {
+///            "hidden": {
+///              "type": "boolean"
+///            },
 ///            "position": {
 ///              "type": "integer",
 ///              "maximum": 9007199254740991.0,
@@ -20652,6 +20655,9 @@ impl ::std::convert::TryFrom<::std::string::String>
 ///        "type"
 ///      ],
 ///      "properties": {
+///        "hidden": {
+///          "type": "boolean"
+///        },
 ///        "position": {
 ///          "type": "integer",
 ///          "maximum": 9007199254740991.0,
@@ -20951,6 +20957,8 @@ pub enum ExeoraProtocolTypesRelayMessage {
     },
     #[serde(rename = "terminal.shown")]
     TerminalShown {
+        #[serde(default, skip_serializing_if = "::std::option::Option::is_none")]
+        hidden: ::std::option::Option<bool>,
         #[serde(default, skip_serializing_if = "::std::option::Option::is_none")]
         position: ::std::option::Option<i64>,
         #[serde(rename = "sessionId")]

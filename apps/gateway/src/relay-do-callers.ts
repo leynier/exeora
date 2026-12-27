@@ -69,6 +69,12 @@ export interface TerminalCallerState {
   lastActivityAt: number;
   /** The viewer says what it has shown, and the CLI waits for it. */
   flow?: boolean;
+  /** Nobody sees the viewer, so the relay answers the CLI in its place. */
+  hidden?: boolean;
+  /** Where the last output ended that came from the CLI. */
+  position?: number;
+  /** What the relay last answered for a hidden viewer. */
+  answered?: number;
   /** Set while the viewer is too far behind to be sent more output. */
   missed?: MissedOutput;
 }

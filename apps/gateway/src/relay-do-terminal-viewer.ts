@@ -15,6 +15,12 @@ import { terminalSession } from "./relay-do-terminal-sessions.js";
 /** Bytes that may wait for one viewer. */
 export const VIEWER_QUEUE_LIMIT = 4 * 1024 * 1024;
 
+/**
+ * The same for one that nobody sees. The command does not wait for it, and what
+ * waits has to arrive before the end does, once somebody looks again.
+ */
+export const HIDDEN_QUEUE_LIMIT = 512 * 1024;
+
 /** Bytes that may wait for all the viewers of a machine together. */
 export const MACHINE_QUEUE_LIMIT = 16 * 1024 * 1024;
 
@@ -49,11 +55,12 @@ function queuedBytes(socket: WebSocket): number {
  * How much may wait for one viewer now: its own limit, or as much as is left
  * for everybody if that is less, so that there is always some for the next.
  */
-function queueLimit(ctx: DurableObjectState): number {
+function queueLimit(ctx: DurableObjectState, state: TerminalCallerState): number {
   const queued = ctx
     .getWebSockets("terminal")
     .reduce((total, socket) => total + queuedBytes(socket), 0);
-  return Math.min(VIEWER_QUEUE_LIMIT, MACHINE_QUEUE_LIMIT - queued);
+  const own = state.hidden ? HIDDEN_QUEUE_LIMIT : VIEWER_QUEUE_LIMIT;
+  return Math.min(own, MACHINE_QUEUE_LIMIT - queued);
 }
 
 /** Sends output to its viewer, or counts it as missed. Returns the new state. */
@@ -65,7 +72,7 @@ export function showOutput(
 ): TerminalCallerState {
   if (!state.missed) {
     const frame = encodeMessage(message);
-    if (queuedBytes(viewer) + frame.length <= queueLimit(ctx)) {
+    if (queuedBytes(viewer) + frame.length <= queueLimit(ctx, state)) {
       send(viewer, frame);
       return state;
     }
@@ -83,8 +90,12 @@ export function showOutput(
 }
 
 /** Whether a viewer that missed output has read enough to go on. */
-export function hasCaughtUp(ctx: DurableObjectState, viewer: WebSocket): boolean {
-  return queuedBytes(viewer) <= queueLimit(ctx) / 2;
+export function hasCaughtUp(
+  ctx: DurableObjectState,
+  viewer: WebSocket,
+  state: TerminalCallerState,
+): boolean {
+  return queuedBytes(viewer) <= queueLimit(ctx, state) / 2;
 }
 
 /** When to look again at a viewer that is behind: less often as time passes. */

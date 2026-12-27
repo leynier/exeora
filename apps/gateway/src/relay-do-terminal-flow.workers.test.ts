@@ -10,7 +10,14 @@ import { attachFakeExecutor, eventually, freshRelay, relay } from "./relay-do-fi
 
 beforeEach(freshRelay);
 
-type Frame = { type: string; sessionId?: string; position?: number; flow?: boolean; data?: string };
+type Frame = {
+  type: string;
+  sessionId?: string;
+  position?: number;
+  hidden?: boolean;
+  flow?: boolean;
+  data?: string;
+};
 
 async function machine({ paces = true } = {}) {
   const executor = await attachFakeExecutor({
@@ -108,6 +115,8 @@ describe("the pace of a terminal", () => {
     }
     viewer.say({ type: "terminal.shown", sessionId: "another", position: 1 });
     viewer.say({ type: "terminal.shown", position: 1 });
+    viewer.say({ type: "terminal.shown", sessionId: "term", hidden: "yes" });
+    viewer.say({ type: "terminal.shown", sessionId: "another", hidden: true });
     viewer.say(key);
     await eventually(() => expect(cli.frames.at(-1)).toEqual(key));
     expect(cli.frames).toEqual([{ ...open, flow: true }, key]);
@@ -185,6 +194,73 @@ describe("the pace of a terminal", () => {
     cli.socket.close(1000, "done");
   });
 
+  it("is the relay's own while nobody sees the viewer", async () => {
+    const cli = await machine();
+    const viewer = await watch();
+    const answers = () =>
+      cli.frames.filter((frame) => frame.type === "terminal.shown").map((frame) => frame.position);
+    // The CLI waits for an answer when the page is hidden, and gets it.
+    cli.print("one\n", 600_000);
+    await eventually(() => expect(viewer.frames).toHaveLength(1));
+    viewer.say({ ...alone, position: 1_000, hidden: true });
+    await eventually(() => expect(answers()).toEqual([600_000]));
+    // From here on once for every step, and also after the relay slept.
+    cli.print("two\n", 610_000);
+    cli.print("three\n", 640_000);
+    await eventually(() => expect(answers()).toEqual([600_000, 640_000]));
+    await evictDurableObject(relay());
+    cli.print("four\n", 700_000);
+    await eventually(() => expect(answers()).toEqual([600_000, 640_000, 700_000]));
+
+    // What it draws meanwhile is not passed on. Seen again it answers itself.
+    viewer.say({ ...alone, position: 610_000 });
+    viewer.say({ ...alone, position: 650_000, hidden: false });
+    await eventually(() => expect(answers().at(-1)).toBe(650_000));
+    cli.print("five\n", 900_000);
+    await eventually(() => expect(viewer.frames.at(-1)?.position).toBe(900_000));
+    viewer.say({ ...alone, position: 900_000 });
+    await eventually(() => expect(answers().at(-1)).toBe(900_000));
+    expect(answers()).toEqual([600_000, 640_000, 700_000, 650_000, 900_000]);
+
+    // Without a position the CLI would take it that the viewer left.
+    viewer.say({ ...alone, hidden: true });
+    viewer.say({ ...alone, hidden: false });
+    viewer.say(key);
+    await eventually(() => expect(cli.frames.at(-1)).toEqual(key));
+    expect(answers()).toEqual([600_000, 640_000, 700_000, 650_000, 900_000, 900_000]);
+    cli.socket.close(1000, "done");
+  });
+
+  it("is not the relay's for the window that takes over from a hidden one", async () => {
+    const cli = await machine();
+    const first = await watch();
+    first.say({ ...alone, hidden: true });
+    const second = await watch();
+    first.say({ ...alone, hidden: true });
+    cli.print("on\n", 500_000);
+    await eventually(() => expect(second.frames.at(-1)?.position).toBe(500_000));
+    second.say({ ...alone, position: 500_000 });
+    await eventually(() => expect(cli.frames.at(-1)).toEqual({ ...alone, position: 500_000 }));
+    expect(cli.frames).toEqual([
+      { ...open, flow: true },
+      alone,
+      { ...open, flow: true },
+      { ...alone, position: 500_000 },
+    ]);
+    cli.socket.close(1000, "done");
+  });
+
+  it("asks nothing of an older CLI when nobody sees the viewer", async () => {
+    const older = await machine({ paces: false });
+    const viewer = await watch();
+    viewer.say({ ...alone, hidden: true });
+    older.print("old\n");
+    viewer.say(key);
+    await eventually(() => expect(older.frames.at(-1)).toEqual(key));
+    expect(older.frames).toEqual([open, key]);
+    older.socket.close(1000, "done");
+  });
+
   it("ends with the machine, and a page that comes back starts over", async () => {
     const cli = await machine();
     const viewer = await watch();
@@ -257,6 +333,23 @@ describe("a viewer that is behind and answers", () => {
     await eventually(() => expect(viewer.frames).toHaveLength(2));
     expect(atob(viewer.frames[0]?.data ?? "")).toContain("64 kB of output not shown");
     expect(viewer.frames[1]).toMatchObject({ data: btoa("x".repeat(16_000)), position: 80_000 });
+    cli.socket.close(1000, "done");
+  });
+
+  it("gets less in advance while nobody sees it, and the end once somebody does", async () => {
+    const cli = await machine();
+    const viewer = await watch();
+    waiting = 1024 * 1024;
+    cli.print("one\n", 40_000);
+    await eventually(() => expect(viewer.frames).toHaveLength(1));
+    viewer.say({ ...alone, hidden: true });
+    cli.print("two\n", 80_000);
+    // The CLI is answered all the same.
+    await eventually(() => expect(cli.frames.at(-1)).toEqual({ ...alone, position: 80_000 }));
+    expect(viewer.frames).toHaveLength(1);
+    viewer.say({ ...alone, hidden: false });
+    await eventually(() => expect(viewer.frames).toHaveLength(2));
+    expect(viewer.frames[1]).toMatchObject({ data: btoa("two\n"), position: 80_000 });
     cli.socket.close(1000, "done");
   });
 });

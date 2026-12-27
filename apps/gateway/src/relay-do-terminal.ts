@@ -41,6 +41,9 @@ import {
 } from "./relay-do-terminal-sessions.js";
 import { catchUp, hasCaughtUp, sendReplay, showOutput } from "./relay-do-terminal-viewer.js";
 
+/** How much output of a hidden viewer one answer to the CLI covers. */
+const HIDDEN_STEP = 32 * 1024;
+
 type TerminalExecutorMessage =
   | TerminalOpenedMessage
   | TerminalOutputMessage
@@ -180,22 +183,28 @@ function forwardOutput(
   if (!caller || attached?.role !== "terminal") {
     return recordTerminalOutput(ctx, sessionId, data);
   }
-  const state = showOutput(ctx, caller, { ...attached, lastActivityAt: Date.now() }, message);
+  const { position } = message;
+  const now = { ...attached, lastActivityAt: Date.now(), ...(position ? { position } : {}) };
+  const state = answerFor(ctx, showOutput(ctx, caller, now, message));
   caller.serializeAttachment(state);
   const saved = recordTerminalOutput(ctx, sessionId, data);
-  return state.missed ? afterMissing(ctx, caller, state, !attached.missed, saved) : saved;
+  return state.missed ? afterMissing(ctx, caller, !attached.missed, saved) : saved;
 }
 
 /** Looks after a viewer that was not sent the last output, now or later. */
 async function afterMissing(
   ctx: DurableObjectState,
   caller: WebSocket,
-  state: TerminalCallerState,
   first: boolean,
   saved: Promise<void> | undefined,
 ): Promise<void> {
   await saved;
-  if (hasCaughtUp(ctx, caller)) caller.serializeAttachment(await catchUp(ctx, caller, state));
+  // As it is by now: the viewer may have said something meanwhile.
+  const state = attachmentOf(caller);
+  if (state?.role !== "terminal" || !state.missed) return;
+  if (hasCaughtUp(ctx, caller, state)) {
+    caller.serializeAttachment(await catchUp(ctx, caller, state));
+  }
   // Output may end here, and nothing else would look at the viewer again.
   else if (first) await scheduleWorkspaceAlarm(ctx);
 }
@@ -231,8 +240,21 @@ async function catchUpViewers(ctx: DurableObjectState): Promise<void> {
   for (const socket of ctx.getWebSockets("terminal")) {
     const state = attachmentOf(socket);
     if (state?.role !== "terminal" || state.settled || !state.missed) continue;
-    if (hasCaughtUp(ctx, socket)) socket.serializeAttachment(await catchUp(ctx, socket, state));
+    if (hasCaughtUp(ctx, socket, state))
+      socket.serializeAttachment(await catchUp(ctx, socket, state));
   }
+}
+
+/**
+ * Answers the CLI for a viewer that nobody sees. The command then goes on as
+ * fast as the relay takes its output in, however slowly the viewer draws, and
+ * not faster: what the viewer says next would wait behind all that output.
+ */
+function answerFor(ctx: DurableObjectState, state: TerminalCallerState): TerminalCallerState {
+  const { hidden, position, answered = 0 } = state;
+  if (!hidden || position === undefined || position - answered < HIDDEN_STEP) return state;
+  sendExecutorTerminalShown(ctx, state.id, position);
+  return { ...state, answered: position };
 }
 
 export async function handleTerminalCallerMessage(
@@ -251,9 +273,16 @@ export async function handleTerminalCallerMessage(
   const shown = TerminalShownMessage.safeParse(value);
   if (shown.success) {
     // Not activity: a page left alone says it as well.
-    const { sessionId, position } = shown.data;
-    if (!state.flow || sessionId !== state.id || position === undefined) return;
-    sendExecutorTerminalShown(ctx, sessionId, position);
+    const { sessionId, position, hidden } = shown.data;
+    if (!state.flow || sessionId !== state.id) return;
+    if (hidden !== undefined) {
+      socket.serializeAttachment(answerFor(ctx, { ...state, hidden, answered: 0 }));
+    }
+    // What a hidden viewer has drawn holds nothing up. Without a position the
+    // CLI would take it that the viewer left.
+    if (position !== undefined && !(hidden ?? state.hidden)) {
+      sendExecutorTerminalShown(ctx, sessionId, position);
+    }
     if (state.missed) await catchUpViewers(ctx);
     return;
   }

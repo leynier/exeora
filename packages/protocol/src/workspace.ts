@@ -233,11 +233,16 @@ export const TerminalOpenMessage = z.object({
  * The viewer has shown the output up to `position`, a number it read in a
  * `terminal.output`. Without one, which only the gateway sends, the viewer is
  * gone and is not waited for until somebody watches again.
+ *
+ * `hidden`, which only a viewer sends, says that nobody sees it from now on, or
+ * that somebody does again. It draws very slowly meanwhile, so the gateway then
+ * answers in its place, with what it has taken in.
  */
 export const TerminalShownMessage = z.object({
   type: z.literal("terminal.shown"),
   sessionId,
   position: z.number().int().min(0).optional(),
+  hidden: z.boolean().optional(),
 });
 
 export const TerminalInputMessage = z.object({
