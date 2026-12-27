@@ -528,8 +528,7 @@ fn invalid(message: impl Into<String>) -> ExeoraError {
 
 #[cfg(test)]
 mod tests {
-    use super::TerminalRegistry;
-    use super::end;
+    use super::{TerminalRegistry, end};
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use tempfile::tempdir;
     use tokio::sync::mpsc;
@@ -724,7 +723,7 @@ mod tests {
                 let (outgoing, mut incoming) = mpsc::channel(4096);
                 let session = format!("writes{number}");
                 registry
-                    .open(session.clone(), &root, 80, 24, outgoing)
+                    .open(session.clone(), &root, 80, 24, number % 2 == 0, outgoing)
                     .await
                     .unwrap();
                 tokio::spawn(async move { while incoming.recv().await.is_some() {} });
