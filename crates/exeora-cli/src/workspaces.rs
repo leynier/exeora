@@ -67,6 +67,8 @@ pub struct RemoveOutcome {
     pub entry: WorkspaceEntry,
     pub outcome: &'static str,
     pub branch_deleted: bool,
+    /// What the person has to know about a folder that is still there.
+    pub note: Option<String>,
 }
 
 pub fn resolve_project(config: &ConfigStore, selector: Option<&str>) -> Result<ProjectEntry> {
@@ -138,9 +140,10 @@ pub fn create(
     validate_slug(&slug)?;
     ensure_unique(config, project, &slug, None)?;
 
-    let destination = input
-        .path
-        .unwrap_or(config.workspace_root()?.join(&project.slug).join(&slug));
+    let destination = match input.path {
+        Some(path) => path,
+        None => free_folder(&config.workspace_root()?.join(&project.slug), &slug),
+    };
     let destination = absolute(destination)?;
     validate_destination(config, &destination)?;
     if destination.exists() {
@@ -189,6 +192,18 @@ pub fn create(
             Err(error)
         }
     }
+}
+
+/// The folder for a new workspace: named after it, or with a number behind when
+/// something is there already, such as what a removal had to leave.
+fn free_folder(parent: &Path, slug: &str) -> PathBuf {
+    let mut folder = parent.join(slug);
+    let mut number = 2;
+    while fs::symlink_metadata(&folder).is_ok() {
+        folder = parent.join(format!("{slug}-{number}"));
+        number += 1;
+    }
+    folder
 }
 
 fn current_repository_for(project: &ProjectEntry) -> Option<PathBuf> {
@@ -395,10 +410,16 @@ pub struct RemovedCheckout {
     entry: WorkspaceEntry,
     /// The branch to delete once the gateway has been told.
     branch: Option<String>,
+    /// Said about a folder that is still there.
+    note: Option<String>,
 }
 
 /// Takes the checkout away and writes down that it is gone. `leaving` runs in
 /// between, once no new call can be sent to the workspace.
+///
+/// When something appears in the folder while git deletes it, git fails and has
+/// forgotten the worktree all the same, so no later try could succeed. What is
+/// in the folder then stays, and the rest of the removal goes on.
 pub async fn remove_checkout(
     config: &mut ConfigStore,
     project: &ProjectEntry,
@@ -407,8 +428,14 @@ pub async fn remove_checkout(
     delete_branch_after: bool,
     leaving: impl Future<Output = ()>,
 ) -> Result<RemovedCheckout> {
-    let checked = entry.clone();
-    if apart(move || is_dirty(&checked)).await? && !force {
+    let (from, checked) = (project.clone(), entry.clone());
+    let (mut forgotten, dirty) = apart(move || {
+        // Nothing will be deleted then, so nothing can be lost.
+        let forgotten = forgotten_by_git(&from, &checked);
+        Ok((forgotten, !forgotten && is_dirty(&checked)?))
+    })
+    .await?;
+    if dirty && !force {
         bail!(
             "{} has uncommitted changes. Pass force: true to remove it anyway.",
             entry.slug
@@ -428,17 +455,36 @@ pub async fn remove_checkout(
     config.upsert_workspace(entry.clone());
     config.save()?;
     leaving.await;
-    let (from, removing) = (project.clone(), entry.clone());
-    if let Err(error) = apart(move || remove_git_worktree(&from, &removing, force)).await {
-        entry.sync_state = WorkspaceSyncState::Active;
-        config.upsert_workspace(entry);
-        config.save()?;
-        return Err(error);
+    if !forgotten {
+        let (from, removing) = (project.clone(), entry.clone());
+        let removal = apart(move || match remove_git_worktree(&from, &removing, force) {
+            Err(_) if forgotten_by_git(&from, &removing) => Ok(true),
+            result => result.map(|()| false),
+        });
+        match removal.await {
+            Ok(left) => forgotten = left,
+            Err(error) => {
+                entry.sync_state = WorkspaceSyncState::Active;
+                config.upsert_workspace(entry);
+                config.save()?;
+                return Err(error);
+            }
+        }
     }
+    let note = forgotten.then(|| {
+        format!(
+            "The folder {} is still there. Git no longer knows it as a workspace, so nothing that is left in it was deleted.",
+            entry.git_root.display()
+        )
+    });
     entry.sync_state = WorkspaceSyncState::PendingDelete;
     config.upsert_workspace(entry.clone());
     config.save()?;
-    Ok(RemovedCheckout { entry, branch })
+    Ok(RemovedCheckout {
+        entry,
+        branch,
+        note,
+    })
 }
 
 /// Tells the gateway that a workspace is gone, then deletes its branch when
@@ -449,7 +495,11 @@ pub async fn unregister(
     project: &ProjectEntry,
     removed: RemovedCheckout,
 ) -> Result<RemoveOutcome> {
-    let RemovedCheckout { entry, branch } = removed;
+    let RemovedCheckout {
+        entry,
+        branch,
+        note,
+    } = removed;
     let remote_removed = api
         .remove_workspace(&entry.project_id, &entry.id)
         .await
@@ -461,7 +511,12 @@ pub async fn unregister(
     let branch_deleted = match branch {
         Some(branch) => {
             let project = project.clone();
-            apart(move || delete_branch(&project, &branch)).await?;
+            let deleted = apart(move || delete_branch(&project, &branch)).await;
+            // The folder is told of also when this is where it ends.
+            deleted.map_err(|error| match &note {
+                Some(note) => anyhow!("{error}\n{note}"),
+                None => error,
+            })?;
             true
         }
         None => false,
@@ -474,6 +529,7 @@ pub async fn unregister(
             "pendingDelete"
         },
         branch_deleted,
+        note,
     })
 }
 
@@ -616,6 +672,29 @@ pub fn is_dirty(entry: &WorkspaceEntry) -> Result<bool> {
     Ok(!git_output(&entry.git_root, &["status", "--porcelain"])?.is_empty())
 }
 
+/// Whether a folder that Exeora made is there, and git itself says that it has
+/// no such worktree. No answer from git is not that answer.
+fn forgotten_by_git(project: &ProjectEntry, entry: &WorkspaceEntry) -> bool {
+    entry.managed && entry.git_root.is_dir() && unknown_to_git(project, entry).unwrap_or(false)
+}
+
+fn unknown_to_git(project: &ProjectEntry, entry: &WorkspaceEntry) -> Result<bool> {
+    let folder = fs::canonicalize(&entry.git_root)?;
+    let listed = git_output(&project.root, &["worktree", "list", "--porcelain"])?;
+    let known = parse_worktree_porcelain(&listed).into_iter().any(|item| {
+        item.path == entry.git_root || fs::canonicalize(&item.path).is_ok_and(|path| path == folder)
+    });
+    // The list ends such a path early.
+    if known || entry.git_root.to_string_lossy().contains('\n') {
+        return Ok(false);
+    }
+    // A repository that is gone can lie inside another one, which would answer
+    // in its place. The workspace has the project where its repository has it.
+    let top = git_path(&project.root, &["rev-parse", "--show-toplevel"])?;
+    let place = entry.root.strip_prefix(&entry.git_root)?;
+    Ok(fs::canonicalize(top)?.join(place) == fs::canonicalize(&project.root)?)
+}
+
 pub fn remove_git_worktree(
     project: &ProjectEntry,
     entry: &WorkspaceEntry,
@@ -740,14 +819,14 @@ fn git_checked(cwd: &Path, args: &[String]) -> Result<()> {
 mod tests {
     use super::{
         CreateWorkspace, adopt_registration, attach, create, discover, is_dirty, path_for_branch,
-        persist, remove_git_worktree, slugify,
+        persist, record, remove, remove_git_worktree, slugify,
     };
     use crate::{
-        config::{ConfigStore, ProjectEntry, WorkspaceSyncState},
+        config::{ConfigStore, ProjectEntry, WorkspaceEntry, WorkspaceSyncState},
         testing::{Gateway, git},
     };
     use serde_json::json;
-    use std::fs;
+    use std::{fs, path::Path};
     use tempfile::tempdir;
 
     #[test]
@@ -1051,5 +1130,157 @@ mod tests {
         adopt_registration(&mut entry, &stored("fix-login-desktop", "Fix login"));
         assert_eq!(entry.slug, "fix-login-desktop");
         assert_eq!(entry.name, "Fix login");
+    }
+
+    /// A workspace in the folder that Exeora chose, known to a gateway.
+    async fn removable(temp: &Path) -> (ConfigStore, ProjectEntry, WorkspaceEntry, Gateway) {
+        let (mut config, made) = pending_workspace(temp);
+        let project = config.data().projects[0].clone();
+        remove_git_worktree(&project, &made, true).expect("remove");
+        config.data_mut().workspace_root = Some(temp.join("workspaces"));
+        let mut entry = create(&config, &project, again()).expect("workspace");
+        entry.sync_state = WorkspaceSyncState::Active;
+        record(&mut config, &entry).expect("record");
+        let gateway = Gateway::start(|_, _, _| (200, json!({ "removed": true }))).await;
+        (config, project, entry, gateway)
+    }
+
+    fn again() -> CreateWorkspace {
+        CreateWorkspace {
+            branch: "fix/login".to_owned(),
+            from: None,
+            reuse_existing_branch: true,
+            name: None,
+            slug: None,
+            path: None,
+            source: None,
+        }
+    }
+
+    /// What a removal leaves when a file appears while git deletes the folder.
+    fn forget(project: &ProjectEntry, entry: &WorkspaceEntry) {
+        remove_git_worktree(project, entry, true).expect("remove");
+        fs::create_dir(&entry.git_root).expect("folder");
+        fs::write(entry.git_root.join("saved.txt"), "mine\n").expect("file");
+    }
+
+    #[tokio::test]
+    async fn a_removal_that_git_left_half_done_ends_and_its_folder_stays() {
+        let temp = tempdir().expect("temp directory");
+        let (mut config, project, entry, gateway) = removable(temp.path()).await;
+        let api = gateway.api().await;
+        forget(&project, &entry);
+        // One around it answers in the folder, with changes of its own.
+        git(temp.path(), &["init"]);
+        let saved = entry.git_root.join("saved.txt");
+
+        let outcome = remove(&mut config, &api, &project, entry.clone(), false, false)
+            .await
+            .expect("removed");
+
+        assert_eq!(outcome.outcome, "removed");
+        assert!(!outcome.branch_deleted);
+        let note = outcome.note.expect("a note");
+        assert!(note.contains(&entry.git_root.display().to_string()));
+        assert!(note.contains("nothing that is left in it was deleted"));
+        assert_eq!(fs::read_to_string(&saved).expect("kept"), "mine\n");
+        assert!(config.data().workspaces.is_empty());
+        assert_eq!(gateway.received().len(), 1);
+
+        // The branch is there, and so is the name.
+        let next = create(&config, &project, again()).expect("the same again");
+        assert_eq!(next.slug, entry.slug);
+        assert_eq!(
+            next.git_root,
+            entry.git_root.with_file_name("fix-login-2"),
+            "beside what was left"
+        );
+        assert!(next.root.join("tracked.txt").is_file());
+        assert_eq!(fs::read_to_string(&saved).expect("kept"), "mine\n");
+
+        // Its branch goes only when that was asked for, and is refused as ever.
+        forget(&project, &next);
+        git(&project.root, &["checkout", "--quiet", "fix/login"]);
+        let refused = remove(&mut config, &api, &project, next.clone(), false, true)
+            .await
+            .err()
+            .expect("git keeps a branch that is checked out")
+            .to_string();
+        assert!(refused.starts_with("git branch -d"), "{refused}");
+        assert!(refused.contains(&next.git_root.display().to_string()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_removal_ends_at_the_first_try_when_git_cannot_delete_a_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempdir().expect("temp directory");
+        let (mut config, project, entry, gateway) = removable(temp.path()).await;
+        let api = gateway.api().await;
+        let closed = entry.git_root.join("closed");
+        fs::create_dir(&closed).expect("folder");
+        fs::write(closed.join("kept.txt"), "kept\n").expect("file");
+        let allow = |mode| fs::set_permissions(&closed, fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o555);
+
+        let outcome = remove(&mut config, &api, &project, entry.clone(), true, true).await;
+        allow(0o755);
+
+        let outcome = outcome.expect("removed");
+        assert_eq!(outcome.outcome, "removed");
+        assert!(outcome.branch_deleted);
+        assert!(outcome.note.is_some());
+        assert!(closed.join("kept.txt").exists());
+        assert!(config.data().workspaces.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_removal_fails_as_before_unless_git_says_that_it_forgot_the_folder() {
+        type Break = fn(&ProjectEntry, &mut WorkspaceEntry);
+        let cases: [(&str, Break); 5] = [
+            ("changes are there", |_, entry| {
+                fs::write(entry.git_root.join("new.txt"), "new\n").unwrap();
+            }),
+            ("git still lists it", |_, entry| {
+                fs::remove_file(entry.git_root.join(".git")).unwrap();
+            }),
+            ("Exeora did not make it", |project, entry| {
+                forget(project, entry);
+                entry.managed = false;
+            }),
+            ("the repository is gone", |project, entry| {
+                forget(project, entry);
+                fs::rename(project.root.join(".git"), project.root.join("gone")).unwrap();
+            }),
+            ("another repository answers", |project, entry| {
+                forget(project, entry);
+                fs::rename(project.root.join(".git"), project.root.join("gone")).unwrap();
+                git(project.root.parent().unwrap(), &["init"]);
+            }),
+        ];
+        for (what, broken) in cases {
+            let temp = tempdir().expect("temp directory");
+            let (mut config, project, mut entry, gateway) = removable(temp.path()).await;
+            let api = gateway.api().await;
+            broken(&project, &mut entry);
+            record(&mut config, &entry).expect("record");
+            for force in [false, true] {
+                // Forced, git deletes what was only changed.
+                if force && what == "changes are there" {
+                    continue;
+                }
+                let outcome =
+                    remove(&mut config, &api, &project, entry.clone(), force, false).await;
+                assert!(outcome.is_err(), "{what}, {force}");
+                assert!(entry.git_root.exists(), "{what}, {force}");
+                assert_eq!(
+                    config.data().workspaces[0].sync_state,
+                    WorkspaceSyncState::Active,
+                    "{what}, {force}"
+                );
+            }
+            assert!(gateway.received().is_empty(), "{what}");
+        }
     }
 }

@@ -122,6 +122,12 @@ export const RemoveWorkspaceOutput = z.object({
   workspace: WorkspaceSummary,
   outcome: z.enum(["removed", "pendingDelete"]),
   branchDeleted: z.boolean(),
+  note: z
+    .string()
+    .optional()
+    .describe(
+      "Set when the folder could not be deleted: where it is, and that its files are kept.",
+    ),
 });
 
 export const WORKSPACE_TOOL_DEFINITIONS = {
