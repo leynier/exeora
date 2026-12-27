@@ -18,6 +18,11 @@ use axum::{
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 
+/// How long a dial that is under way is left alone. It answers a wake request
+/// as well as a new one would, unless nothing comes of it; past this the
+/// connection is asked for again, with time left to make it.
+pub(crate) const DIAL_PATIENCE: Duration = Duration::from_secs(3);
+
 type Reply = (
     StatusCode,
     [(axum::http::HeaderName, &'static str); 1],
@@ -55,7 +60,7 @@ pub async fn serve(runtime: Arc<CloudRuntime>, json_output: bool) -> anyhow::Res
     Ok(())
 }
 
-async fn wake(State(runtime): State<Arc<CloudRuntime>>) -> Reply {
+pub(crate) async fn wake(State(runtime): State<Arc<CloudRuntime>>) -> Reply {
     let started = tokio::time::Instant::now();
     let mut link = runtime.link();
     let connected_epoch = match *link.borrow() {
@@ -72,8 +77,6 @@ async fn wake(State(runtime): State<Arc<CloudRuntime>>) -> Reply {
         // The tick would have dropped the socket for this pause, and now
         // will not. It is dropped from here, whatever was asked a moment ago.
         runtime.reconnect_now();
-    } else if forced {
-        runtime.request_reconnect();
     }
     runtime.keepalive.touch();
 
@@ -83,8 +86,33 @@ async fn wake(State(runtime): State<Arc<CloudRuntime>>) -> Reply {
         (LinkState::Connected { .. }, None, true) => true,
         _ => false,
     };
-    let waited = tokio::time::timeout(Duration::from_millis(WAKE_TIMEOUT_MS), link.wait_for(ready));
-    let connected = waited.await.is_ok_and(|result| result.is_ok());
+    let connecting = async {
+        let patience = tokio::time::sleep(DIAL_PATIENCE);
+        tokio::pin!(patience);
+        loop {
+            let state = *link.borrow_and_update();
+            if ready(&state) {
+                return true;
+            }
+            // The loop waits before it dials again, and need not.
+            if matches!(state, LinkState::Down) {
+                runtime.request_reconnect();
+            }
+            tokio::select! {
+                changed = link.changed() => {
+                    if changed.is_err() {
+                        return false;
+                    }
+                }
+                _ = &mut patience, if !patience.is_elapsed() => {
+                    runtime.request_reconnect();
+                }
+            }
+        }
+    };
+    let connected = tokio::time::timeout(Duration::from_millis(WAKE_TIMEOUT_MS), connecting)
+        .await
+        .unwrap_or(false);
     let waited_ms = started.elapsed().as_millis() as u64;
     runtime.report_wake(connected, forced, waited_ms);
     if connected {
