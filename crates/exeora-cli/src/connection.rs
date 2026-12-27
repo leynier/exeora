@@ -1080,14 +1080,21 @@ async fn spawn_tool_call(
         // stop everything running in it. The gateway asks what the checkout
         // holds only after this answer, and a command still writing would
         // make that answer stale before it was acted on.
-        if matches!(tool, ToolName::DetachWorkspace | ToolName::RemoveWorkspace) {
+        let leaving = matches!(tool, ToolName::DetachWorkspace | ToolName::RemoveWorkspace);
+        if leaving {
             stop_root(&in_flight, &engine, &workspace, &mcp, &root).await;
         }
-        let _ = outgoing.send(result_frame(
-            &request_id,
-            started,
-            Ok(json!({ "verdict": "allowed" })),
-        ));
+        // Not in the loop that every other terminal waits for.
+        tokio::spawn(async move {
+            if leaving {
+                workspace.wait_for_shells(&root).await;
+            }
+            let _ = outgoing.send(result_frame(
+                &request_id,
+                started,
+                Ok(json!({ "verdict": "allowed" })),
+            ));
+        });
         return;
     }
 
@@ -1140,7 +1147,12 @@ async fn spawn_tool_call(
                 arguments,
                 expires_at,
                 cancel,
-                stop_root(&in_flight, &engine, &workspace, &mcp, &root),
+                async {
+                    stop_root(&in_flight, &engine, &workspace, &mcp, &root).await;
+                    if matches!(tool, ToolName::RemoveWorkspace) {
+                        workspace.wait_for_shells(&root).await;
+                    }
+                },
             )
             .await
         } else {

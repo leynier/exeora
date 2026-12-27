@@ -10,9 +10,6 @@
 //!
 //! Nobody else is sent anything. What a person left running on purpose shares
 //! its group with other processes in ways that only they know.
-//!
-//! A shell that wants no hangup ends at the end of the keys, and that comes with
-//! an Enter. A line that nobody ended must not run by it, so it is cleared first.
 
 use portable_pty::{Child, ChildKiller, MasterPty};
 use std::{
@@ -31,45 +28,32 @@ const LOOK_AGAIN: Duration = Duration::from_millis(1);
 
 /// How many hangups still wait.
 static WAITING: AtomicUsize = AtomicUsize::new(0);
-/// How many shells were closed and may still end by their hangup.
-static ENDING: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(unix)]
-struct Counted(&'static AtomicUsize);
+struct Waiting;
 
 #[cfg(unix)]
-impl Counted {
-    fn new(count: &'static AtomicUsize) -> Self {
-        count.fetch_add(1, Ordering::AcqRel);
-        Self(count)
+impl Waiting {
+    fn new() -> Self {
+        WAITING.fetch_add(1, Ordering::AcqRel);
+        Self
     }
 }
 
 #[cfg(unix)]
-impl Drop for Counted {
+impl Drop for Waiting {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-fn wait_for_none(count: &AtomicUsize, at_most: Duration) {
-    let started = Instant::now();
-    while count.load(Ordering::Acquire) > 0 && started.elapsed() < at_most {
-        std::thread::sleep(LOOK_AGAIN);
+        WAITING.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
 /// Before the process ends without a wait for its threads: until the hangups
 /// are out, which is at once when no terminal was just closed.
 pub fn finish() {
-    wait_for_none(&WAITING, 2 * AT_MOST);
-}
-
-/// Before a folder is removed: until the shells that were just closed have
-/// ended, or have had their hangup for a while and want none. They would go on
-/// writing into it. A busy machine may need longer than the waits say.
-pub(crate) fn wait_for_shells() {
-    wait_for_none(&ENDING, 10 * AT_MOST);
+    let started = Instant::now();
+    while WAITING.load(Ordering::Acquire) > 0 && started.elapsed() < 2 * AT_MOST {
+        std::thread::sleep(LOOK_AGAIN);
+    }
 }
 
 /// Hangs up the shell of a terminal.
@@ -78,8 +62,8 @@ pub(crate) struct Closing {
     /// The keys end with the terminal, and their end ends a shell at its prompt
     /// as well. That must not come before the hangup, which its jobs get too.
     keys: Arc<dyn Any + Send + Sync>,
-    /// Let go of soon after the hangup. While anybody has the terminal open and
-    /// nobody reads it, a command that prints would wait for ever.
+    /// Let go of with the hangup. While anybody has the terminal open and nobody
+    /// reads it, a command that prints would wait for ever.
     #[cfg(unix)]
     terminal: Option<Arc<unix::Terminal>>,
 }
@@ -155,21 +139,14 @@ impl Shell {
         }
     }
 
-    fn hang_up(&self) -> Result<()> {
-        self.lock().as_mut().map_or(Ok(()), |killer| killer.kill())
+    /// Whether the shell has ended.
+    pub(crate) fn is_over(&self) -> bool {
+        // Without a hangup the system ends it at once.
+        cfg!(not(unix)) || self.lock().is_none()
     }
 
-    /// Until the shell has ended, or has had enough time for it.
-    #[cfg(unix)]
-    fn ends(&self) -> bool {
-        let started = Instant::now();
-        while started.elapsed() < AT_MOST {
-            if self.lock().is_none() {
-                return true;
-            }
-            std::thread::sleep(LOOK_AGAIN);
-        }
-        false
+    fn hang_up(&self) -> Result<()> {
+        self.lock().as_mut().map_or(Ok(()), |killer| killer.kill())
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<Box<dyn ChildKiller + Send + Sync>>> {
@@ -194,18 +171,13 @@ impl ChildKiller for Closing {
         #[cfg(unix)]
         if let Some(terminal) = self.terminal.take() {
             let (shell, keys) = (self.shell(), self.keys.clone());
-            let (waiting, ending) = (Counted::new(&WAITING), Counted::new(&ENDING));
+            let waiting = Waiting::new();
             let later = std::thread::Builder::new().spawn(move || {
                 unix::wait_until_handed_over(|| terminal.foreground());
-                let _ = shell.hang_up();
-                drop(waiting);
-                let ended = shell.ends();
-                drop(ending);
-                if !ended {
-                    terminal.clear_line();
-                }
                 drop(terminal);
+                let _ = shell.hang_up();
                 drop(keys);
+                drop(waiting);
             });
             if later.is_ok() {
                 return Ok(());
@@ -267,59 +239,16 @@ mod unix {
         /// line and has the terminal itself: it is about to start a command, or
         /// busy with something of its own. At its prompt it reads key by key.
         pub(super) fn foreground(&self) -> Option<libc::pid_t> {
-            // SAFETY: the descriptor is open.
-            let group = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
-            let between = group == self.shell
-                && self
-                    .settings()
-                    .is_some_and(|settings| settings.c_lflag & libc::ICANON != 0);
-            (!between).then_some(group)
-        }
-
-        fn settings(&self) -> Option<libc::termios> {
-            let mut settings = MaybeUninit::<libc::termios>::uninit();
+            let terminal = self.master.as_raw_fd();
+            let mut state = MaybeUninit::<libc::termios>::uninit();
             // SAFETY: the descriptor is open, there is room for the answer, and
             // it is only read when the call has filled it in.
             unsafe {
-                (libc::tcgetattr(self.master.as_raw_fd(), settings.as_mut_ptr()) == 0)
-                    .then(|| settings.assume_init())
-            }
-        }
-
-        /// Clears what is typed and has no Enter yet. The key that does it ends
-        /// at the cursor or is part of a pasted text, so a shell at its prompt
-        /// gets a Ctrl+C behind it. Nobody else does: it may be about to save.
-        pub(super) fn clear_line(&self) {
-            let Some(settings) = self.settings() else {
-                return;
-            };
-            self.press(settings.c_cc[libc::VKILL]);
-            wait_until_handed_over(|| self.foreground());
-            if self.foreground() == Some(self.shell) {
-                self.press(settings.c_cc[libc::VINTR]);
-                // The shell drops a key that comes too soon behind it.
-                wait_until_handed_over(|| self.foreground());
-            }
-        }
-
-        /// Only when there is room for the key: this never waits for a program
-        /// that does not read.
-        fn press(&self, key: libc::cc_t) {
-            let terminal = self.master.as_raw_fd();
-            let mut room = libc::pollfd {
-                fd: terminal,
-                events: libc::POLLOUT,
-                revents: 0,
-            };
-            // SAFETY: the descriptor is open, and both only read or fill in what
-            // is on the stack here.
-            unsafe {
-                if key != libc::_POSIX_VDISABLE
-                    && libc::poll(&mut room, 1, 0) == 1
-                    && room.revents & libc::POLLOUT != 0
-                {
-                    libc::write(terminal, (&raw const key).cast(), 1);
-                }
+                let group = libc::tcgetpgrp(terminal);
+                let between = group == self.shell
+                    && libc::tcgetattr(terminal, state.as_mut_ptr()) == 0
+                    && state.assume_init().c_lflag & libc::ICANON != 0;
+                (!between).then_some(group)
             }
         }
     }
@@ -438,35 +367,28 @@ mod tests {
     /// The end of the keys comes with an Enter, and a shell that wants no hangup
     /// is still there to read it.
     #[tokio::test]
-    async fn a_line_that_nobody_ended_never_runs() {
+    async fn half_a_line_never_runs() {
         const WHOLE: &str = "ran-abcdefghijklmnopqrstuvwxyz";
-        let line = format!("echo > {WHOLE}");
-        // Not ended, with the cursor back in it, and pasted with an Enter in it.
-        let back = format!("{line}{}", "\x1b[D".repeat(9));
-        let pasted = format!("\x1b[200~{line}\r{line}");
-        // One key after another, so that closing finds some of them waiting.
-        let typed: Vec<_> = format!("\x03{line}\r").chars().map(String::from).collect();
-        let mut forms = vec![(vec![line], false), (vec![back], false)];
-        forms.extend((0..12).map(|_| (typed.clone(), true)));
+        // One key after another behind a Ctrl+C, so that closing finds some of
+        // them waiting.
+        let typed: Vec<_> = format!("\x03echo > {WHOLE}\r")
+            .chars()
+            .map(String::from)
+            .collect();
         let mut terminals = tokio::task::JoinSet::new();
         for shell in shells() {
-            let mut forms = forms.clone();
-            // The bash of a mac is too old to know what was pasted.
-            if shell == "zsh" || cfg!(target_os = "linux") {
-                forms.push((vec![pasted.clone()], false));
-            }
-            for (number, (keys, may_run)) in forms.into_iter().enumerate() {
+            for number in 0..16_u64 {
+                let typed = typed.clone();
                 terminals.spawn(async move {
                     let directory = tempdir().unwrap();
                     let terminal = Terminal::open_with(shell, directory.path());
                     terminal.type_line("trap '' HUP; echo > ready");
                     wait_for(&directory.path().join("ready")).await;
                     tokio::time::sleep(Duration::from_millis(300)).await;
-                    for key in &keys {
+                    for key in &typed {
                         terminal.type_keys(key);
                     }
-                    let wait = if may_run { 9 * number as u64 } else { 200 };
-                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                    tokio::time::sleep(Duration::from_millis(7 * number)).await;
                     let over = tokio::time::timeout(LIFETIME, terminal.close()).await;
                     assert!(over.is_ok(), "{shell} {number} is still there");
                     let files = std::fs::read_dir(directory.path()).unwrap();
@@ -475,13 +397,97 @@ mod tests {
                         .filter(|name| !name.starts_with('.') && name != "ready")
                         .collect();
                     assert!(
-                        ran.is_empty() || (may_run && ran == [WHOLE]),
+                        ran.is_empty() || ran == [WHOLE],
                         "{shell} {number} ran {ran:?}"
                     );
                 });
             }
         }
         terminals.join_all().await;
+    }
+
+    /// Longer than anything here waits, and without a program that would have
+    /// the terminal meanwhile: it looks as if the shell were at its prompt.
+    #[tokio::test]
+    async fn a_shell_that_saves_as_it_ends_has_the_time_for_it() {
+        let save = "e=$((SECONDS+2)); while [ $SECONDS -lt $e ]; do :; done; echo > saved";
+        let mut terminals = tokio::task::JoinSet::new();
+        for shell in shells() {
+            let mut forms = vec![format!("trap '{save}' EXIT")];
+            // Bash ends at its prompt without a look at a trap for the hangup.
+            if shell == "zsh" {
+                forms.push(format!("trap '{save}; exit' HUP"));
+                forms.push(format!("zshexit() {{ {save} }}"));
+            }
+            for form in forms {
+                terminals.spawn(async move {
+                    let directory = tempdir().unwrap();
+                    let terminal = Terminal::open_with(shell, directory.path());
+                    terminal.type_line(&format!("{form}; echo > ready"));
+                    wait_for(&directory.path().join("ready")).await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    terminal.close();
+                    wait_for(&directory.path().join("saved")).await;
+                });
+            }
+        }
+        terminals.join_all().await;
+    }
+
+    /// A program in front that saves what was typed into it: closing types
+    /// nothing but the end of the keys.
+    #[tokio::test]
+    async fn a_program_in_front_keeps_what_was_typed_into_it() {
+        let directory = tempdir().unwrap();
+        let shell = Terminal::open(directory.path());
+        shell.type_line("trap '' HUP; stty raw -echo; echo > ready; cat > typed; echo > over");
+        wait_for(&directory.path().join("ready")).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        shell.type_keys("not saved yet");
+        while std::fs::read(directory.path().join("typed")).is_ok_and(|typed| typed.is_empty()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let typed = directory.path().join("typed");
+        shell.close();
+        let ended = Instant::now();
+        while std::fs::read(&typed).unwrap().len() < "not saved yet\n\x04".len() {
+            assert!(ended.elapsed() < LIFETIME);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Long enough for a key that would come late.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(std::fs::read(&typed).unwrap(), b"not saved yet\n\x04");
+    }
+
+    /// The same with the program that people use for it, where there is one.
+    #[tokio::test]
+    async fn vim_keeps_a_line_that_was_not_saved() {
+        let vim = ["/usr/bin/vim", "/bin/vim"];
+        let Some(vim) = vim.into_iter().find(|file| Path::new(file).exists()) else {
+            return;
+        };
+        let directory = tempdir().unwrap();
+        let shell = Terminal::open(directory.path());
+        let line = format!("trap '' HUP; {vim} -N -u NONE -c 'call writefile([], \"ready\")' note");
+        shell.type_line(&line);
+        wait_for(&directory.path().join("ready")).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        shell.type_keys("inot saved yet");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        shell.close();
+        // What it leaves behind to recover the text from.
+        let file = directory.path().join(".note.swp");
+        let closed = Instant::now();
+        let kept = || {
+            let kept = std::fs::read(&file).unwrap_or_default();
+            kept.windows(13).any(|part| part == b"not saved yet")
+        };
+        while !kept() {
+            assert!(closed.elapsed() < LIFETIME, "the line is gone");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(kept(), "the line is gone");
     }
 
     /// A program that reads nothing and wants no hangup: the text that waits for
@@ -493,11 +499,12 @@ mod tests {
         shell.type_line("trap '' HUP; stty raw; echo > ready; sleep 5");
         wait_for(&directory.path().join("ready")).await;
         for paste in [
-            "x".repeat(96_000),
-            format!("\x1b[200~{}", "x\r".repeat(9_000)),
+            format!("# {}", "x".repeat(90_000)),
+            format!("\x1b[200~{}\x1b[201~", ":\r".repeat(9_000)),
         ] {
             shell.type_keys(&paste);
         }
+        shell.type_keys("\r");
         tokio::time::sleep(Duration::from_millis(100)).await;
         let terminal = Arc::downgrade(shell.closing.terminal.as_ref().unwrap());
         let over = shell.close();
@@ -613,7 +620,8 @@ mod tests {
             });
             let input = pair.master.take_writer().unwrap();
             let mode = mode_of(pair.master.as_ref());
-            let mut writer = Keys::new(input, mode, Printed::default());
+            let room = crate::workspace::line::room_of(pair.master.as_ref());
+            let mut writer = Keys::new(input, mode, Printed::default()).with_room(room);
             let gone = writer.over();
             let (keys, typed) = channel();
             std::thread::spawn(move || writer.run(&typed));
