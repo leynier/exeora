@@ -1,188 +1,19 @@
 name: CI
 
+# Throwaway: only the measurement on macOS. Never to be merged.
 on:
   pull_request:
-  # release-cli.yml and release-extension.yml call this before publishing.
-  # deploy.yml calls it before applying migrations or shipping the Worker.
-  workflow_call:
-    inputs:
-      cli-platforms:
-        description: Run the CLI's tests on macOS and Windows too.
-        type: boolean
-        default: true
 
-# Not on push to main. Pull requests run this file, and the release and deploy
-# workflows call it. Running this file both on push and from Deploy used to
-# cancel one of the two runs.
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
-# Checking out the code is all this workflow asks of the token. Callers grant no
-# more than this, so a reusable-workflow call cannot widen it either.
 permissions:
   contents: read
 
 jobs:
-  installers:
+  close-probe:
     strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Exercise Unix platform routing and checksums
-        if: runner.os == 'Linux'
-        run: sh scripts/test-installers.sh
-
-      - name: Exercise the Exeora Cloud bootstrap
-        if: runner.os == 'Linux'
-        run: bash scripts/test-cloud-bootstrap.sh
-
-      - name: Exercise the Exeora Cloud toolset
-        if: runner.os == 'Linux'
-        run: bash scripts/test-cloud-tools.sh
-
-      - name: Parse the PowerShell installer
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: "[scriptblock]::Create((Get-Content -Raw install.ps1)) | Out-Null"
-
-      - name: Test Windows installer architecture detection
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./scripts/test-installers.ps1
-
-  # The JavaScript half. The Rust one is a job of its own: on one machine each
-  # slowed the other down.
-  check:
-    runs-on: ubuntu-latest
-    # A test runner that never exits (it happened once, after every file had
-    # passed) must not hold a deploy for the six hours GitHub allows by default.
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version-file: .node-version
-          check-latest: true
-
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: latest
-
-      - name: Install
-        run: bun install --frozen-lockfile
-
-      # They only read the tree, so they share the wait.
-      - parallel:
-          - name: Lint and format
-            run: bun run check
-
-          - name: File length
-            run: bun run check:file-length
-
-          - name: Typecheck
-            run: bun run typecheck
-
-      # The gateway's tests run under workerd, which needs the wrangler config
-      # to resolve bindings. It reads .dev.vars for secrets, so a placeholder
-      # file is enough: no test touches a real credential.
-      - name: Prepare test secrets
-        run: |
-          cat > apps/gateway/.dev.vars <<'EOF'
-          EXEORA_BASE_URL=http://localhost:8787
-          GITHUB_CLIENT_ID=ci-placeholder
-          GITHUB_CLIENT_SECRET=ci-placeholder
-          GOOGLE_CLIENT_ID=ci-placeholder
-          GOOGLE_CLIENT_SECRET=ci-placeholder
-          COOKIE_SECRET=ci-placeholder-cookie-secret
-          REQUEST_STATE_SECRET=ci-placeholder-request-state-secret-32-bytes
-          EOF
-
-      # Before the tests, not after: the gateway serves the built site through
-      # its ASSETS binding, and the tests that cover that read the real files.
-      - name: Build
-        run: bun run --cwd apps/web build
-
-      # Built on every change, not only on release: it imports the dashboard's
-      # screens, so a change there can break it without touching its folder.
-      - name: Build the Chrome extension
-        run: bun run --cwd apps/extension build
-
-      - name: Test
-        run: bun run test
-
-      # The test pool brings an older workerd, which does not tell how much
-      # waits in a socket. The limit of terminal output needs it.
-      - name: Test the terminal limit on wrangler's runtime
-        run: |
-          MINIFLARE_WORKERD_PATH="$(bun scripts/wrangler-workerd.ts)"
-          export MINIFLARE_WORKERD_PATH
-          bunx vitest run --project gateway apps/gateway/src/relay-do-terminal-viewer.workers.test.ts
-
-  rust:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version-file: .node-version
-          check-latest: true
-
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: latest
-
-      - name: Install
-        run: bun install --frozen-lockfile
-
-      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
-        with:
-          components: rustfmt, clippy
-          # The step below stores the same files.
-          cache: false
-
-      # Under the name it had when this was a part of `check`.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: check
-          add-job-id-key: "false"
-
-      # First: the Rust tests embed contract.json, which this regenerates.
-      - name: Verify generated Rust protocol contract
-        run: |
-          bun run protocol:rust
-          git diff --exit-code -- crates/exeora-cli/protocol crates/exeora-cli/src/generated
-
-      - name: Check CLI
-        run: |
-          cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
-          # Compiled, never run. The bench profile would link each of them with
-          # full link-time optimization, which takes longer than all the rest.
-          cargo bench --workspace --no-run --profile dev
-
-  # Skipped where the caller ships no CLI: a macOS runner can take longer to get
-  # than all the rest, and the pull request has been through here.
-  cli-platforms:
-    if: github.event_name == 'pull_request' || inputs.cli-platforms
-    strategy:
-      # Each system says what it finds, whatever happens on the other.
       fail-fast: false
       matrix:
-        os: [macos-15, windows-latest]
+        os: [macos-15]
+        shell: [bash, zsh]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -190,10 +21,6 @@ jobs:
         with:
           persist-credentials: false
 
-      # GitHub-hosted macOS images pre-tap aws/tap. Homebrew 6 requires
-      # explicit trust for third-party taps, so every brew call — including
-      # `brew install bash` inside setup-rust-toolchain — annotates the job.
-      # We do not use that tap; drop it before any brew call.
       - name: Untap unused Homebrew aws/tap
         if: runner.os == 'macOS'
         env:
@@ -212,5 +39,15 @@ jobs:
         with:
           key: ${{ matrix.os }}
 
-      - name: Test native CLI
-        run: cargo test --locked -p exeora-cli --no-fail-fast
+      - name: Tests of closing and keys, five times
+        run: |
+          for turn in 1 2 3 4 5; do
+            cargo test --locked -p exeora-cli --lib -- workspace::closing workspace::keys workspace::terminal
+          done
+
+      - name: Both rules at the same time
+        if: always()
+        env:
+          CLOSE_SHELLS: ${{ matrix.shell }}
+          CLOSE_MINUTES: "20"
+        run: cargo test --locked -p exeora-cli --lib -- workspace::close_probe::both --exact --ignored --nocapture

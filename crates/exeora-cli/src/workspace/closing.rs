@@ -96,6 +96,10 @@ struct Inner {
     number: Option<libc::pid_t>,
 }
 
+fn main_rule() -> bool {
+    std::env::var_os("CLOSE_RULE").is_some_and(|rule| rule == "main")
+}
+
 impl Closing {
     pub(crate) fn new(
         shell: &(dyn Child + Send + Sync),
@@ -117,6 +121,8 @@ impl Closing {
             keys: Arc::new(keys),
             #[cfg(unix)]
             terminal: number
+                // Only in this probe: main keeps no copy of the terminal.
+                .filter(|_| !main_rule())
                 .and_then(|shell| unix::Terminal::of(shell, master))
                 .map(Arc::new),
         }
@@ -135,7 +141,9 @@ impl Shell {
         if let Some(number) = self.0.number {
             unix::wait_for(number);
             self.lock().take();
-            self.0.over.set();
+            if !main_rule() {
+                self.0.over.set();
+            }
         }
     }
 
@@ -161,6 +169,10 @@ impl ChildKiller for Closing {
     /// Whoever closes the terminal does not wait for any of this. No more keys
     /// are written from here on.
     fn kill(&mut self) -> Result<()> {
+        // Only in this probe: main's rule.
+        if main_rule() {
+            return self.shell.hang_up();
+        }
         self.shell.0.over.set();
         #[cfg(unix)]
         if let Some(terminal) = self.terminal.take() {
@@ -269,7 +281,6 @@ mod tests {
     use crate::workspace::keys::{Keys, Printed, Typed, mode_of};
     use portable_pty::{Child, ChildKiller, CommandBuilder, PtySize, native_pty_system};
     use std::{
-        cell::Cell,
         io::Read,
         path::Path,
         sync::{
@@ -371,25 +382,22 @@ mod tests {
 
     #[test]
     fn the_hangup_waits_for_the_shell_but_not_for_ever() {
-        let look = Duration::from_millis(1);
-        // Who has the terminal at each look, and how long that takes at least.
-        type Looks = fn(u32) -> Option<libc::pid_t>;
+        let ms = Duration::from_millis;
+        // Who has the terminal after how many milliseconds, and how long the
+        // wait takes at least. A system can sleep longer than it was asked to.
+        type Looks = fn(u128) -> Option<libc::pid_t>;
         let cases: [(Looks, Duration); 4] = [
             (|_| Some(1), QUIET),
-            (|look| (look > 30).then_some(2), 30 * look + QUIET),
+            (|after| (after >= 30).then_some(2), ms(30) + QUIET),
             (
-                |look| Some(if look > 10 { 2 } else { 1 }),
-                10 * look + QUIET,
+                |after| Some(if after >= 10 { 2 } else { 1 }),
+                ms(10) + QUIET,
             ),
-            (|look| (look > 5000).then_some(2), AT_MOST),
+            (|after| (after >= 5000).then_some(2), AT_MOST),
         ];
         for (number, (foreground, at_least)) in cases.into_iter().enumerate() {
-            let looks = Cell::new(0);
             let started = Instant::now();
-            wait_until_handed_over(|| {
-                looks.set(looks.get() + 1);
-                foreground(looks.get())
-            });
+            wait_until_handed_over(|| foreground(started.elapsed().as_millis()));
             let took = started.elapsed();
             assert!(took >= at_least, "{number} {took:?}");
             assert!(took < Duration::from_secs(3), "{number} {took:?}");

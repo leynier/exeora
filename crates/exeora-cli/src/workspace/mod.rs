@@ -1,4 +1,6 @@
 pub mod clone;
+#[cfg(all(test, unix))]
+mod close_probe;
 mod closing;
 mod files;
 mod git;
