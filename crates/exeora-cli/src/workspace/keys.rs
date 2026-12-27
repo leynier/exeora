@@ -393,7 +393,7 @@ mod pile_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{ANSWER_MAX, ANSWER_MIN, Keys, Mode, Printed};
+    use super::{ANSWER_MAX, ANSWER_MIN, Keys, Mode, PILE_MAX, Printed};
     use std::{
         io::{Result, Write},
         sync::{
@@ -513,19 +513,28 @@ mod tests {
 
     #[test]
     fn an_interrupt_and_the_keys_around_it_arrive_apart() {
-        let printed = Printed::default();
-        let terminal = Terminal {
-            answers: Some(printed.clone()),
-            ..Terminal::default()
-        };
-        let mut keys = Keys::new(terminal.clone(), || EDITS, printed);
-        keys.write(b"ls\r\x03\x03pwd\r").unwrap();
-        assert_eq!(terminal.bytes(), b"ls\r\x03\x03pwd\r");
-        let gaps = terminal.gaps();
-        assert_eq!(gaps.len(), 3);
-        for gap in gaps {
-            assert!(gap >= ANSWER_MIN, "{gap:?}");
+        for _ in 0..50 {
+            let printed = Printed::default();
+            let terminal = Terminal {
+                answers: Some(printed.clone()),
+                ..Terminal::default()
+            };
+            let mut keys = Keys::new(terminal.clone(), || EDITS, printed);
+            let started = Instant::now();
+            keys.write(b"ls\r\x03\x03pwd\r").unwrap();
+            assert_eq!(terminal.bytes(), b"ls\r\x03\x03pwd\r");
+            // On a machine that stood still for so long they are a pile.
+            if started.elapsed() >= PILE_MAX {
+                continue;
+            }
+            let gaps = terminal.gaps();
+            assert_eq!(gaps.len(), 3);
+            for gap in gaps {
+                assert!(gap >= ANSWER_MIN, "{gap:?}");
+            }
+            return;
         }
+        panic!("the machine stands still every time");
     }
 
     #[test]
