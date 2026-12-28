@@ -118,6 +118,9 @@ describe("a viewer that is behind", () => {
       `${Array.from({ length: shown }, (_, n) => line(100 - shown + n)).join("")}after\n`,
     );
     expect(Number(size)).toBe(Math.ceil(((100 - shown) * line(0).length) / 1000));
+    // The page is told once, behind the end and in front of what follows.
+    expect(viewer.types.filter((type) => type === "terminal.missed")).toHaveLength(1);
+    expect(viewer.types.at(-2)).toBe("terminal.missed");
     cli.socket.close(1000, "done");
   });
 
@@ -133,6 +136,7 @@ describe("a viewer that is behind", () => {
     waiting.set("brief", 0);
     cli.print("brief", "four\n");
     await eventually(() => expect(viewer.screen()).toBe("one\ntwo\nthree\nfour\n"));
+    expect(viewer.types).not.toContain("terminal.missed");
     cli.socket.close(1000, "done");
   });
 

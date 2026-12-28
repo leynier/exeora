@@ -15,6 +15,12 @@ import { terminalSession } from "./relay-do-terminal-sessions.js";
 /** Bytes that may wait for one viewer. */
 export const VIEWER_QUEUE_LIMIT = 4 * 1024 * 1024;
 
+/**
+ * The same for one that nobody sees. The command does not wait for it, and what
+ * waits has to arrive before the end does, once somebody looks again.
+ */
+export const HIDDEN_QUEUE_LIMIT = 512 * 1024;
+
 /** Bytes that may wait for all the viewers of a machine together. */
 export const MACHINE_QUEUE_LIMIT = 16 * 1024 * 1024;
 
@@ -26,6 +32,8 @@ export interface MissedOutput {
   frames: number;
   bytes: number;
   since: number;
+  /** Where the last of it ends, for a viewer that says what it has shown. */
+  position?: number;
 }
 
 /** Said once by each process, since it would be true of every frame. */
@@ -47,11 +55,12 @@ function queuedBytes(socket: WebSocket): number {
  * How much may wait for one viewer now: its own limit, or as much as is left
  * for everybody if that is less, so that there is always some for the next.
  */
-function queueLimit(ctx: DurableObjectState): number {
+function queueLimit(ctx: DurableObjectState, state: TerminalCallerState): number {
   const queued = ctx
     .getWebSockets("terminal")
     .reduce((total, socket) => total + queuedBytes(socket), 0);
-  return Math.min(VIEWER_QUEUE_LIMIT, MACHINE_QUEUE_LIMIT - queued);
+  const own = state.hidden ? HIDDEN_QUEUE_LIMIT : VIEWER_QUEUE_LIMIT;
+  return Math.min(own, MACHINE_QUEUE_LIMIT - queued);
 }
 
 /** Sends output to its viewer, or counts it as missed. Returns the new state. */
@@ -63,7 +72,7 @@ export function showOutput(
 ): TerminalCallerState {
   if (!state.missed) {
     const frame = encodeMessage(message);
-    if (queuedBytes(viewer) + frame.length <= queueLimit(ctx)) {
+    if (queuedBytes(viewer) + frame.length <= queueLimit(ctx, state)) {
       send(viewer, frame);
       return state;
     }
@@ -71,13 +80,22 @@ export function showOutput(
   const { frames, bytes, since } = state.missed ?? { frames: 0, bytes: 0, since: Date.now() };
   return {
     ...state,
-    missed: { frames: frames + 1, bytes: bytes + decodedLength(message.data), since },
+    missed: {
+      frames: frames + 1,
+      bytes: bytes + decodedLength(message.data),
+      since,
+      ...(message.position === undefined ? {} : { position: message.position }),
+    },
   };
 }
 
 /** Whether a viewer that missed output has read enough to go on. */
-export function hasCaughtUp(ctx: DurableObjectState, viewer: WebSocket): boolean {
-  return queuedBytes(viewer) <= queueLimit(ctx) / 2;
+export function hasCaughtUp(
+  ctx: DurableObjectState,
+  viewer: WebSocket,
+  state: TerminalCallerState,
+): boolean {
+  return queuedBytes(viewer) <= queueLimit(ctx, state) / 2;
 }
 
 /** When to look again at a viewer that is behind: less often as time passes. */
@@ -98,7 +116,12 @@ export async function catchUp(
   const end = replay.slice(-missed.frames);
   const kept = end.reduce((total, data) => total + decodedLength(data), 0);
   tellMissed(viewer, state.id, missed.bytes - kept);
-  sendReplay(viewer, state.id, end);
+  sendReplay(viewer, state.id, end, missed.position);
+  // A full screen program does not print again what is missing. The page can ask
+  // for it, once it has drawn the end. One from before this does not know it.
+  if (missed.bytes > kept) {
+    send(viewer, JSON.stringify({ type: "terminal.missed", sessionId: state.id }));
+  }
   return state;
 }
 
@@ -113,12 +136,17 @@ export function tellMissed(viewer: WebSocket, sessionId: string, bytes: number):
 }
 
 /** Kept output, as one frame however many small ones it was printed in. */
-export function sendReplay(viewer: WebSocket, sessionId: string, chunks: string[]): void {
+export function sendReplay(
+  viewer: WebSocket,
+  sessionId: string,
+  chunks: string[],
+  position?: number,
+): void {
   if (chunks.length === 0) return;
   const data = Buffer.concat(chunks.map((chunk) => Buffer.from(chunk, "base64"))).toString(
     "base64",
   );
-  send(viewer, encodeMessage({ type: "terminal.output", sessionId, data }));
+  send(viewer, encodeMessage({ type: "terminal.output", sessionId, data, position }));
 }
 
 function decodedLength(base64: string): number {

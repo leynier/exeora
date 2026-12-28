@@ -4,6 +4,7 @@ import "@xterm/xterm/css/xterm.css";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api.js";
 import { ticketSocketUrl } from "../socket-url.js";
+import { TerminalOutput } from "../terminal-output.js";
 import { ConfirmDialog } from "./ConfirmDialog.js";
 import { useToast } from "./toast.js";
 
@@ -13,6 +14,9 @@ import { useToast } from "./toast.js";
 const HEARTBEAT_REQUEST = '{"type":"heartbeat"}';
 const HEARTBEAT_INTERVAL_MS = 30_000;
 const HEARTBEAT_TIMEOUT_MS = 90_000;
+// How much output is drawn before the machine hears of it: often enough to keep
+// it flowing, and typing costs no frames of its own.
+const SHOWN_STEP = 32 * 1024;
 
 export function WebTerminal({
   projectId,
@@ -40,6 +44,10 @@ export function WebTerminal({
   const sessionId = useRef<string | null>(null);
   const attempt = useRef(0);
   const size = useRef({ cols: 0, rows: 0 });
+  // Nobody sees a terminal behind another one, or behind another screen, either.
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const tellSeen = useRef<(() => void) | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [connecting, setConnecting] = useState(autoConnect);
   const [connected, setConnected] = useState(false);
@@ -118,8 +126,57 @@ export function WebTerminal({
       if (!target) throw new Error("The terminal connection URL was invalid.");
       target.searchParams.set("cols", String(term.cols));
       target.searchParams.set("rows", String(term.rows));
+      // This page says what it has drawn, so that the shell keeps to its pace.
+      target.searchParams.set("flow", "1");
       const ws = new WebSocket(target);
       socket.current = ws;
+      let shown = 0;
+      let drawn: number | undefined;
+      const say = (what: { position?: number; hidden?: boolean }) => {
+        if (ws.readyState !== WebSocket.OPEN || !sessionId.current) return;
+        shown = what.position ?? shown;
+        ws.send(JSON.stringify({ type: "terminal.shown", sessionId: sessionId.current, ...what }));
+      };
+      const isHidden = () => document.hidden || !activeRef.current;
+      const resize = (rows: number) => {
+        if (ws.readyState !== WebSocket.OPEN || !sessionId.current) return;
+        const { cols } = term;
+        const type = "terminal.resize";
+        ws.send(JSON.stringify({ type, sessionId: sessionId.current, cols, rows }));
+      };
+      // A full screen program repaints only what changed, so what is wrong after
+      // output that was not drawn stays wrong. A new size makes it draw it all.
+      let torn = false;
+      const mend = () => {
+        if (!torn || isHidden()) return;
+        torn = false;
+        if (term.buffer.active.type !== "alternate") return;
+        resize(term.rows + 1);
+        window.setTimeout(() => resize(term.rows), 100);
+      };
+      const output = new TerminalOutput(
+        term,
+        isHidden,
+        (position) => {
+          drawn = position;
+          if (position - shown >= SHOWN_STEP) say({ position });
+        },
+        () => {
+          torn = true;
+          mend();
+        },
+      );
+      // Browsers let a page that nobody sees draw once a second or less, and a
+      // command must not wait for that.
+      const seen = () => {
+        if (attempt.current === opening) say({ position: drawn, hidden: isHidden() });
+        mend();
+      };
+      tellSeen.current = seen;
+      document.addEventListener("visibilitychange", seen);
+      ws.addEventListener("close", () => document.removeEventListener("visibilitychange", seen), {
+        once: true,
+      });
       let ended = false;
       let lastAck = Date.now();
       const heartbeat = window.setInterval(() => {
@@ -141,24 +198,31 @@ export function WebTerminal({
           // Another window took this shell over. It keeps running there, so
           // this viewer stops without closing the session.
           ended = true;
-          term.write(`\r\n\x1b[90m${message.message}\x1b[0m\r\n`);
+          output.show(`\r\n\x1b[90m${message.message}\x1b[0m\r\n`);
           setConnected(false);
           setConnecting(false);
         } else if (message.type === "terminal.opened" && typeof message.sessionId === "string") {
           sessionId.current = message.sessionId;
+          if (isHidden()) seen();
           setConnected(true);
           setConnecting(false);
           term.focus();
         } else if (message.type === "terminal.output" && typeof message.data === "string") {
-          term.write(base64Bytes(message.data));
+          const { position } = message;
+          output.show(
+            base64Bytes(message.data),
+            typeof position === "number" ? position : undefined,
+          );
+        } else if (message.type === "terminal.missed") {
+          output.missed();
         } else if (message.type === "terminal.exit") {
           ended = true;
-          term.write("\r\n\x1b[90m[process exited]\x1b[0m\r\n");
+          output.show("\r\n\x1b[90m[process exited]\x1b[0m\r\n");
           setConnected(false);
           onExitRef.current?.();
         } else if (message.type === "terminal.error" && typeof message.message === "string") {
           ended = true;
-          term.write(`\r\n\x1b[31m${message.message}\x1b[0m\r\n`);
+          output.show(`\r\n\x1b[31m${message.message}\x1b[0m\r\n`);
           toast(message.message, "error");
           setConnecting(false);
           onExitRef.current?.();
@@ -167,7 +231,7 @@ export function WebTerminal({
       ws.addEventListener("close", () => {
         if (attempt.current !== opening) return;
         if (!ended && sessionId.current) {
-          term.write("\r\n\x1b[90m[connection lost; reopen the terminal to reattach]\x1b[0m\r\n");
+          output.show("\r\n\x1b[90m[connection lost; reopen the terminal to reattach]\x1b[0m\r\n");
         }
         setConnected(false);
         setConnecting(false);
@@ -222,6 +286,9 @@ export function WebTerminal({
     if (!autoConnect) return;
     void openTerminal();
   }, [autoConnect]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: said on every change
+  useEffect(() => tellSeen.current?.(), [active]);
 
   useEffect(() => {
     if (!active) return;

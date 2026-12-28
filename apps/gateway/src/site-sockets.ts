@@ -40,6 +40,7 @@ sockets.get("/terminal/connect", async (c) => {
   const url = relayUrl("terminal", target);
   url.searchParams.set("cols", String(cols));
   url.searchParams.set("rows", String(rows));
+  if (c.req.query("flow") === "1") url.searchParams.set("flow", "1");
   return target.relay.fetch(new Request(url, { headers: { Upgrade: "websocket" } }));
 });
 

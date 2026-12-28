@@ -144,6 +144,19 @@ export function sendExecutorTerminalClose(ctx: DurableObjectState, sessionId: st
   }
 }
 
+/** Tells the CLI what a viewer has shown or, without a position, that it left. */
+export function sendExecutorTerminalShown(
+  ctx: DurableObjectState,
+  sessionId: string,
+  position?: number,
+): void {
+  try {
+    executorSocket(ctx)?.send(encodeMessage({ type: "terminal.shown", sessionId, position }));
+  } catch {
+    // Executor is already gone.
+  }
+}
+
 export async function destroyTerminalSession(
   ctx: DurableObjectState,
   sessionId: string,
@@ -176,6 +189,7 @@ export async function persistDetachedTerminal(
   ctx: DurableObjectState,
   state: TerminalCallerState,
 ): Promise<void> {
+  if (state.flow) sendExecutorTerminalShown(ctx, state.id);
   const stored = (await terminalSession(ctx, state.id)) ?? {
     sessionId: state.id,
     projectId: state.projectId,

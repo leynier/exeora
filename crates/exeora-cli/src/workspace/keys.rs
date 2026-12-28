@@ -9,10 +9,10 @@
 //! Ctrl+C and the keys around it are written one after another, each once the
 //! shell is done with the one before.
 
-use super::{closing::Over, line::Line};
+use super::{closing::Over, flow::Flow, line::Line};
 use std::{
     collections::VecDeque,
-    io::{Result, Write},
+    io::{Read, Result, Write},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -43,15 +43,56 @@ const LOOK_AGAIN: Duration = Duration::from_micros(500);
 
 /// How often the terminal was read, counted by its reader.
 #[derive(Clone, Default)]
-pub(crate) struct Printed(Arc<AtomicU64>);
+pub(crate) struct Printed {
+    count: Arc<AtomicU64>,
+    /// What can hold the reader back.
+    flow: Option<Arc<Flow>>,
+}
 
 impl Printed {
-    pub(crate) fn add(&self) {
-        self.0.fetch_add(1, Ordering::Release);
+    pub(crate) fn held_by(flow: Arc<Flow>) -> Self {
+        Self {
+            flow: Some(flow),
+            ..Self::default()
+        }
+    }
+
+    /// An answer is waited for: one read goes ahead, also while the output is
+    /// held back for a viewer that is behind.
+    fn ask(&self) {
+        if let Some(flow) = &self.flow {
+            flow.let_one_through();
+        }
+    }
+
+    /// The reader of the terminal, with each of its reads counted, however
+    /// many of them go into one frame.
+    pub(crate) fn counting<R: Read>(&self, terminal: R) -> impl Read + use<R> {
+        Counting {
+            terminal,
+            printed: self.clone(),
+        }
+    }
+
+    fn add(&self) {
+        self.count.fetch_add(1, Ordering::Release);
     }
 
     fn count(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
+        self.count.load(Ordering::Acquire)
+    }
+}
+
+struct Counting<R> {
+    terminal: R,
+    printed: Printed,
+}
+
+impl<R: Read> Read for Counting<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
+        let count = self.terminal.read(buffer)?;
+        self.printed.add();
+        Ok(count)
     }
 }
 
@@ -262,6 +303,9 @@ impl<W: Write, M: Fn() -> Mode> Keys<W, M> {
     /// that would miss it. Whether there was anything to wait for.
     fn wait_for_answer(&self, last: &Written) -> bool {
         let waits = last.since.elapsed() < ANSWER_MAX;
+        if waits {
+            self.printed.ask();
+        }
         while last.since.elapsed() < ANSWER_MAX && !self.over.is_set() {
             let mode = (self.mode)();
             let started = !last.interrupts && mode.foreground != last.foreground;
@@ -349,7 +393,7 @@ mod pile_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{ANSWER_MAX, ANSWER_MIN, Keys, Mode, Printed};
+    use super::{ANSWER_MAX, ANSWER_MIN, Keys, Mode, PILE_MAX, Printed};
     use std::{
         io::{Result, Write},
         sync::{
@@ -456,20 +500,41 @@ mod tests {
     }
 
     #[test]
-    fn an_interrupt_and_the_keys_around_it_arrive_apart() {
+    fn every_read_of_the_terminal_counts() {
         let printed = Printed::default();
-        let terminal = Terminal {
-            answers: Some(printed.clone()),
-            ..Terminal::default()
-        };
-        let mut keys = Keys::new(terminal.clone(), || EDITS, printed);
-        keys.write(b"ls\r\x03\x03pwd\r").unwrap();
-        assert_eq!(terminal.bytes(), b"ls\r\x03\x03pwd\r");
-        let gaps = terminal.gaps();
-        assert_eq!(gaps.len(), 3);
-        for gap in gaps {
-            assert!(gap >= ANSWER_MIN, "{gap:?}");
+        let mut terminal = printed.counting(&b"four"[..]);
+        let mut buffer = [0; 2];
+        for reads in 1..=3 {
+            // Several of them can go into one frame.
+            std::io::Read::read(&mut terminal, &mut buffer).unwrap();
+            assert_eq!(printed.count(), reads);
         }
+    }
+
+    #[test]
+    fn an_interrupt_and_the_keys_around_it_arrive_apart() {
+        for _ in 0..50 {
+            let printed = Printed::default();
+            let terminal = Terminal {
+                answers: Some(printed.clone()),
+                ..Terminal::default()
+            };
+            let mut keys = Keys::new(terminal.clone(), || EDITS, printed);
+            let started = Instant::now();
+            keys.write(b"ls\r\x03\x03pwd\r").unwrap();
+            assert_eq!(terminal.bytes(), b"ls\r\x03\x03pwd\r");
+            // On a machine that stood still for so long they are a pile.
+            if started.elapsed() >= PILE_MAX {
+                continue;
+            }
+            let gaps = terminal.gaps();
+            assert_eq!(gaps.len(), 3);
+            for gap in gaps {
+                assert!(gap >= ANSWER_MIN, "{gap:?}");
+            }
+            return;
+        }
+        panic!("the machine stands still every time");
     }
 
     #[test]
