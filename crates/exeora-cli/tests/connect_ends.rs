@@ -40,7 +40,7 @@ struct Machine {
     home: tempfile::TempDir,
     connect: Child,
     listener: TcpListener,
-    /// How long the access token is good for, in seconds.
+    /// How long an access token is good for, in seconds. With 0 there is none.
     token_for: u64,
     /// None while the connection is cut.
     socket: Option<WebSocketStream<TcpStream>>,
@@ -276,6 +276,10 @@ async fn dial(listener: &TcpListener, token_for: u64) -> TcpStream {
         };
         if path.starts_with("/api/relay/") {
             return stream;
+        }
+        if path == "/oauth/token" && token_for == 0 {
+            respond(&mut stream, "400 Bad Request", "{}").await;
+            continue;
         }
         let answer = match path.as_str() {
             "/oauth/cli-client" => json!({
@@ -567,8 +571,10 @@ mod cuts {
                 machine.cut(true).await;
                 let mut stream = machine.dialled().await;
                 respond(&mut stream, status, "{\"error\":\"revoked\"}").await;
-                machine.ended().await;
+                let errors = machine.ended().await;
                 assert_eq!(machine.alive().await, [""; 0], "{status}");
+                // It did so itself, and did not leave it to the guard.
+                assert!(!errors.contains("exeora: "), "{errors}");
             });
         futures_util::future::join_all(refusals).await;
     }
@@ -623,6 +629,40 @@ mod cuts {
             assert!(machine.connect.try_wait().unwrap().is_none(), "{way}");
         });
         futures_util::future::join_all(ways).await;
+    }
+
+    /// A token is in memory, but it is no longer the one of this machine.
+    #[tokio::test]
+    async fn nobody_comes_back_with_the_sign_in_of_before() {
+        if !may_sign_in() {
+            return;
+        }
+        let mut machine = Machine::start(|_| {}).await;
+        machine.cut(true).await;
+        let pending = machine.dialled().await;
+        fs::remove_file(machine.home.path().join("credentials.json")).unwrap();
+        drop(pending);
+        let again = tokio::time::timeout(
+            Duration::from_secs(8),
+            dial(&machine.listener, machine.token_for),
+        );
+        assert!(again.await.is_err(), "it dialled the relay again");
+        assert!(machine.connect.try_wait().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_ends_everything_at_once() {
+        if !may_sign_in() {
+            return;
+        }
+        let mut machine = Machine::start_with(1, |_| {}).await;
+        machine.run_known_commands().await;
+        machine.token_for = 0;
+        machine.cut(true).await;
+        tokio::select! {
+            _ = dial(&machine.listener, 0) => panic!("it dialled the relay without a token"),
+            () = machine.all_ended_at_once("refused") => {}
+        }
     }
 
     /// With a request that nobody answers, to the relay or for a new token.
