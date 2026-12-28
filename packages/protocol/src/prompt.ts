@@ -162,7 +162,8 @@ const RUNNING = `## Running things
 - \`start_command\` for anything that does not finish: a dev server, a watcher, a REPL, a test run that outlives a single call. It answers immediately with a handle.
 - Then \`get_command_output\` to read from it with a cursor, \`send_command_input\` to answer something it is waiting on, and \`kill_command\` to stop it and everything it started. Pass the same \`project\` and \`workspace\` you used on \`start_command\`; a handle is only valid there.
 - A workspace holds at most ${MAX_PROCESSES_PER_WORKSPACE} live processes, and a project ${MAX_PROCESSES_PER_PROJECT} across them. Kill what you started once you are done with it; do not leave a dev server running as a parting gift.
-- \`UNKNOWN_PROCESS\` means this call's project, workspace and caller do not own that handle. Report it and stop. Do not retry on main, do not search other projects, and do not guess a different workspace.
+- When the machine loses its connection, what \`start_command\` started may go on for up to 60 seconds, and is ended when the connection is not back by then. After \`LOCAL_EXECUTOR_OFFLINE\`, ask \`get_command_output\` with the same handle before you start anything again, and look at the output before you send input a second time: the first one may have arrived.
+- \`UNKNOWN_PROCESS\` means this call's project, workspace and caller do not own that handle. Report it and stop. Do not retry on main, do not search other projects, and do not guess a different workspace. After a lost connection it usually means that the process was ended. It may still run for up to 60 seconds, so wait that long before you start it again.
 - Prefer one plain command to a chained one. \`a && b\` is two things, one of which may be refused, and the refusal names the whole line rather than the part that caused it.`;
 
 const POLICY = `## What the project allows

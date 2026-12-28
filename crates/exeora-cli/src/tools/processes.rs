@@ -14,7 +14,7 @@ use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process::Stdio,
@@ -52,6 +52,9 @@ struct Running {
     ring: Arc<Mutex<Ring>>,
     exit_code: Option<i32>,
     running: bool,
+    /// Whether a later call has used the handle, so that whoever started the
+    /// process is sure to have it.
+    known: bool,
     /// The cgroup leaf the tree runs in, when the machine caps memory.
     leaf: Option<Arc<Leaf>>,
 }
@@ -243,10 +246,19 @@ impl ProcessRegistry {
         workspace_key: &str,
         owner_client_id: Option<&str>,
         value: Value,
+        cancel: &CancellationToken,
     ) -> Result<Value, ExeoraError> {
         let args: StartArgs = parse(value)?;
         let cwd = resolve_path(root, args.cwd.as_deref().unwrap_or("."), Access::Cwd)?;
         let mut entries = self.entries.lock().await;
+        // Looked at here, where a lost connection cannot come in between: the
+        // call is cancelled first and what nobody asked for is ended after it.
+        if cancel.is_cancelled() {
+            return Err(ExeoraError::new(
+                ErrorCode::Cancelled,
+                "The call was cancelled before the command started.",
+            ));
+        }
         for entry in entries.values_mut() {
             refresh(entry).await;
         }
@@ -298,6 +310,7 @@ impl ProcessRegistry {
                 ring,
                 exit_code: None,
                 running: true,
+                known: false,
                 leaf,
             },
         );
@@ -373,11 +386,16 @@ impl ProcessRegistry {
             args.data
         };
 
+        // The list is not held while the process takes its time to read: the
+        // end of all processes must not wait for one of them.
+        let stdin = entry.stdin.clone();
+        drop(entries);
+
         // Deliberately not refreshed first. Asking the kernel whether the child
         // is still alive is a syscall on every keystroke to learn what a failed
         // write reports anyway, and the answer would be stale by the time it is
         // used. The exit is confirmed only once writing has actually failed.
-        let mut stdin = entry.stdin.lock().await;
+        let mut stdin = stdin.lock().await;
         let written = match stdin.as_mut() {
             None => Err(std::io::ErrorKind::BrokenPipe.into()),
             Some(stdin) => match tokio::time::timeout(PROCESS_INPUT_WRITE_TIMEOUT, async {
@@ -405,6 +423,15 @@ impl ProcessRegistry {
         drop(stdin);
 
         if let Err(error) = written {
+            let mut entries = self.entries.lock().await;
+            let entry = find_entry(
+                &mut entries,
+                root,
+                project_scope,
+                workspace_key,
+                owner_client_id,
+                &args.process_id,
+            )?;
             if timed_out && entry.running {
                 let leaf = entry.leaf.take();
                 if let Some(leaf) = &leaf {
@@ -484,23 +511,27 @@ impl ProcessRegistry {
 
     pub async fn kill_all(&self) {
         let mut entries = self.entries.lock().await;
-        // All are told to end before any is waited for, so that one that takes
-        // its time, or never ends, does not keep the others running.
-        for entry in entries.values().filter(|entry| entry.running) {
-            if let Some(leaf) = &entry.leaf {
-                leaf.kill();
-            }
-            let _ = entry.child.lock().await.start_kill();
+        end_all(entries.drain().map(|(_, entry)| entry).collect()).await;
+    }
+
+    /// Ends what nobody is known to have the handle of, lets go of what is over
+    /// and answers with how many go on.
+    pub async fn keep_known(&self) -> usize {
+        let mut entries = self.entries.lock().await;
+        for entry in entries.values_mut() {
+            refresh(entry).await;
         }
-        let _ = tokio::time::timeout(KILL_WAIT_TIMEOUT, async {
-            for entry in entries.values().filter(|entry| entry.running) {
-                let _ = entry.child.lock().await.wait().await;
-            }
-        })
-        .await;
-        for (_, entry) in entries.drain() {
-            release(entry.leaf);
-        }
+        let unknown = take_where(&mut entries, |entry| !entry.running || !entry.known);
+        let left = entries.len();
+        end_all(unknown).await;
+        left
+    }
+
+    /// Ends what runs in a directory that is not one of these.
+    pub async fn keep_roots(&self, roots: &HashSet<PathBuf>) {
+        let mut entries = self.entries.lock().await;
+        let removed = take_where(&mut entries, |entry| !roots.contains(&entry.root));
+        end_all(removed).await;
     }
 
     /// Waits until the foreground commands that were cancelled are over. For
@@ -514,24 +545,38 @@ impl ProcessRegistry {
     pub async fn kill_root(&self, root: &Path) {
         let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let mut entries = self.entries.lock().await;
-        let ids: Vec<_> = entries
-            .iter()
-            .filter(|(_, entry)| entry.root == root)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in ids {
-            if let Some(mut entry) = entries.remove(&id) {
-                if entry.running {
-                    if let Some(leaf) = &entry.leaf {
-                        leaf.kill();
-                    }
-                    let mut child = entry.child.lock().await;
-                    let _ = kill_child(child.as_mut()).await;
-                    entry.running = false;
-                }
-                release(entry.leaf.take());
-            }
+        end_all(take_where(&mut entries, |entry| entry.root == root)).await;
+    }
+}
+
+fn take_where(
+    entries: &mut HashMap<String, Running>,
+    which: impl Fn(&Running) -> bool,
+) -> Vec<Running> {
+    entries
+        .extract_if(|_, entry| which(entry))
+        .map(|(_, entry)| entry)
+        .collect()
+}
+
+/// Ends processes. All are told to before any is waited for, so that one that
+/// takes its time, or never ends, does not keep the others running.
+async fn end_all(entries: Vec<Running>) {
+    let running = || entries.iter().filter(|entry| entry.running);
+    for entry in running() {
+        if let Some(leaf) = &entry.leaf {
+            leaf.kill();
         }
+        let _ = entry.child.lock().await.start_kill();
+    }
+    let _ = tokio::time::timeout(KILL_WAIT_TIMEOUT, async {
+        for entry in running() {
+            let _ = entry.child.lock().await.wait().await;
+        }
+    })
+    .await;
+    for entry in entries {
+        release(entry.leaf);
     }
 }
 
@@ -1080,6 +1125,7 @@ fn find_entry<'a>(
     {
         return Err(ExeoraError::new(ErrorCode::UnknownProcess, UNKNOWN_PROCESS));
     }
+    entry.known = true;
     Ok(entry)
 }
 
@@ -1210,6 +1256,7 @@ mod tests {
                 "workspace",
                 None,
                 json!({ "command": "cat" }),
+                &CancellationToken::new(),
             )
             .await
             .unwrap();
@@ -1255,5 +1302,50 @@ mod tests {
         .unwrap();
         assert_eq!(outcome.exit_code, Some(0));
         assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    /// A connection can be lost between the moment a call begins and the one in
+    /// which it starts its command.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_call_that_was_cancelled_starts_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = ProcessRegistry::new();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let command = json!({ "command": "echo started > started" });
+        let started = registry
+            .start_command(root.path(), "prj_1", "main", None, command, &cancel)
+            .await;
+        assert!(started.is_err());
+        assert_eq!(registry.running_count().await, 0);
+        assert!(!root.path().join("started").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_end_of_all_does_not_wait_for_input_that_nobody_reads() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = std::sync::Arc::new(ProcessRegistry::new());
+        let command = json!({ "command": "sleep 60" });
+        let cancel = CancellationToken::new();
+        let started = registry
+            .start_command(root.path(), "prj_1", "main", None, command, &cancel)
+            .await
+            .unwrap();
+        let input = json!({ "processId": started["processId"], "data": "x".repeat(900_000) });
+        let writing = {
+            let (registry, root) = (registry.clone(), root.path().to_owned());
+            tokio::spawn(async move {
+                registry
+                    .send_input(&root, "prj_1", "main", None, input)
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let begun = Instant::now();
+        registry.kill_all().await;
+        assert!(begun.elapsed() < Duration::from_secs(2));
+        assert!(writing.await.unwrap().is_err());
     }
 }

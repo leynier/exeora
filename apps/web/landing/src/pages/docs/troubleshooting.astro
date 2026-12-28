@@ -452,9 +452,11 @@ import Doc from "../../layouts/Doc.astro";
   <h2>A process disappeared</h2>
 
   <p>
-    Processes started with <code>start_command</code> die when the CLI disconnects, including across
-    a reconnect. That is deliberate: a dev server nobody can reach, read or stop is not a feature.
-    Start it again after the connection comes back.
+    Processes started with <code>start_command</code> are ended when the CLI loses its connection and
+    does not have it back within 60 seconds. That is deliberate: a dev server nobody can reach, read
+    or stop is not a feature. A process that was never asked about after its start ends at once. The{" "}
+    <a href="/docs/security/#lost-connection">details</a> are on the security page. Up to CLI 0.23.0
+    all of them ended with the connection. Start it again after the connection comes back.
   </p>
 
   <h2>No keychain on this machine</h2>

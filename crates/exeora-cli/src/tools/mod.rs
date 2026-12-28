@@ -16,7 +16,11 @@ use crate::{
 use anyhow::{Result, anyhow};
 use jsonschema::Validator;
 use serde_json::Value;
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio_util::sync::CancellationToken;
 
 pub struct ToolEngine {
@@ -140,7 +144,14 @@ impl ToolEngine {
             ToolName::RunCommand => self.processes.run_command(root, arguments, cancel).await,
             ToolName::StartCommand => {
                 self.processes
-                    .start_command(root, scope.project, scope.workspace, scope.owner, arguments)
+                    .start_command(
+                        root,
+                        scope.project,
+                        scope.workspace,
+                        scope.owner,
+                        arguments,
+                        &cancel,
+                    )
                     .await
             }
             ToolName::GetCommandOutput => {
@@ -178,6 +189,14 @@ impl ToolEngine {
 
     pub async fn kill_all(&self) {
         self.processes.kill_all().await;
+    }
+
+    pub async fn keep_known(&self) -> usize {
+        self.processes.keep_known().await
+    }
+
+    pub async fn keep_roots(&self, roots: &HashSet<PathBuf>) {
+        self.processes.keep_roots(roots).await;
     }
 
     pub async fn settle(&self) {

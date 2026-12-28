@@ -152,7 +152,9 @@ export function WebTerminal({
         torn = false;
         if (term.buffer.active.type !== "alternate") return;
         resize(term.rows + 1);
-        window.setTimeout(() => resize(term.rows), 100);
+        // Long enough that the two do not arrive together after a stall, which
+        // the program would not notice as a change.
+        window.setTimeout(() => resize(term.rows), 500);
       };
       const output = new TerminalOutput(
         term,

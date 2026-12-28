@@ -59,6 +59,7 @@ fn connect(
             terminal_tx,
             &mut terminal_rx,
             Arc::new(AtomicBool::new(false)),
+            None,
         )
         .await
     })

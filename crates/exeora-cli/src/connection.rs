@@ -1,7 +1,7 @@
 use crate::{
     CLI_VERSION,
     api::ApiClient,
-    auth::AuthManager,
+    auth::{AuthManager, NotSignedIn},
     chatgpt::ChatgptService,
     cloud::hooks::gate::{self, Gate},
     config::{ConfigStore, ProjectEntry, WorkspaceEntry, WorkspaceSyncState},
@@ -42,6 +42,8 @@ use tokio_tungstenite::tungstenite::{
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use url::Url;
+
+use minute::Minute;
 
 pub struct ActiveCall {
     cancel: CancellationToken,
@@ -110,7 +112,9 @@ type HeldTerminals = Arc<StdMutex<HashMap<String, Vec<Value>>>>;
 /// Where the CLI runs, which decides what a lost connection means.
 ///
 /// On a laptop, work started through the relay must not outlive it, so a
-/// disconnect kills every process and terminal. On a cloud machine the CLI is
+/// disconnect kills every terminal and foreground command at once, and what
+/// runs in the background unless the connection is back within a minute: see
+/// `minute`. On a cloud machine the CLI is
 /// the machine's only tenant and its socket drops every time the machine is
 /// paused; killing a dev server for that would make the pause visible in the
 /// worst way. There the work survives, and only a stop ends it.
@@ -341,12 +345,34 @@ pub async fn connect_forever(
         runtime.spawn_hook_requests();
     }
 
+    let minute = mode.is_local().then(|| {
+        Arc::new(Minute::new(
+            engine.clone(),
+            auth.clone(),
+            config_path.clone(),
+            json_output,
+        ))
+    });
+    let _watching = minute.as_ref().map(Minute::watch);
+
     loop {
         if stop.is_cancelled() {
             break;
         }
         if let Some(runtime) = mode.cloud() {
             runtime.mark_connecting();
+        }
+        // What was signed in with is no longer what is saved here, so the
+        // token in memory is not used to come back.
+        if let Some(minute) = &minute {
+            let same = tokio::select! {
+                same = auth.is_same_sign_in() => same,
+                _ = stop.cancelled() => break,
+            };
+            if same == Some(false) {
+                minute.end().await;
+                auth.forget_access_token().await;
+            }
         }
         let outcome = connect_once(
             &gateway,
@@ -367,6 +393,7 @@ pub async fn connect_forever(
             terminal_tx.clone(),
             &mut terminal_rx,
             acked.clone(),
+            minute.as_deref(),
         )
         .await;
         if let Some(runtime) = mode.cloud() {
@@ -378,14 +405,21 @@ pub async fn connect_forever(
             delay = Duration::from_secs(1);
             rejected_delay = Duration::from_millis(REJECTED_BACKOFF_MIN_MS);
         }
-        // Local work must never outlive the authenticated relay that opened it.
-        // A cloud machine keeps its background processes through a blip, but
-        // not its terminals: the gateway forgets every terminal when the
-        // executor reconnects, and a shell nobody can reach would count as
-        // work and hold the machine awake for good.
+        // Background processes go on through a blip, on a person's own machine
+        // for a minute at most. Terminals do not: the gateway forgets every
+        // terminal when the executor reconnects, and a shell nobody can reach
+        // would count as work and hold a cloud machine awake for good.
         workspace.kill_all().await;
-        if mode.is_local() {
-            engine.kill_all().await;
+        if let Some(minute) = &minute {
+            // Before what is left is looked at, so that no call starts anything
+            // after that.
+            cancel_all(&in_flight).await;
+            match &outcome {
+                Ok(ConnectOutcome::Disconnected | ConnectOutcome::Resumed) => minute.cut().await,
+                Err(error) if !error.is::<NotSignedIn>() => minute.cut().await,
+                // Asked to stop, or refused.
+                _ => minute.end().await,
+            }
         }
         match outcome {
             Ok(ConnectOutcome::Stopped) => break,
@@ -731,9 +765,14 @@ async fn connect_once(
     terminal_tx: mpsc::Sender<Value>,
     terminal_rx: &mut mpsc::Receiver<Value>,
     acked: Arc<AtomicBool>,
+    minute: Option<&Minute>,
 ) -> Result<ConnectOutcome> {
     let gateway_url = validate_gateway_url(gateway, mode.cloud().is_some())?;
-    let token = auth.access_token().await?;
+    // It can take as long as the gateway lets it.
+    let token = tokio::select! {
+        token = auth.access_token() => token?,
+        _ = stop.cancelled() => return Ok(ConnectOutcome::Stopped),
+    };
     let mut url = gateway_url.join(&format!("/api/relay/{device_id}"))?;
     url.set_scheme(if url.scheme() == "https" { "wss" } else { "ws" })
         .map_err(|_| anyhow!("invalid relay URL"))?;
@@ -902,6 +941,9 @@ async fn connect_once(
                                 }
                             }
                             Some("hello.ack") => {
+                                if let Some(minute) = minute {
+                                    minute.connected().await;
+                                }
                                 heartbeat_auto = message.get("heartbeatMode").and_then(Value::as_str) == Some("auto");
                                 greeted = true;
                                 relay.heard();
@@ -986,10 +1028,6 @@ async fn connect_once(
         }
     }
     cancel_all(&in_flight).await;
-    if mode.is_local() {
-        engine.kill_all().await;
-        workspace.kill_all().await;
-    }
     Ok(ConnectOutcome::Disconnected)
 }
 
@@ -2515,6 +2553,8 @@ fn is_outdated(current: &str, latest: &str) -> bool {
         _ => false,
     }
 }
+
+mod minute;
 
 #[cfg(test)]
 mod late_tests;

@@ -126,9 +126,30 @@ import Doc from "../../layouts/Doc.astro";
 
   <p>
     The same rule runs the other way. When the client hangs up or the connection drops, the CLI kills
-    the command's whole process group, and processes started with <code>start_command</code> die with
-    the connection. Nothing keeps working once there is nobody left to read the answer.
+    the command's whole process group. Terminals end with the connection too.
   </p>
+
+  <p id="lost-connection">
+    What <code>start_command</code> started, such as a dev server, has 60 seconds. A connection that
+    is only interrupted, because the network changed or the gateway was updated, is usually back
+    within a few, and the agent goes on with the same process and misses none of its output. If it
+    is not back after 60 seconds, all of it is ended. During the interruption it ends at once when
+    the gateway refuses the machine, when you sign out on the machine, and when the project is
+    removed from the machine. Stopping or killing <code>exeora connect</code> ends it at any time. A
+    process that no call has asked about since it
+    was started also ends at once, because the agent may never have received its handle.
+  </p>
+
+  <ul>
+    <li>During that time nobody can stop those processes from a distance. At the machine itself, stopping <code>exeora connect</code> ends them.</li>
+    <li>The 60 seconds count from when the CLI notices that the connection is lost. A network that goes silent is noticed after up to 90 seconds, so a process can go on for up to 150 seconds after the last word from the gateway.</li>
+    <li>Signing out while the machine is connected ends nothing: <code>exeora connect</code> stays connected and its processes go on. Stop <code>exeora connect</code> as well.</li>
+    <li>Revoking the machine in the dashboard ends its processes at once while it is connected. During an interruption it takes effect when the machine reaches the gateway again, or when the 60 seconds are over.</li>
+    <li>If the system keychain is locked or cannot be read, that does not count as signing out. <code>exeora connect</code> goes on with the sign-in it already has, which the gateway checks as always.</li>
+    <li>Time asleep counts. A laptop that was closed for longer has ended them by the time it is back.</li>
+    <li>An <code>exeora connect</code> that is itself suspended, with Ctrl+Z for example, cannot count, and what it started goes on until it is resumed or killed.</li>
+    <li>Taking an agent's access away stops its next call. It does not stop what it had already started, which goes on while the machine is connected and through a short interruption. Stop it at the machine, or revoke the machine.</li>
+  </ul>
 
   <h2 id="credentials">Which credentials exist, and where each one lives</h2>
 
