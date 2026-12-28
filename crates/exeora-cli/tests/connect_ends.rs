@@ -30,6 +30,10 @@ fn may_sign_in() -> bool {
     cfg!(target_os = "linux") || std::env::var_os("CI").is_some()
 }
 
+/// Held while something is started, and while something is opened that what is
+/// started must not get.
+static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct Machine {
     home: tempfile::TempDir,
     connect: Child,
@@ -47,6 +51,10 @@ impl Drop for Machine {
 
 impl Machine {
     async fn start(prepare: impl FnOnce(&mut Command)) -> Self {
+        Self::start_as(&["--json", "connect"], prepare).await
+    }
+
+    async fn start_as(arguments: &[&str], prepare: impl FnOnce(&mut Command)) -> Self {
         let home = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let gateway = format!("http://{}", listener.local_addr().unwrap());
@@ -56,6 +64,7 @@ impl Machine {
             "gatewayUrl": gateway, "deviceId": "dev_1", "deviceName": "test",
             "projects": [{ "id": "prj_1", "slug": "one", "name": "One", "root": project }],
             "workspaces": [], "projectsRoot": home.path(),
+            "star": { "runs": 99, "askAt": 3, "asked": 9, "done": true },
         });
         let credentials = json!({ "refreshToken": "test", "issuer": gateway });
         fs::write(home.path().join("config.json"), config.to_string()).unwrap();
@@ -68,7 +77,7 @@ impl Machine {
         }
         let mut command = Command::new(assert_cmd::cargo::cargo_bin("exeora"));
         command
-            .args(["--json", "connect"])
+            .args(arguments)
             .env("HOME", home.path())
             .env("EXEORA_CONFIG_PATH", home.path().join("config.json"))
             .env("EXEORA_CREDENTIAL_PATH", &credential_path)
@@ -83,7 +92,10 @@ impl Machine {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         prepare(&mut command);
-        let connect = command.spawn().unwrap();
+        let connect = {
+            let _alone = STARTING.lock().unwrap();
+            command.spawn().unwrap()
+        };
         let socket = tokio::time::timeout(PATIENCE, relay(&listener))
             .await
             .expect("connect dials the relay");
@@ -432,6 +444,90 @@ mod signals {
         machine.signal(libc::SIGHUP);
         assert_eq!(machine.alive().await, COMMANDS);
         assert!(machine.connect.try_wait().unwrap().is_none());
+    }
+
+    /// Opens a terminal and has a program run in front of it, as in a window.
+    /// The window is closed when what this returns is dropped.
+    fn in_a_window(command: &mut Command) -> std::os::fd::OwnedFd {
+        use std::os::{
+            fd::{AsRawFd, FromRawFd, OwnedFd},
+            unix::process::CommandExt,
+        };
+        let _alone = STARTING.lock().unwrap();
+        let (mut window, mut terminal) = (-1, -1);
+        unsafe {
+            let opened = libc::openpty(
+                &mut window,
+                &mut terminal,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            assert_eq!(opened, 0);
+            libc::fcntl(window, libc::F_SETFD, libc::FD_CLOEXEC);
+            libc::fcntl(terminal, libc::F_SETFD, libc::FD_CLOEXEC);
+            let (window, terminal) = (OwnedFd::from_raw_fd(window), OwnedFd::from_raw_fd(terminal));
+            let input = terminal.try_clone().unwrap();
+            assert!(input.as_raw_fd() > 2);
+            command.stdin(input).stdout(terminal).pre_exec(|| {
+                libc::setsid();
+                match libc::ioctl(0, libc::TIOCSCTTY as _, 0) {
+                    -1 => Err(std::io::Error::last_os_error()),
+                    _ => Ok(()),
+                }
+            });
+            window
+        }
+    }
+
+    #[tokio::test]
+    async fn a_closed_window_ends_connect_in_order() {
+        if !may_sign_in() {
+            return;
+        }
+        let closed = [0; 6].map(|_| async move {
+            let mut window = None;
+            let mut machine = Machine::start_as(&["connect"], |command| {
+                window = Some(in_a_window(command));
+            })
+            .await;
+            machine.run_commands().await;
+            drop(window);
+            let errors = machine.ended().await;
+            assert!(!errors.contains("panicked"), "{errors}");
+            assert!(!errors.contains("exeora: "), "{errors}");
+            assert!(machine.connect.wait().unwrap().success(), "{errors}");
+            assert_eq!(machine.alive().await, [""; 0], "{errors}");
+        });
+        futures_util::future::join_all(closed).await;
+    }
+
+    /// Kept from hearing that its window is closed, with `trap '' HUP` before
+    /// it, `connect` goes on. It prints a line for each call.
+    #[tokio::test]
+    async fn a_connect_that_outlives_its_window_goes_on_without_it() {
+        use std::os::unix::process::CommandExt;
+        if !may_sign_in() {
+            return;
+        }
+        let mut window = None;
+        let mut machine = Machine::start_as(&["connect"], |command| unsafe {
+            window = Some(in_a_window(command));
+            command.pre_exec(|| {
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                Ok(())
+            });
+        })
+        .await;
+        drop(window);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        machine.run_commands().await;
+        assert_eq!(machine.alive().await, COMMANDS);
+        machine.signal(libc::SIGTERM);
+        let errors = machine.ended().await;
+        assert!(!errors.contains("panicked"), "{errors}");
+        assert!(machine.connect.wait().unwrap().success(), "{errors}");
+        assert_eq!(machine.alive().await, [""; 0], "{errors}");
     }
 
     /// The child of `connect` that leads a session of its own.

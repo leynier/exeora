@@ -15,6 +15,7 @@ pub mod git_credential;
 pub mod guard;
 pub mod mcp;
 pub mod policy;
+pub(crate) mod print;
 pub(crate) mod private;
 pub mod projects;
 pub mod protocol;

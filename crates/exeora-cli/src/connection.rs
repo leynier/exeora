@@ -8,6 +8,7 @@ use crate::{
     error::{ErrorCode, ExeoraError},
     mcp::McpManager,
     policy::{CommandPolicy, effective_policy, mcp_policy_allows, policy_allows},
+    print::{err, out},
     protocol::{
         CLOUD_FEATURE, CLOUD_HOOKS_FEATURE, HEARTBEAT_INTERVAL_MS, HEARTBEAT_REQUEST,
         MAX_RESULT_BYTES, PRESENCE_SIGNAL_INTERVAL_MS, PROJECT_CLONE_FEATURE, PROTOCOL_VERSION,
@@ -402,7 +403,7 @@ pub async fn connect_forever(
                     json!({ "reason": reason, "retryInSecs": rejected_delay.as_secs() }),
                 );
                 if !json_output {
-                    eprintln!("{reason} Retrying in {}s.", rejected_delay.as_secs());
+                    err!("{reason} Retrying in {}s.", rejected_delay.as_secs());
                 }
                 if !wait_before_reconnect(rejected_delay, &stop, &mode, json_output).await {
                     break;
@@ -450,9 +451,7 @@ pub async fn connect_forever(
         runtime.hooks.stop().await;
     }
     if !json_output {
-        // Not `println!`, which fails when the terminal is gone.
-        use std::io::Write;
-        let _ = writeln!(std::io::stdout(), "Disconnected.");
+        out!("Disconnected.");
     }
     Ok(())
 }
@@ -479,7 +478,7 @@ async fn tend_guard(engine: Arc<ToolEngine>, json_output: bool) {
 fn mcp_notice(json_output: bool, message: &str) {
     emit_event(json_output, "notice", json!({ "message": message }));
     if !json_output {
-        eprintln!("warning: {message}");
+        err!("warning: {message}");
     }
 }
 
@@ -640,7 +639,7 @@ fn acquire_keep_awake(json_output: bool) -> Option<keepawake::KeepAwake> {
         Ok(awake) => {
             emit_event(json_output, "awake", awake_event(true, None));
             if !json_output {
-                println!("✓ Keeping the system and display awake while connect runs.");
+                out!("✓ Keeping the system and display awake while connect runs.");
             }
             Some(awake)
         }
@@ -648,7 +647,7 @@ fn acquire_keep_awake(json_output: bool) -> Option<keepawake::KeepAwake> {
             let reason = error.to_string();
             emit_event(json_output, "awake", awake_event(false, Some(&reason)));
             if !json_output {
-                eprintln!(
+                err!(
                     "warning: Could not keep the system and display awake: {reason}. Continuing to connect."
                 );
             }
@@ -793,7 +792,7 @@ async fn connect_once(
     }))?);
     emit_event(json_output, "open", json!({}));
     if !json_output {
-        println!("✓ Connected. Waiting for tool calls.");
+        out!("✓ Connected. Waiting for tool calls.");
     }
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
@@ -921,7 +920,7 @@ async fn connect_once(
                                     && is_outdated(CLI_VERSION, latest) {
                                         let notice = format!("A newer Exeora CLI is available ({CLI_VERSION} → {latest}). Run `exeora upgrade`.");
                                         emit_event(json_output, "notice", json!({ "message": notice }));
-                                        if !json_output { println!("{notice}"); }
+                                        if !json_output { out!("{notice}"); }
                                 }
                             }
                             Some("cancel") => {
@@ -1165,7 +1164,7 @@ async fn spawn_tool_call(
         json!({ "tool": tool_name, "project": project.slug, "workspace": workspace_slug, "client": describe_client(message.get("client")) }),
     );
     if !json_output {
-        println!(
+        out!(
             "→ {tool_name} ({}/{})",
             project.slug,
             workspace_slug.as_deref().unwrap_or("main")
@@ -1233,7 +1232,7 @@ async fn spawn_tool_call(
             json!({ "tool": tool_name, "ok": ok, "durationMs": elapsed }),
         );
         if !json_output {
-            println!("{} {tool_name} {elapsed}ms", if ok { "✓" } else { "✗" });
+            out!("{} {tool_name} {elapsed}ms", if ok { "✓" } else { "✗" });
         }
     });
 }
@@ -1361,7 +1360,7 @@ async fn spawn_mcp_call(
         json!({ "tool": exposed, "project": project.slug, "workspace": workspace_slug, "client": describe_client(message.get("client")) }),
     );
     if !json_output {
-        println!(
+        out!(
             "→ MCP {server}/{tool} ({}/{})",
             project.slug,
             workspace_slug.as_deref().unwrap_or("main")
@@ -1397,7 +1396,7 @@ async fn spawn_mcp_call(
             json!({ "tool": exposed, "ok": ok, "durationMs": elapsed }),
         );
         if !json_output {
-            println!(
+            out!(
                 "{} MCP {server}/{tool} {elapsed}ms",
                 if ok { "✓" } else { "✗" }
             );
@@ -1975,7 +1974,7 @@ async fn spawn_project_prepare(
         json!({ "tool": "project_prepare", "project": repository.slug }),
     );
     if !json_output {
-        println!("→ project_prepare ({})", repository.slug);
+        out!("→ project_prepare ({})", repository.slug);
     }
     tokio::spawn(async move {
         let slug = repository.slug.clone();
@@ -2000,7 +1999,7 @@ async fn spawn_project_prepare(
             json!({ "tool": "project_prepare", "project": slug, "ok": ok, "durationMs": elapsed }),
         );
         if !json_output {
-            println!(
+            out!(
                 "{} project_prepare ({slug}) {elapsed}ms",
                 if ok { "✓" } else { "✗" }
             );
@@ -2487,7 +2486,7 @@ pub(crate) fn emit_event(json_output: bool, event: &str, fields: Value) {
     if let (Some(target), Some(source)) = (value.as_object_mut(), fields.as_object()) {
         target.extend(source.clone());
     }
-    println!("{value}");
+    out!("{value}");
 }
 
 fn is_outdated(current: &str, latest: &str) -> bool {

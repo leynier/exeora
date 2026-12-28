@@ -1,5 +1,6 @@
 use clap::Parser;
 use exeora_cli::cli::{Cli, run};
+use std::io::Write;
 
 fn main() {
     let cli = Cli::parse();
@@ -24,11 +25,13 @@ fn main() {
         }
     };
     if let Err(error) = runtime.block_on(run(cli)) {
-        if json_output {
-            eprintln!("{}", serde_json::json!({ "error": error.to_string() }));
+        let message = if json_output {
+            serde_json::json!({ "error": error.to_string() }).to_string()
         } else {
-            eprintln!("error: {error}");
-        }
+            format!("error: {error}")
+        };
+        // Not `eprintln!`, which fails when the terminal is gone.
+        let _ = writeln!(std::io::stderr(), "{message}");
         exeora_cli::workspace::finish_closing();
         std::process::exit(1);
     }
