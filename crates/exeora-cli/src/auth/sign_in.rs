@@ -101,7 +101,13 @@ impl Places {
             Kept::Keychain => match self.keychain.read() {
                 Ok(value) => serde_json::from_str(&value).ok()?,
                 Err(keyring::Error::NoEntry) => return Some(false),
-                Err(_) => return None,
+                // Whoever signs in now is saved in the file, which is not there
+                // as long as the keychain takes it.
+                Err(_) => {
+                    let other = self.holds(used, Kept::File) == Some(false)
+                        && self.file().is_ok_and(|file| file.exists());
+                    return other.then_some(false);
+                }
             },
             Kept::File => match crate::private::read(&self.file().ok()?, 16 * 1024) {
                 Ok(bytes) => serde_json::from_slice(&bytes).ok()?,
@@ -370,7 +376,7 @@ mod tests {
         other: Mode,
         refuse: Arc<AtomicBool>,
         refreshed: Arc<AtomicUsize>,
-        _home: TempDir,
+        home: TempDir,
     }
 
     impl Fixture {
@@ -420,7 +426,7 @@ mod tests {
                 other,
                 refuse,
                 refreshed,
-                _home: home,
+                home,
             }
         }
 
@@ -509,6 +515,23 @@ mod tests {
         assert!(fixture.is_not_signed_in().await);
         fixture.ring.set(Mode::Unreadable);
         assert!(fixture.is_not_signed_in().await);
+    }
+
+    #[tokio::test]
+    async fn another_sign_in_is_noticed_though_the_keychain_cannot_be_read() {
+        let fixture = Fixture::signed_in(3600).await;
+        fixture.ring.set(Mode::Unreadable);
+        assert_eq!(fixture.auth.is_same_sign_in().await, None);
+        let Mode::Holds(other) = &fixture.other else {
+            unreachable!()
+        };
+        // The keychain does not take it, so it is in the file.
+        let file = fixture.home.path().join("credentials.json");
+        crate::private::write(&file, other.as_bytes(), 0o600).unwrap();
+        assert_eq!(fixture.auth.is_same_sign_in().await, Some(false));
+        fixture.auth.forget_access_token().await;
+        fixture.auth.access_token().await.unwrap();
+        assert_eq!(fixture.auth.is_same_sign_in().await, Some(true));
     }
 
     #[tokio::test]
