@@ -401,9 +401,10 @@ export const TOOL_DEFINITIONS = {
     description:
       "Start a command in the project or under `~/.agents/skills/` and return immediately with a handle, for anything that outlives a single " +
       "call: a dev server, a watch task, a long test run. Read its output with get_command_output " +
-      "and stop it with kill_command. It keeps running until it exits or is killed, but dies with " +
-      "the connection to Exeora, so nothing is left running once nobody is watching. Use " +
-      "run_command for anything that finishes on its own.",
+      "and stop it with kill_command. It keeps running until it exits or is killed. If the machine " +
+      "loses its connection to Exeora, it is ended after 60 seconds at the latest: when the machine " +
+      "is back, ask get_command_output about it before starting it again. Use run_command for " +
+      "anything that finishes on its own.",
     inputSchema: StartCommandInput,
     outputSchema: StartCommandOutput,
     readOnly: false,

@@ -27,7 +27,7 @@ const ACCOUNT: &str = "refresh-token";
 const EARLY_REFRESH_MS: u64 = 60_000;
 const MAX_CLIENT_METADATA_BYTES: usize = 64 * 1024;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredCredentials {
     pub refresh_token: String,
@@ -53,10 +53,17 @@ struct CachedToken {
     expires_at: u64,
 }
 
+/// Nobody is signed in on this machine, or no longer.
+#[derive(Debug, thiserror::Error)]
+#[error("Not signed in. Run `exeora login` first.")]
+pub struct NotSignedIn;
+
 pub struct AuthManager {
     gateway: String,
     http: reqwest::Client,
     cached: AsyncMutex<Option<CachedToken>>,
+    /// The saved sign-in that the token in memory came from.
+    signed_in: Arc<Mutex<Option<StoredCredentials>>>,
     /// Set on a cloud machine: the token is read from here and never refreshed.
     machine_token_file: Option<std::path::PathBuf>,
 }
@@ -113,6 +120,7 @@ impl AuthManager {
             gateway,
             http,
             cached: AsyncMutex::new(None),
+            signed_in: Arc::default(),
             machine_token_file: None,
         }
     }
@@ -130,6 +138,7 @@ impl AuthManager {
             gateway,
             http,
             cached: AsyncMutex::new(None),
+            signed_in: Arc::default(),
             machine_token_file: Some(file),
         }
     }
@@ -155,8 +164,7 @@ impl AuthManager {
             }
         }
 
-        let credentials = load_credentials()?
-            .ok_or_else(|| anyhow!("Not signed in. Run `exeora login` first."))?;
+        let credentials = load_credentials()?.ok_or(NotSignedIn)?;
         let origin = gateway.origin().ascii_serialization();
         if credentials.issuer != origin {
             bail!(
@@ -178,7 +186,7 @@ impl AuthManager {
             .await?;
         if matches!(response.status().as_u16(), 400 | 401) {
             clear_credentials()?;
-            bail!("Not signed in. Run `exeora login` first.");
+            bail!(NotSignedIn);
         }
         if !response.status().is_success() {
             bail!(
@@ -191,11 +199,34 @@ impl AuthManager {
             .access_token
             .ok_or_else(|| anyhow!("The gateway returned no access token."))?;
         let expires_at = crate::protocol::now_ms() + token.expires_in.unwrap_or(3600) * 1000;
+        self.remember_sign_in(credentials);
         *self.cached.lock().await = Some(CachedToken {
             token: access.clone(),
             expires_at,
         });
         Ok(access)
+    }
+
+    fn remember_sign_in(&self, credentials: StoredCredentials) {
+        if let Ok(mut signed_in) = self.signed_in.lock() {
+            *signed_in = Some(credentials);
+        }
+    }
+
+    /// Whether the sign-in that is saved on this machine is still the one that
+    /// the token in memory came from: nobody signed out, or in again. One that
+    /// cannot be read has not changed as far as is known.
+    pub async fn is_same_sign_in(&self) -> bool {
+        let signed_in = self.signed_in.clone();
+        // The keychain is asked, which can take a while.
+        let same = tokio::task::spawn_blocking(move || {
+            let used = signed_in.lock().ok().and_then(|used| used.clone());
+            match (used, load_credentials()) {
+                (Some(used), Ok(saved)) => saved == Some(used),
+                _ => true,
+            }
+        });
+        same.await.unwrap_or(true)
     }
 
     pub async fn cache_access_token(&self, token: String, expires_at: u64) {
@@ -387,10 +418,12 @@ impl AuthManager {
             );
         }
         let token: LoginTokenResponse = response.json().await?;
-        save_credentials(&StoredCredentials {
+        let credentials = StoredCredentials {
             refresh_token: token.refresh_token,
             issuer: expected_issuer,
-        })?;
+        };
+        save_credentials(&credentials)?;
+        self.remember_sign_in(credentials);
         let result = LoginResult {
             access_token: token.access_token,
             expires_at: crate::protocol::now_ms() + token.expires_in * 1000,

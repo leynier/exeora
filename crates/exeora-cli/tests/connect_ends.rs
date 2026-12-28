@@ -1,4 +1,5 @@
-//! What `connect` leaves behind when it ends: nothing, however it ends. The
+//! What `connect` leaves behind when it ends: nothing, however it ends. And
+//! what goes on while its connection is lost. The
 //! real program against a stand-in gateway, with commands that write to a file
 //! for as long as they live.
 
@@ -23,6 +24,11 @@ const BEAT: Duration = Duration::from_secs(if cfg!(windows) { 4 } else { 2 });
 
 /// A background command, one that this one started, and a foreground command.
 const COMMANDS: [&str; 3] = ["background", "child", "foreground"];
+/// The ones of `COMMANDS` that run in the background.
+#[cfg(unix)]
+const BACKGROUND: [&str; 2] = ["background", "child"];
+/// Every name that a test gives to a command.
+const NAMES: [&str; 4] = ["background", "child", "foreground", "unknown"];
 
 /// Outside Linux the sign-in of a test cannot be kept apart from the real one:
 /// the keychain of the system is asked first. So only where nobody is signed in.
@@ -33,7 +39,11 @@ fn may_sign_in() -> bool {
 struct Machine {
     home: tempfile::TempDir,
     connect: Child,
-    socket: WebSocketStream<TcpStream>,
+    listener: TcpListener,
+    /// How long the access token is good for, in seconds.
+    token_for: u64,
+    /// None while the connection is cut.
+    socket: Option<WebSocketStream<TcpStream>>,
 }
 
 impl Drop for Machine {
@@ -47,6 +57,10 @@ impl Drop for Machine {
 
 impl Machine {
     async fn start(prepare: impl FnOnce(&mut Command)) -> Self {
+        Self::start_with(3600, prepare).await
+    }
+
+    async fn start_with(token_for: u64, prepare: impl FnOnce(&mut Command)) -> Self {
         let home = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let gateway = format!("http://{}", listener.local_addr().unwrap());
@@ -84,17 +98,29 @@ impl Machine {
             .stderr(Stdio::piped());
         prepare(&mut command);
         let connect = command.spawn().unwrap();
-        let socket = tokio::time::timeout(PATIENCE, relay(&listener))
-            .await
-            .expect("connect dials the relay");
         let mut machine = Self {
             home,
             connect,
-            socket,
+            listener,
+            token_for,
+            socket: None,
         };
-        machine.until("hello").await;
-        machine.send(json!({ "type": "hello.ack" })).await;
+        machine.let_in().await;
         machine
+    }
+
+    /// Waits until `connect` dials the relay.
+    async fn dialled(&self) -> TcpStream {
+        tokio::time::timeout(PATIENCE, dial(&self.listener, self.token_for))
+            .await
+            .expect("connect dials the relay")
+    }
+
+    async fn let_in(&mut self) {
+        let stream = self.dialled().await;
+        self.socket = Some(accept_async(stream).await.unwrap());
+        self.until("hello").await;
+        self.send(json!({ "type": "hello.ack" })).await;
     }
 
     fn project(&self) -> PathBuf {
@@ -103,12 +129,14 @@ impl Machine {
 
     async fn send(&mut self, frame: Value) {
         let frame = Message::Text(frame.to_string().into());
-        self.socket.send(frame).await.unwrap();
+        let socket = self.socket.as_mut().expect("connected");
+        socket.send(frame).await.unwrap();
     }
 
     async fn until(&mut self, kind: &str) -> Value {
         loop {
-            let message = tokio::time::timeout(PATIENCE, self.socket.next())
+            let socket = self.socket.as_mut().expect("connected");
+            let message = tokio::time::timeout(PATIENCE, socket.next())
                 .await
                 .expect("a frame in time")
                 .expect("the socket is open")
@@ -128,10 +156,15 @@ impl Machine {
             Some(_) => script.to_owned(),
             None => format!("{script}.{}", if cfg!(windows) { "bat" } else { "sh" }),
         };
+        let command = json!({ "command": format!("{runner}{script}") });
+        self.ask(tool, command).await;
+    }
+
+    async fn ask(&mut self, tool: &str, arguments: Value) {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         self.send(json!({
             "type": "tool.call", "requestId": tool, "projectId": "prj_1", "tool": tool,
-            "arguments": { "command": format!("{runner}{script}") },
+            "arguments": arguments,
             "policy": { "mode": "allow_all" },
             "expiresAt": now.as_millis() as u64 + 60_000,
         }))
@@ -139,27 +172,30 @@ impl Machine {
     }
 
     /// Starts one of each kind of command and waits until all of them live.
-    async fn run_commands(&mut self) {
+    /// Answers with the handle of the one in the background.
+    async fn run_commands(&mut self) -> String {
         self.call("start_command", "both").await;
         let started = self.until("tool.result").await;
         assert_eq!(started["result"]["ok"], true, "{started}");
+        let handle = started["result"]["value"]["processId"].as_str().unwrap();
         self.call("run_command", "one").await;
         let since = Instant::now();
         while COMMANDS.iter().any(|name| beats(&self.project(), name) < 2) {
             assert!(since.elapsed() < PATIENCE, "the commands start");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        handle.to_owned()
     }
 
     /// Which commands still write.
     async fn alive(&self) -> Vec<&'static str> {
-        let count = || COMMANDS.map(|name| beats(&self.project(), name));
+        let count = || NAMES.map(|name| beats(&self.project(), name));
         let before = count();
         tokio::time::sleep(BEAT).await;
         let after = count();
-        (0..COMMANDS.len())
+        (0..NAMES.len())
             .filter(|index| after[*index] > before[*index])
-            .map(|index| COMMANDS[index])
+            .map(|index| NAMES[index])
             .collect()
     }
 
@@ -223,8 +259,9 @@ fn write_project(project: &Path) {
     }
 }
 
-/// Answers what `connect` asks before it dials, and then takes the dial.
-async fn relay(listener: &TcpListener) -> WebSocketStream<TcpStream> {
+/// Answers what `connect` asks before it dials the relay, and then hands over
+/// the dial, which nobody has answered yet.
+async fn dial(listener: &TcpListener, token_for: u64) -> TcpStream {
     let origin = format!("http://{}", listener.local_addr().unwrap());
     loop {
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -238,7 +275,7 @@ async fn relay(listener: &TcpListener) -> WebSocketStream<TcpStream> {
             tokio::time::sleep(Duration::from_millis(2)).await;
         };
         if path.starts_with("/api/relay/") {
-            return accept_async(stream).await.unwrap();
+            return stream;
         }
         let answer = match path.as_str() {
             "/oauth/cli-client" => json!({
@@ -246,18 +283,18 @@ async fn relay(listener: &TcpListener) -> WebSocketStream<TcpStream> {
                 "authorizationEndpoint": format!("{origin}/oauth/authorize"),
                 "tokenEndpoint": format!("{origin}/oauth/token"),
             }),
-            "/oauth/token" => json!({ "access_token": "test", "expires_in": 3600 }),
+            "/oauth/token" => json!({ "access_token": "test", "expires_in": token_for }),
             "/api/devices" => json!([{
                 "id": "dev_1", "name": "test", "platform": "linux", "online": false,
                 "lastSeenAt": 1, "revokedAt": null, "cliVersion": "0.0.0",
             }]),
             _ => Value::Null,
         };
-        respond(&mut stream, &answer.to_string()).await;
+        respond(&mut stream, "200 OK", &answer.to_string()).await;
     }
 }
 
-async fn respond(stream: &mut TcpStream, body: &str) {
+async fn respond(stream: &mut TcpStream, status: &str, body: &str) {
     let mut request = Vec::new();
     loop {
         let text = String::from_utf8_lossy(&request).to_lowercase();
@@ -275,7 +312,7 @@ async fn respond(stream: &mut TcpStream, body: &str) {
         }
     }
     let answer = format!(
-        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(answer.as_bytes()).await.unwrap();
@@ -444,5 +481,174 @@ mod signals {
             .map(|id| id.parse().unwrap())
             .find(|id| unsafe { libc::getsid(*id) } == *id)
             .expect("connect has a guard")
+    }
+}
+
+#[cfg(unix)]
+mod cuts {
+    use super::*;
+
+    impl Machine {
+        /// Loses the connection, with a goodbye or without one.
+        async fn cut(&mut self, goodbye: bool) {
+            let mut socket = self.socket.take().expect("connected");
+            if goodbye {
+                socket.close(None).await.unwrap();
+            }
+        }
+
+        /// Runs the commands, and asks about the one in the background once.
+        async fn run_known_commands(&mut self) -> String {
+            let handle = self.run_commands().await;
+            assert_eq!(self.output(&handle).await["result"]["ok"], true);
+            handle
+        }
+
+        async fn output(&mut self, handle: &str) -> Value {
+            self.ask("get_command_output", json!({ "processId": handle }))
+                .await;
+            self.until("tool.result").await
+        }
+
+        /// Waits until nothing runs any more, for as long as that may take
+        /// when it does not wait for the 60 seconds.
+        async fn all_ended_at_once(&self, what: &str) {
+            let since = Instant::now();
+            while !self.alive().await.is_empty() {
+                assert!(since.elapsed() < Duration::from_secs(20), "{what}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_background_command_goes_on_through_a_cut_and_nothing_else_does() {
+        if !may_sign_in() {
+            return;
+        }
+        let cuts = [true, false].map(|goodbye| async move {
+            let mut machine = Machine::start(|_| {}).await;
+            // Nobody asks about this one.
+            machine.call("start_command", "beat.sh unknown").await;
+            let unknown = machine.until("tool.result").await;
+            let unknown = unknown["result"]["value"]["processId"].as_str().unwrap();
+            let handle = machine.run_known_commands().await;
+            assert_eq!(machine.alive().await, NAMES);
+
+            machine.cut(goodbye).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(machine.alive().await, BACKGROUND, "{goodbye}");
+
+            machine.let_in().await;
+            assert_eq!(machine.alive().await, BACKGROUND, "{goodbye}");
+            let output = machine.output(&handle).await;
+            assert_eq!(output["result"]["value"]["running"], true, "{output}");
+            let output = machine.output(unknown).await;
+            assert_eq!(output["result"]["error"]["code"], "UNKNOWN_PROCESS");
+
+            machine
+                .ask("kill_command", json!({ "processId": handle }))
+                .await;
+            let killed = machine.until("tool.result").await;
+            assert_eq!(killed["result"]["value"]["killed"], true, "{killed}");
+            assert_eq!(machine.alive().await, [""; 0]);
+        });
+        futures_util::future::join_all(cuts).await;
+    }
+
+    #[tokio::test]
+    async fn a_machine_that_is_refused_ends_everything() {
+        if !may_sign_in() {
+            return;
+        }
+        let refusals =
+            ["401 Unauthorized", "403 Forbidden", "404 Not Found"].map(|status| async move {
+                let mut machine = Machine::start(|_| {}).await;
+                machine.run_known_commands().await;
+                machine.cut(true).await;
+                let mut stream = machine.dialled().await;
+                respond(&mut stream, status, "{\"error\":\"revoked\"}").await;
+                machine.ended().await;
+                assert_eq!(machine.alive().await, [""; 0], "{status}");
+            });
+        futures_util::future::join_all(refusals).await;
+    }
+
+    /// The other one is let in, and this one is told to go.
+    #[tokio::test]
+    async fn a_second_connect_ends_what_the_first_one_runs() {
+        if !may_sign_in() {
+            return;
+        }
+        let mut machine = Machine::start(|_| {}).await;
+        machine.run_known_commands().await;
+        let reason = "This device connected through a newer Exeora CLI session.";
+        machine
+            .send(json!({ "type": "shutdown", "reason": reason }))
+            .await;
+        let errors = machine.ended().await;
+        assert!(errors.contains(reason), "{errors}");
+        assert_eq!(machine.alive().await, [""; 0]);
+    }
+
+    /// While a dial hangs that nobody answers.
+    #[tokio::test]
+    async fn signing_out_ends_everything_at_once() {
+        if !may_sign_in() {
+            return;
+        }
+        let ways = ["out", "in as somebody else", "project removed"].map(|way| async move {
+            let mut machine = Machine::start(|_| {}).await;
+            machine.run_known_commands().await;
+            machine.cut(true).await;
+            assert_eq!(machine.alive().await, BACKGROUND);
+
+            let credentials = machine.home.path().join("credentials.json");
+            let config = machine.home.path().join("config.json");
+            match way {
+                "out" => fs::remove_file(credentials).unwrap(),
+                "project removed" => {
+                    let text = fs::read_to_string(&config).unwrap();
+                    let mut value: Value = serde_json::from_str(&text).unwrap();
+                    value["projects"] = json!([]);
+                    fs::write(&config, value.to_string()).unwrap();
+                }
+                _ => {
+                    let text = fs::read_to_string(&credentials).unwrap();
+                    let other = text.replace("\"test\"", "\"another\"");
+                    assert_ne!(text, other);
+                    fs::write(&credentials, other).unwrap();
+                }
+            }
+            machine.all_ended_at_once(way).await;
+            assert!(machine.connect.try_wait().unwrap().is_none(), "{way}");
+        });
+        futures_util::future::join_all(ways).await;
+    }
+
+    /// With a request that nobody answers, to the relay or for a new token.
+    #[tokio::test]
+    async fn stopping_connect_during_a_cut_ends_everything_at_once() {
+        if !may_sign_in() {
+            return;
+        }
+        let stops = [
+            (libc::SIGTERM, 3600),
+            (libc::SIGTERM, 1),
+            (libc::SIGKILL, 3600),
+        ]
+        .map(|(signal, token_for)| async move {
+            let what = format!("{signal} {token_for}");
+            let mut machine = Machine::start_with(token_for, |_| {}).await;
+            machine.run_known_commands().await;
+            machine.cut(true).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(machine.alive().await, BACKGROUND, "{what}");
+            let since = Instant::now();
+            machine.signal(signal);
+            machine.ended().await;
+            assert!(since.elapsed() < Duration::from_secs(10), "{what}");
+            assert_eq!(machine.alive().await, [""; 0], "{what}");
+        });
+        futures_util::future::join_all(stops).await;
     }
 }
