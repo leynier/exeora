@@ -1,7 +1,7 @@
 //! Keys that arrive faster than the shell can take them.
 
 use super::{
-    ANSWER_MAX, ANSWER_MIN, COMMANDS_MAX, Keys, PILE_MAX, Printed,
+    ANSWER_MAX, ANSWER_MIN, COMMANDS_MAX, Keys, PILE_MAX, Printed, is_one_key,
     tests::{AT_ONCE, EDITS, Terminal, Written},
 };
 use std::{
@@ -146,5 +146,84 @@ fn keys_that_pile_up_go_out_after_a_moment_and_the_last_ones_apart() {
             let apart = answers.map_or(ANSWER_MAX, |_| ANSWER_MIN);
             assert!(*after - *last >= apart);
         }
+    }
+}
+
+#[test]
+fn only_what_a_key_sends_counts_as_a_key() {
+    let keys = [
+        "a",
+        "ñ",
+        "日",
+        "\r",
+        "\t",
+        "\x7f",
+        "\x01", // characters
+        "\x1b",
+        "\x1bb",
+        "\x1b\r",
+        "\x1b\x7f",
+        "\x1b[",
+        "\x1bO",
+        "\x1bñ", // Escape, Alt
+        "\x1b[A",
+        "\x1bOA",
+        "\x1b[H",
+        "\x1bOF",
+        "\x1b[Z",
+        "\x1b[1;5C",
+        "\x1b[1;10D", // arrows
+        "\x1b[3~",
+        "\x1b[3;5~",
+        "\x1bOP",
+        "\x1b[15~",
+        "\x1b[24;2~",
+        "\x1b[1;2S", // others
+    ];
+    for key in keys {
+        assert!(is_one_key(key.as_bytes()), "{key:?}");
+    }
+    let others = [
+        "ls",
+        "\x1bls\r",
+        "\x1b\x1b[A",
+        "\x1b[A\r",
+        "\x1b[Als\r",
+        "e\u{301}", // more than one
+        "\x1b[1;1R",
+        "\x1b[24;80R",
+        "\x1b[0n",
+        "\x1b[?1;2c",
+        "\x1b[>0;1c",
+        "\x1b[I",
+        "\x1b[O", // answers
+        "\x1b[?2004;1$y",
+        "\x1b[8;24;80t",
+        "\x1b[<0;1;1M",
+        "\x1b]11;?\x07",
+        "\x1bP1$r0m\x1b\\", // more
+        "\x1b[200~",
+        "\x1b[201~",
+        "\x1b[200~a\x1b[201~", // pasted
+    ];
+    for other in others {
+        assert!(!is_one_key(other.as_bytes()), "{other:?}");
+    }
+    assert!(!is_one_key(b"\xff\xfe"));
+}
+
+#[test]
+fn an_answer_of_the_terminal_in_a_pile_is_kept() {
+    let command = b"a\r\x03";
+    let pile: Vec<&[u8]> = command.chunks(1).collect::<Vec<_>>().repeat(30);
+    for answer in [&b"\x1b[24;80R"[..], b"\x1b[?1;2c", b"\x1bls\r"] {
+        let messages = [&pile[..], &[answer], &pile, &[b"l", b"s", b"\r"]].concat();
+        let (got, _) = written(&messages, false);
+        let all = bytes(&got);
+        let kept = all.windows(answer.len()).filter(|part| *part == answer);
+        assert_eq!(kept.count(), 1);
+        assert!(all.ends_with(b"\x03ls\r"));
+        // The commands around it are left out as before.
+        assert!(all.len() < messages.concat().len());
     }
 }
