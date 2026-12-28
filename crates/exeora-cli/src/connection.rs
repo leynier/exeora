@@ -206,7 +206,8 @@ async fn wait_at_gate(
     );
 }
 
-/// Ctrl-C on a laptop; the service runtime's SIGTERM on a machine.
+/// Ctrl-C or a closed terminal on a laptop; the service runtime's SIGTERM on
+/// a machine.
 fn spawn_signal_watchers(stop: CancellationToken) {
     let interrupt = stop.clone();
     tokio::spawn(async move {
@@ -214,14 +215,35 @@ fn spawn_signal_watchers(stop: CancellationToken) {
         interrupt.cancel();
     });
     #[cfg(unix)]
+    {
+        use tokio::signal::unix::SignalKind;
+        stop_on(SignalKind::terminate(), stop.clone());
+        // Under `nohup` a closed terminal is not a reason to stop.
+        if !ignores_hangup() {
+            stop_on(SignalKind::hangup(), stop);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn stop_on(kind: tokio::signal::unix::SignalKind, stop: CancellationToken) {
     tokio::spawn(async move {
-        if let Ok(mut terminate) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            terminate.recv().await;
+        if let Ok(mut signal) = tokio::signal::unix::signal(kind) {
+            signal.recv().await;
             stop.cancel();
         }
     });
+}
+
+#[cfg(unix)]
+fn ignores_hangup() -> bool {
+    let mut action = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
+    // SAFETY: with no new action the call only writes the current one, to
+    // memory of that type.
+    unsafe {
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), action.as_mut_ptr()) == 0
+            && action.assume_init().sa_sigaction == libc::SIG_IGN
+    }
 }
 
 /// Waits out a reconnect delay, unless a stop or a wake request cuts it short.
@@ -306,6 +328,10 @@ pub async fn connect_forever(
     let (terminal_tx, mut terminal_rx) = mpsc::channel::<Value>(256);
     let in_flight: InFlight = Arc::new(Mutex::new(HashMap::new()));
     let acked = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    if mode.is_local() {
+        tokio::spawn(tend_guard(engine.clone(), json_output));
+    }
     if let Some(runtime) = mode.cloud() {
         runtime.spawn_http_server();
         runtime.spawn_keepalive(engine.clone(), workspace.clone(), in_flight.clone());
@@ -362,6 +388,7 @@ pub async fn connect_forever(
             Ok(ConnectOutcome::Stopped) => break,
             Ok(ConnectOutcome::Rejected(reason)) if mode.is_local() => {
                 lifecycle.settle(&in_flight).await;
+                engine.settle().await;
                 return Err(anyhow!(reason));
             }
             Ok(ConnectOutcome::Rejected(reason)) => {
@@ -418,13 +445,35 @@ pub async fn connect_forever(
     workspace.kill_all().await;
     mcp.shutdown().await;
     lifecycle.settle(&in_flight).await;
+    engine.settle().await;
     if let Some(runtime) = mode.cloud() {
         runtime.hooks.stop().await;
     }
     if !json_output {
-        println!("Disconnected.");
+        // Not `println!`, which fails when the terminal is gone.
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), "Disconnected.");
     }
     Ok(())
+}
+
+/// Keeps the list of the guard true for commands that ended by themselves and
+/// left something running, and says when there is no guard any more.
+#[cfg(unix)]
+async fn tend_guard(engine: Arc<ToolEngine>, json_output: bool) {
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        // Looks at each one, and so notices the ones that ended.
+        engine.running_processes().await;
+        if !crate::guard::tend() {
+            mcp_notice(
+                json_output,
+                "The process that stops commands if connect is killed has ended. Until connect is started again, they would go on.",
+            );
+        }
+    }
 }
 
 fn mcp_notice(json_output: bool, message: &str) {

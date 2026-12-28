@@ -233,9 +233,12 @@ fn spawn_git<S: AsRef<OsStr>>(
     #[cfg(windows)]
     wrapped.wrap(JobObject);
     wrapped.wrap(KillOnDrop);
-    wrapped
+    let child = wrapped
         .spawn()
-        .map_err(|error| ExeoraError::tool(format!("Could not start Git: {error}")))
+        .map_err(|error| ExeoraError::tool(format!("Could not start Git: {error}")))?;
+    #[cfg(unix)]
+    crate::guard::note(child.id());
+    Ok(child)
 }
 
 /// How many bytes of what git prints are kept.

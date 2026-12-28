@@ -180,6 +180,10 @@ impl ToolEngine {
         self.processes.kill_all().await;
     }
 
+    pub async fn settle(&self) {
+        self.processes.settle().await;
+    }
+
     pub async fn kill_root(&self, root: &Path) {
         self.processes.kill_root(root).await;
     }

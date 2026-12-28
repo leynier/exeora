@@ -11,6 +11,8 @@ pub mod error;
 pub mod generated;
 pub mod gh;
 pub mod git_credential;
+#[cfg(unix)]
+pub mod guard;
 pub mod mcp;
 pub mod policy;
 pub(crate) mod private;
