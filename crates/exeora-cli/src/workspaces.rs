@@ -1440,6 +1440,13 @@ mod tests {
         assert!(config.data().workspaces.is_empty());
     }
 
+    /// A path as git takes it. The long form that Windows gives does not work
+    /// for all of its commands.
+    fn for_git(path: &Path) -> String {
+        let path = path.display().to_string();
+        path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
+    }
+
     #[tokio::test]
     async fn a_removal_fails_as_before_unless_git_says_that_it_forgot_the_folder() {
         type Break = fn(&ProjectEntry, &mut WorkspaceEntry);
@@ -1459,15 +1466,15 @@ mod tests {
                 let old = project.root.with_file_name("old");
                 fs::rename(&project.root, &old).unwrap();
                 git(&old, &["worktree", "repair"]);
-                let from = old.display().to_string();
-                let to = project.root.display().to_string();
+                let from = for_git(&old);
+                let to = for_git(&project.root);
                 git(&old, &["clone", "--quiet", &from, &to]);
                 git(&project.root, &["branch", "fix/login"]);
             }),
             ("the record is of another folder now", |project, entry| {
                 let link = fs::read(entry.git_root.join(".git")).unwrap();
-                let from = entry.git_root.display().to_string();
-                let to = entry.git_root.with_file_name("moved").display().to_string();
+                let from = for_git(&entry.git_root);
+                let to = for_git(&entry.git_root.with_file_name("moved"));
                 git(&project.root, &["worktree", "move", &from, &to]);
                 fs::create_dir(&entry.git_root).unwrap();
                 fs::write(entry.git_root.join(".git"), link).unwrap();
@@ -1476,14 +1483,16 @@ mod tests {
                 let link = fs::read(entry.git_root.join(".git")).unwrap();
                 forget(project, entry);
                 let old = project.root.with_file_name("old");
-                let link = String::from_utf8(link).unwrap().replace(
-                    &project.root.display().to_string(),
-                    &old.display().to_string(),
-                );
-                fs::write(entry.git_root.join(".git"), link).unwrap();
+                // Git writes the path with these slashes on Windows too.
+                let name = project.root.file_name().unwrap().to_string_lossy();
+                let record = |name: &str| format!("/{name}/.git/worktrees/");
+                let link = String::from_utf8(link).unwrap();
+                let moved = link.replace(&record(&name), &record("old"));
+                assert_ne!(moved, link);
+                fs::write(entry.git_root.join(".git"), moved).unwrap();
                 fs::rename(&project.root, &old).unwrap();
-                let from = old.display().to_string();
-                let to = project.root.display().to_string();
+                let from = for_git(&old);
+                let to = for_git(&project.root);
                 git(&old, &["clone", "--quiet", &from, &to]);
                 git(&project.root, &["branch", "fix/login"]);
             }),
