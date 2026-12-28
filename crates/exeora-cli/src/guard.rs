@@ -289,6 +289,8 @@ fn stand_guard(list: &OwnedFd, connect: libc::pid_t) {
             entries.retain(|entry| entry.state() != State::Over);
         }
     }
+    #[cfg(target_os = "macos")]
+    wait_until_gone(connect);
     end(&entries);
 }
 
@@ -358,6 +360,19 @@ fn end(entries: &[Entry]) {
     }
 }
 
+/// The pipe is closed while `connect` still ends. When macOS then finds a
+/// process that stands still in one of its groups, it hangs all of the group up
+/// and lets it go on. That is over once the guard has another parent.
+#[cfg(target_os = "macos")]
+fn wait_until_gone(connect: libc::pid_t) {
+    const AT_MOST: Duration = Duration::from_secs(1);
+    let started = Instant::now();
+    // SAFETY: only asks for the id of the parent.
+    while unsafe { libc::getppid() } == connect && started.elapsed() < AT_MOST {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Ends everything in these groups but the one process of each that is known,
 /// until nothing new has come for a while. That one stands still meanwhile: it
 /// makes no more processes, and as long as it is there, the id of its group
@@ -369,7 +384,14 @@ fn clear_around(known: &mut Vec<&Entry>) {
     let started = Instant::now();
     let mut last_seen = started;
     while !known.is_empty() && last_seen.elapsed() < QUIET && started.elapsed() < AT_MOST {
-        known.retain(|entry| entry.state() == State::Running);
+        known.retain(|entry| {
+            let state = entry.state();
+            if state == State::Unsure {
+                // Nobody ends it from here on, so it must not stand still.
+                unsafe { libc::kill(entry.process, libc::SIGCONT) };
+            }
+            state == State::Running
+        });
         for entry in known.iter() {
             // Before the others are ended, or it might notice and end as well.
             // The system forgets a stop that comes while a process becomes
