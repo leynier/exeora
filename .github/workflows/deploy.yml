@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      immediate:
+        description: Do not wait for busy relays. Ends every command and terminal of their machines.
+        type: boolean
+        default: false
 
 # The Worker and its D1 database deploy as one unit. Overlapping runs could
 # apply a migration underneath another deploy, so they are serialised rather
@@ -28,9 +33,52 @@ jobs:
       # The CLI is released on its own, and its workflow runs them.
       cli-platforms: false
 
+  # Nothing that is deployed reads the CLI's folder, and every deploy can cut a
+  # machine that is at work. So a push that changes nothing else is not
+  # deployed. It is compared with the last commit that was really deployed, not
+  # with the push before it, which may have left the queue. After a deploy that
+  # did not end well nobody knows what is live, so then everything is deployed.
+  # The runs of this workflow never overlap, so that commit cannot change
+  # meanwhile. Whatever goes wrong here leaves the answer out: then it deploys.
+  compare:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      deployments: read
+    outputs:
+      only-cli: ${{ steps.changes.outputs.only-cli }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Compare with what is deployed
+        id: changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          deployed="$(gh api graphql -F owner='{owner}' -F name='{repo}' -f query='
+            query($owner: String!, $name: String!) {
+              repository(owner: $owner, name: $name) {
+                deployments(environments: ["production"], last: 1, orderBy: {field: CREATED_AT, direction: ASC}) {
+                  nodes { commitOid latestStatus { state } }
+                }
+              }
+            }' --jq '.data.repository.deployments.nodes[] | select(.latestStatus.state == "SUCCESS") | .commitOid')" || deployed=""
+          if sh scripts/only-cli-changed.sh "$deployed" "$GITHUB_SHA"; then
+            echo 'only-cli=true' >> "$GITHUB_OUTPUT"
+          fi
+
   deploy:
-    needs: check
-    if: github.ref == 'refs/heads/main'
+    needs: [check, compare]
+    # `compare` is skipped for a run by hand, which always deploys. Without
+    # `!cancelled()` that skip, or a failure there, would keep this job from
+    # running at all.
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && needs.check.result == 'success' &&
+      needs.compare.outputs.only-cli != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: production
@@ -126,6 +174,10 @@ jobs:
       # costs a window of failed calls, and is only worth taking when a two-step
       # expand/contract release would cost more.
       #
+      # A busy Durable Object keeps the old code for up to a day after the
+      # deploy (`code_update_strategy` in wrangler.jsonc), so the old code has
+      # to work with the new schema for that long, not only for this minute.
+      #
       # The build runs alongside: it is local, and the deploy waits for both.
       - parallel:
           - name: Apply D1 migrations
@@ -150,6 +202,7 @@ jobs:
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           workingDirectory: apps/gateway
           packageManager: bun
+          command: ${{ inputs.immediate && 'deploy --durable-objects-code-update-mode immediate' || 'deploy' }}
           secrets: ${{ steps.worker-secrets.outputs.names }}
         env:
           # GitHub refuses repository secrets whose name starts with GITHUB_,

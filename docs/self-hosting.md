@@ -187,7 +187,7 @@ bun run deploy
 
 ### Continuous deploy (this repository)
 
-Every push to `main` runs the reusable CI workflow on that exact commit before applying D1 migrations, building the site and deploying the Worker (`.github/workflows/deploy.yml`). Pull requests also run `.github/workflows/ci.yml` on their pull request SHA. Both a direct push to `main` and `workflow_dispatch` require successful CI before deployment; the deployment job runs only for `main`.
+Every push to `main` runs the reusable CI workflow on that exact commit before applying D1 migrations, building the site and deploying the Worker, unless only the CLI changed (`.github/workflows/deploy.yml`). Pull requests also run `.github/workflows/ci.yml` on their pull request SHA. Both a direct push to `main` and `workflow_dispatch` require successful CI before deployment; the deployment job runs only for `main`.
 
 Repository secrets under Settings → Secrets and variables → Actions:
 
