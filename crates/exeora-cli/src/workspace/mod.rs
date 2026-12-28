@@ -1,12 +1,15 @@
 pub mod clone;
+mod closing;
 mod files;
 mod git;
 mod ignored;
 mod keys;
+mod line;
 mod search;
 mod terminal;
 mod turns;
 
+pub use closing::finish as finish_closing;
 pub(crate) use terminal::send_control;
 
 use crate::error::ExeoraError;
@@ -113,6 +116,11 @@ impl WorkspaceEngine {
 
     pub async fn kill_root(&self, root: &Path) {
         self.terminals.kill_root(root).await;
+    }
+
+    /// For at most two seconds: until the shells closed in this root ended.
+    pub async fn wait_for_shells(&self, root: &Path) {
+        self.terminals.wait_for_shells(root).await;
     }
 }
 

@@ -29,6 +29,7 @@ fn main() {
         } else {
             eprintln!("error: {error}");
         }
+        exeora_cli::workspace::finish_closing();
         std::process::exit(1);
     }
 }

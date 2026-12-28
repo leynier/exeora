@@ -43,7 +43,9 @@ export function RemoveWorkspaceDialog({
       toast(
         result.status === "removing"
           ? `Removing ${entry.target.label}. Its instance is being destroyed.`
-          : `${entry.target.label} was removed from ${entry.target.where}.`,
+          : [`${entry.target.label} was removed from ${entry.target.where}.`, result.note]
+              .filter(Boolean)
+              .join(" "),
       );
       void refreshPlaces(queryClient, entry.target.projectId);
       void queryClient.invalidateQueries({ queryKey: keys.allCalls });
