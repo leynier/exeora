@@ -496,7 +496,7 @@ pub async fn remove_checkout(
     }
     let mut note = forgotten.then(|| {
         format!(
-            "The folder {} is still there. Git no longer knows it as a workspace, so nothing that is left in it was deleted.",
+            "The folder {} is still there. The project's repository does not know it, so nothing that is left in it was deleted.",
             entry.git_root.display()
         )
     });
