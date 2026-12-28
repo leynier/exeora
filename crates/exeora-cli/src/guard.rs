@@ -366,15 +366,19 @@ fn end(entries: &[Entry]) {
 fn clear_around(known: &mut Vec<&Entry>) {
     const QUIET: Duration = Duration::from_millis(50);
     const AT_MOST: Duration = Duration::from_secs(2);
-    for entry in known.iter() {
-        unsafe { libc::kill(-entry.group, libc::SIGSTOP) };
-    }
     let started = Instant::now();
     let mut last_seen = started;
     while !known.is_empty() && last_seen.elapsed() < QUIET && started.elapsed() < AT_MOST {
-        // Somebody else may have ended it.
         known.retain(|entry| entry.state() == State::Running);
         for entry in known.iter() {
+            // Before the others are ended, or it might notice and end as well.
+            // The system forgets a stop that comes while a process becomes
+            // another program.
+            if !stands_still(entry.process) {
+                unsafe { libc::kill(entry.process, libc::SIGSTOP) };
+                last_seen = Instant::now();
+                continue;
+            }
             for other in Look::new().members(entry.group) {
                 if other.process != entry.process {
                     unsafe { libc::kill(other.process, libc::SIGKILL) };
@@ -473,22 +477,9 @@ fn seen_in(process: libc::pid_t, stat: &[u8]) -> Seen {
 
 #[cfg(target_os = "macos")]
 fn look(id: libc::pid_t) -> Seen {
-    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
-    let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    // SAFETY: the call writes at most `size` bytes to memory of that size, and
-    // all zeros is a value of the type.
-    let info = unsafe {
-        let read = libc::proc_pidinfo(
-            id,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            info.as_mut_ptr().cast(),
-            size,
-        );
-        if read != size {
-            return gone_or_unknown();
-        }
-        info.assume_init()
+    let info = match about(id) {
+        Ok(info) => info,
+        Err(seen) => return seen,
     };
     if info.pbi_status == libc::SZOMB {
         return Seen::Gone;
@@ -498,6 +489,32 @@ fn look(id: libc::pid_t) -> Seen {
         group: info.pbi_pgid as libc::pid_t,
         started: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
     })
+}
+
+#[cfg(target_os = "macos")]
+fn stands_still(id: libc::pid_t) -> bool {
+    about(id).is_ok_and(|info| info.pbi_status == libc::SSTOP)
+}
+
+#[cfg(target_os = "macos")]
+fn about(id: libc::pid_t) -> Result<libc::proc_bsdinfo, Seen> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: the call writes at most `size` bytes to memory of that size, and
+    // all zeros is a value of the type.
+    unsafe {
+        let read = libc::proc_pidinfo(
+            id,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        );
+        if read != size {
+            return Err(gone_or_unknown());
+        }
+        Ok(info.assume_init())
+    }
 }
 
 /// Elsewhere nothing is known, so nothing is written down and nothing ended.
@@ -698,16 +715,36 @@ mod tests {
                 unsafe { libc::kill(-known.group, libc::SIGKILL) };
                 finish([Some(leader.0.id())]).await;
             }
-            // Longer than it takes to make a process, and to end one.
+            // Longer than it takes to make a process.
+            std::thread::sleep(Duration::from_millis(15));
+            // On a busy machine one that was ended is there for a moment, and
+            // one that was missed for 5 seconds.
             let since = Instant::now();
-            let mut left = Vec::new();
-            while since.elapsed() < Duration::from_millis(20) {
-                left = Look::new().members(known.group);
+            let mut left = Look::new().members(known.group);
+            while !left.is_empty() && since.elapsed() < Duration::from_secs(2) {
                 std::thread::sleep(Duration::from_millis(5));
+                left = Look::new().members(known.group);
             }
             unsafe { libc::kill(-known.group, libc::SIGKILL) };
             assert_eq!(left, [], "{number}, by the guard: {by_the_guard}");
             leader.0.wait().unwrap();
+        }
+    }
+
+    /// Also one that becomes another program at the moment it is told to.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_known_process_stands_still_until_the_end() {
+        for number in 0..100 {
+            let mut command = Command::new("sh");
+            command.args(["-c", "exec sh -c 'exec sh -c \"exec sleep 5\"'"]);
+            let leader = Ended(command.process_group(0).spawn().unwrap());
+            let entry = written_down(&leader);
+            std::thread::sleep(Duration::from_micros(number * 80));
+            let mut known = vec![&entry];
+            super::clear_around(&mut known);
+            assert_eq!(known, [&entry], "{number}");
+            assert!(super::stands_still(entry.process), "{number}");
         }
     }
 
