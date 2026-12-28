@@ -115,4 +115,70 @@ describe("terminal output on its way to the screen", () => {
     view.draw(1);
     expect(view.text().endsWith("prompt $ ")).toBe(true);
   });
+
+  describe("with output missing", () => {
+    function watched() {
+      const view = screen();
+      const missed: string[] = [];
+      const output = new TerminalOutput(
+        view,
+        () => false,
+        () => {},
+        () => missed.push(view.text()),
+      );
+      return { view, missed, output };
+    }
+
+    it("says so once, when the end of it is drawn", () => {
+      const { view, missed, output } = watched();
+      for (let n = 1; n <= 3_000; n += 1) output.show(frame(n));
+      output.show("the end");
+      expect(missed).toEqual([]);
+      view.draw();
+      expect(missed).toHaveLength(1);
+      expect(missed[0]?.endsWith("the end")).toBe(true);
+      output.show("and on");
+      view.draw();
+      expect(missed).toHaveLength(1);
+    });
+
+    it("says nothing when all of it was drawn, however late", () => {
+      const { view, missed, output } = watched();
+      for (let n = 0; n * FRAME < WAITING_LIMIT + KEPT_LIMIT / 2; n += 1) output.show(frame(n));
+      view.draw();
+      expect(view.text()).not.toContain("not shown");
+      expect(missed).toEqual([]);
+    });
+
+    it("says so after what it was sent, when the relay left some out", () => {
+      const { view, missed, output } = watched();
+      output.show("the end the relay kept");
+      output.missed();
+      expect(missed).toEqual([]);
+      view.draw();
+      expect(missed).toEqual(["the end the relay kept"]);
+    });
+
+    it("says so at the end when only the relay left some out and the screen is behind", () => {
+      const { view, missed, output } = watched();
+      let n = 0;
+      for (; n * FRAME < WAITING_LIMIT + KEPT_LIMIT / 2; n += 1) output.show(frame(n));
+      output.missed();
+      output.show("the end");
+      view.draw();
+      expect(view.text()).not.toContain("not shown");
+      expect(missed).toHaveLength(1);
+      expect(missed[0]?.endsWith("the end")).toBe(true);
+    });
+
+    it("says it once when both left some out", () => {
+      const { view, missed, output } = watched();
+      for (let n = 1; n <= 3_000; n += 1) output.show(frame(n));
+      output.missed();
+      output.show("the end");
+      view.draw();
+      expect(missed).toHaveLength(1);
+      expect(missed[0]?.endsWith("the end")).toBe(true);
+    });
+  });
 });

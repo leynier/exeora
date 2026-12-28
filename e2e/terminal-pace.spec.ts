@@ -6,7 +6,7 @@ const STEP = 32 * 1024;
 /** Opens the terminal of the project against a machine the spec plays. */
 async function terminal(page: import("@playwright/test").Page) {
   const urls: string[] = [];
-  const messages: Array<{ type: string; position?: number; hidden?: boolean }> = [];
+  const messages: Array<{ type: string; position?: number; hidden?: boolean; rows?: number }> = [];
   let server: WebSocketRoute | undefined;
   await signedIn(page);
   await mockApi(page);
@@ -38,7 +38,11 @@ async function terminal(page: import("@playwright/test").Page) {
         ...(hidden === undefined ? {} : { hidden }),
       }));
   const shown = () => said().map((frame) => frame.position);
-  return { urls, print, said, shown };
+  // Said by the relay after it left some output out.
+  const missed = () => server?.send(JSON.stringify({ type: "terminal.missed", sessionId: "term" }));
+  const rows = () =>
+    messages.filter((frame) => frame.type === "terminal.resize").map((frame) => frame.rows ?? 0);
+  return { urls, print, said, shown, missed, rows };
 }
 
 test("says what it has drawn, once for every step and not for every key", async ({ page }) => {
@@ -112,4 +116,51 @@ test("says so at once when it opens while nobody sees it", async ({ page }) => {
   await expect.poll(said).toEqual([{ hidden: true }]);
   await turn(page, false);
   await expect.poll(said).toEqual([{ hidden: true }, { hidden: false }]);
+});
+
+test("holds nothing up behind another page, and follows again in front", async ({ page }) => {
+  const { print, said } = await terminal(page);
+  print("before\r\n", STEP);
+  await expect.poll(said).toEqual([{ position: STEP }]);
+  await page.getByRole("link", { name: "Projects" }).first().click();
+  await expect.poll(said).toEqual([{ position: STEP }, { position: STEP, hidden: true }]);
+  await page.goBack();
+  await expect.poll(said).toHaveLength(3);
+  expect(said().at(-1)).toEqual({ position: STEP, hidden: false });
+});
+
+test("has a full screen program draw everything again after a gap, and only that", async ({
+  page,
+}) => {
+  const { print, missed, rows } = await terminal(page);
+  print("\x1b[?1049h\x1b[2J\x1b[Hin full screen");
+  await expect(page.locator(".xterm-rows")).toContainText("in full screen");
+  const before = rows().length;
+  await page.waitForTimeout(300);
+  expect(rows()).toHaveLength(before);
+
+  missed();
+  await expect.poll(() => rows().length).toBe(before + 2);
+  const [more = 0, same = 0] = rows().slice(-2);
+  expect(more).toBe(same + 1);
+
+  // A shell at its prompt has nothing to draw again.
+  print("\x1b[?1049lprompt $ ");
+  await expect(page.locator(".xterm-rows")).toContainText("prompt $");
+  missed();
+  await page.waitForTimeout(300);
+  expect(rows()).toHaveLength(before + 2);
+
+  // Nobody sees it: it is drawn again once somebody does, and once.
+  print("\x1b[?1049hagain");
+  await expect(page.locator(".xterm-rows")).toContainText("again");
+  await turn(page, true);
+  missed();
+  missed();
+  await page.waitForTimeout(300);
+  expect(rows()).toHaveLength(before + 2);
+  await turn(page, false);
+  await expect.poll(() => rows().length).toBe(before + 4);
+  await page.waitForTimeout(300);
+  expect(rows()).toHaveLength(before + 4);
 });

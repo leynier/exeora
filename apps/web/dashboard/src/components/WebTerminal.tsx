@@ -44,6 +44,10 @@ export function WebTerminal({
   const sessionId = useRef<string | null>(null);
   const attempt = useRef(0);
   const size = useRef({ cols: 0, rows: 0 });
+  // Nobody sees a terminal behind another one, or behind another screen, either.
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const tellSeen = useRef<(() => void) | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [connecting, setConnecting] = useState(autoConnect);
   const [connected, setConnected] = useState(false);
@@ -133,19 +137,42 @@ export function WebTerminal({
         shown = what.position ?? shown;
         ws.send(JSON.stringify({ type: "terminal.shown", sessionId: sessionId.current, ...what }));
       };
+      const isHidden = () => document.hidden || !activeRef.current;
+      const resize = (rows: number) => {
+        if (ws.readyState !== WebSocket.OPEN || !sessionId.current) return;
+        const { cols } = term;
+        const type = "terminal.resize";
+        ws.send(JSON.stringify({ type, sessionId: sessionId.current, cols, rows }));
+      };
+      // A full screen program repaints only what changed, so what is wrong after
+      // output that was not drawn stays wrong. A new size makes it draw it all.
+      let torn = false;
+      const mend = () => {
+        if (!torn || isHidden()) return;
+        torn = false;
+        if (term.buffer.active.type !== "alternate") return;
+        resize(term.rows + 1);
+        window.setTimeout(() => resize(term.rows), 100);
+      };
       const output = new TerminalOutput(
         term,
-        () => document.hidden,
+        isHidden,
         (position) => {
           drawn = position;
           if (position - shown >= SHOWN_STEP) say({ position });
+        },
+        () => {
+          torn = true;
+          mend();
         },
       );
       // Browsers let a page that nobody sees draw once a second or less, and a
       // command must not wait for that.
       const seen = () => {
-        if (attempt.current === opening) say({ position: drawn, hidden: document.hidden });
+        if (attempt.current === opening) say({ position: drawn, hidden: isHidden() });
+        mend();
       };
+      tellSeen.current = seen;
       document.addEventListener("visibilitychange", seen);
       ws.addEventListener("close", () => document.removeEventListener("visibilitychange", seen), {
         once: true,
@@ -176,7 +203,7 @@ export function WebTerminal({
           setConnecting(false);
         } else if (message.type === "terminal.opened" && typeof message.sessionId === "string") {
           sessionId.current = message.sessionId;
-          if (document.hidden) seen();
+          if (isHidden()) seen();
           setConnected(true);
           setConnecting(false);
           term.focus();
@@ -186,6 +213,8 @@ export function WebTerminal({
             base64Bytes(message.data),
             typeof position === "number" ? position : undefined,
           );
+        } else if (message.type === "terminal.missed") {
+          output.missed();
         } else if (message.type === "terminal.exit") {
           ended = true;
           output.show("\r\n\x1b[90m[process exited]\x1b[0m\r\n");
@@ -257,6 +286,9 @@ export function WebTerminal({
     if (!autoConnect) return;
     void openTerminal();
   }, [autoConnect]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: said on every change
+  useEffect(() => tellSeen.current?.(), [active]);
 
   useEffect(() => {
     if (!active) return;

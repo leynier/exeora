@@ -27,16 +27,28 @@ export class TerminalOutput {
   readonly #screen: Screen;
   readonly #isHidden: () => boolean;
   readonly #onDrawn: (position: number) => void;
+  readonly #onMissed: () => void;
   #waiting = 0;
   #kept: Array<{ data: Uint8Array; position: number | undefined }> = [];
   #keptBytes = 0;
   #missed = 0;
+  /** Whether output is missing in front of what is kept. */
+  #torn = false;
 
-  /** `onDrawn` gets the position of each numbered output once it is drawn. */
-  constructor(screen: Screen, isHidden: () => boolean, onDrawn: (position: number) => void) {
+  /**
+   * `onDrawn` gets the position of each numbered output once it is drawn.
+   * `onMissed` is called once the end is drawn after output that was not.
+   */
+  constructor(
+    screen: Screen,
+    isHidden: () => boolean,
+    onDrawn: (position: number) => void,
+    onMissed: () => void = () => {},
+  ) {
     this.#screen = screen;
     this.#isHidden = isHidden;
     this.#onDrawn = onDrawn;
+    this.#onMissed = onMissed;
   }
 
   show(output: Uint8Array | string, position?: number): void {
@@ -55,6 +67,12 @@ export class TerminalOutput {
     }
   }
 
+  /** Some output never got here: `onMissed` follows once what did is drawn. */
+  missed(): void {
+    if (this.#kept.length > 0) this.#torn = true;
+    else this.#screen.write(new Uint8Array(), this.#onMissed);
+  }
+
   #draw(data: Uint8Array, position: number | undefined): void {
     this.#waiting += data.length;
     this.#screen.write(data, () => {
@@ -71,8 +89,11 @@ export class TerminalOutput {
     this.#kept = [];
     this.#keptBytes = 0;
     this.#missed = 0;
+    const torn = this.#torn || missed > 0;
+    this.#torn = false;
     if (missed > 0) this.show(missedNotice(missed));
     for (const { data, position } of kept) this.show(data, position);
+    if (torn) this.missed();
   }
 }
 

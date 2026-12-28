@@ -117,6 +117,11 @@ export async function catchUp(
   const kept = end.reduce((total, data) => total + decodedLength(data), 0);
   tellMissed(viewer, state.id, missed.bytes - kept);
   sendReplay(viewer, state.id, end, missed.position);
+  // A full screen program does not print again what is missing. The page can ask
+  // for it, once it has drawn the end. One from before this does not know it.
+  if (missed.bytes > kept) {
+    send(viewer, JSON.stringify({ type: "terminal.missed", sessionId: state.id }));
+  }
   return state;
 }
 

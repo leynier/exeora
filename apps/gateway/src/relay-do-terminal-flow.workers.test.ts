@@ -330,9 +330,10 @@ describe("a viewer that is behind and answers", () => {
     expect(viewer.frames).toEqual([]);
     waiting = 0;
     viewer.say({ type: "terminal.shown", sessionId: "term", position: 0 });
-    await eventually(() => expect(viewer.frames).toHaveLength(2));
+    await eventually(() => expect(viewer.frames).toHaveLength(3));
     expect(atob(viewer.frames[0]?.data ?? "")).toContain("64 kB of output not shown");
     expect(viewer.frames[1]).toMatchObject({ data: btoa("x".repeat(16_000)), position: 80_000 });
+    expect(viewer.frames[2]).toEqual({ type: "terminal.missed", sessionId: "term" });
     cli.socket.close(1000, "done");
   });
 
