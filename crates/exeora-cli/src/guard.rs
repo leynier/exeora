@@ -770,6 +770,76 @@ mod tests {
         }
     }
 
+    /// While `connect` still ends, macOS hangs up a group in which something
+    /// stands still. A guard that is too early loses the process it knows, and
+    /// with it the one that ignores the hangup.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_command_that_ignores_a_hangup_is_ended_too() {
+        const STAND_IN: &str = "EXEORA_TEST_CONNECT";
+        if std::env::var_os(STAND_IN).is_some() {
+            return connect_until_it_is_killed();
+        }
+        for number in 0..8 {
+            // Without other tests beside it: its guard is a fork.
+            let mut connect = Ended(
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["a_command_that_ignores_a_hangup_is_ended_too"])
+                    .args(["--nocapture", "--test-threads=1"])
+                    .env(STAND_IN, "1")
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+            let said = BufReader::new(connect.0.stdout.take().unwrap()).lines();
+            let group = said
+                .map_while(Result::ok)
+                .find_map(|line| line.split_once("group ")?.1.parse().ok())
+                .expect("a command");
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(Look::new().members(group).len() > 1, "{number}");
+            connect.0.kill().unwrap();
+            connect.0.wait().unwrap();
+
+            let since = Instant::now();
+            let mut left = Look::new().members(group);
+            while !left.is_empty() && since.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(Duration::from_millis(5));
+                left = Look::new().members(group);
+            }
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+            assert_eq!(left, [], "{number}");
+        }
+    }
+
+    /// With files that are closed after the pipe of the guard, so that it takes
+    /// a moment to end.
+    #[cfg(target_os = "macos")]
+    fn connect_until_it_is_killed() {
+        let limit = libc::rlimit {
+            rlim_cur: 2_000,
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        unsafe {
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+        }
+        let files: Vec<_> = (0..1_000)
+            .map_while(|_| std::net::UdpSocket::bind("127.0.0.1:0").ok())
+            .collect();
+        unsafe { super::start().unwrap() };
+        let leader = Command::new("sh")
+            .args(["-c", "(trap '' HUP; exec sleep 8) & sleep 8"])
+            .stdout(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        super::note(Some(leader.id()));
+        println!("\ngroup {}", leader.id());
+        std::thread::sleep(Duration::from_secs(8));
+        drop(files);
+    }
+
     #[test]
     fn a_command_that_ended_and_was_not_collected_is_over() {
         let mut child = Ended(Command::new("true").process_group(0).spawn().unwrap());
