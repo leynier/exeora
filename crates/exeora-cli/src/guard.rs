@@ -25,6 +25,9 @@
 //! Windows needs none of this. A command runs in a job object there, which the
 //! system ends with the process that holds it.
 
+use crate::print::err;
+#[cfg(not(target_os = "macos"))]
+use std::collections::HashMap;
 use std::{
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
@@ -177,7 +180,7 @@ pub fn left_by(id: Option<u32>) {
     if group <= 1 || unsafe { libc::kill(-group, 0) } != 0 {
         return;
     }
-    let left = members(group);
+    let left = Look::new().members(group);
     for entry in &left {
         write_down(guard.list.as_raw_fd(), *entry);
     }
@@ -196,17 +199,21 @@ pub fn tend() -> bool {
     let Some(guard) = GUARD.get() else {
         return true;
     };
-    if let Ok(mut all) = LEFT.lock() {
+    if let Ok(mut all) = LEFT.lock()
+        && !all.is_empty()
+    {
+        let look = Look::new();
         all.retain_mut(|left| {
-            let Some(known) = left.iter().find(|entry| entry.state() == State::Running) else {
+            let now = look.members(left[0].group);
+            // Without one that is known, it is another group with that id.
+            if !now.iter().any(|entry| left.contains(entry)) {
                 return false;
-            };
-            let now = members(known.group);
+            }
             for entry in now.iter().filter(|entry| !left.contains(entry)) {
                 write_down(guard.list.as_raw_fd(), *entry);
             }
             *left = now;
-            !left.is_empty()
+            true
         });
     }
     if OVER.load(Ordering::Relaxed) {
@@ -330,23 +337,17 @@ fn end(entries: &[Entry]) {
         }
     }
     if !ended.is_empty() {
-        say(&format!(
+        err!(
             "exeora: connect has ended. Stopped what was left of its commands: {}.",
             ended.len()
-        ));
+        );
     }
     for entry in unsure {
-        say(&format!(
+        err!(
             "exeora: connect has ended, and process {} may still be one of its commands. It was left alone.",
             entry.process
-        ));
+        );
     }
-}
-
-/// Not `eprintln!`, which fails when the terminal is gone.
-fn say(message: &str) {
-    use std::io::Write;
-    let _ = writeln!(io::stderr(), "{message}");
 }
 
 /// Looks at a process. Safe to call in a hook between fork and exec.
@@ -443,40 +444,62 @@ fn look(_id: libc::pid_t) -> Seen {
     Seen::Unknown
 }
 
-/// The running processes of a group.
-fn members(group: libc::pid_t) -> Vec<Entry> {
-    processes(group)
-        .into_iter()
-        .filter_map(|id| match look(id) {
-            Seen::Running(entry) if entry.group == group => Some(entry),
-            _ => None,
-        })
-        .collect()
-}
-
-#[cfg(target_os = "macos")]
-fn processes(group: libc::pid_t) -> Vec<libc::pid_t> {
-    let mut ids = vec![0; 1024];
-    let size = size_of_val(ids.as_slice()) as libc::c_int;
-    // SAFETY: the call writes at most `size` bytes to memory of that size. What
-    // it answers is counted in ids or in bytes, so the zeros are taken out.
-    unsafe { libc::proc_listpgrppids(group, ids.as_mut_ptr().cast(), size) };
-    ids.retain(|id| *id > 0);
-    ids
+/// The running processes, by their groups. Linux only tells them all, so they
+/// are looked at once for all the groups that are asked about. macOS tells the
+/// ones of a group.
+struct Look {
+    #[cfg(not(target_os = "macos"))]
+    groups: HashMap<libc::pid_t, Vec<Entry>>,
 }
 
 #[cfg(not(target_os = "macos"))]
-fn processes(_group: libc::pid_t) -> Vec<libc::pid_t> {
-    std::fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
-        .collect()
+impl Look {
+    fn new() -> Self {
+        let mut groups: HashMap<_, Vec<_>> = HashMap::new();
+        let ids = std::fs::read_dir("/proc").into_iter().flatten();
+        let ids = ids.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok());
+        for entry in ids.filter_map(running) {
+            groups.entry(entry.group).or_default().push(entry);
+        }
+        Self { groups }
+    }
+
+    fn members(&self, group: libc::pid_t) -> Vec<Entry> {
+        self.groups.get(&group).cloned().unwrap_or_default()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Look {
+    fn new() -> Self {
+        Self {}
+    }
+
+    fn members(&self, group: libc::pid_t) -> Vec<Entry> {
+        let mut ids = vec![0; 1024];
+        let size = size_of_val(ids.as_slice()) as libc::c_int;
+        // SAFETY: the call writes at most `size` bytes to memory of that size.
+        // What it answers is counted in ids or in bytes, so the zeros are taken
+        // out.
+        unsafe { libc::proc_listpgrppids(group, ids.as_mut_ptr().cast(), size) };
+        ids.into_iter()
+            .filter(|id| *id > 0)
+            .filter_map(running)
+            .filter(|entry| entry.group == group)
+            .collect()
+    }
+}
+
+fn running(id: libc::pid_t) -> Option<Entry> {
+    match look(id) {
+        Seen::Running(entry) => Some(entry),
+        Seen::Gone | Seen::Unknown => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Entry, Seen, State, end, look, members, next, pipe};
+    use super::{Entry, Look, Seen, State, end, look, next, pipe};
     use std::{
         io::{BufRead, BufReader},
         os::{
@@ -576,7 +599,7 @@ mod tests {
         BufReader::new(output).read_line(&mut said).unwrap();
         leader.wait().unwrap();
 
-        let left = members(group);
+        let left = Look::new().members(group);
         assert_eq!(left, [seen(said.trim().parse().unwrap())]);
         assert_eq!(left[0].group, group);
         end(&left);
@@ -586,7 +609,7 @@ mod tests {
             assert!(since.elapsed() < Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(members(group), []);
+        assert_eq!(Look::new().members(group), []);
     }
 
     #[test]

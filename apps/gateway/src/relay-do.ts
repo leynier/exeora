@@ -426,8 +426,7 @@ export class DeviceRelay extends DurableObject<Env> {
     raw: string,
   ): Promise<void> {
     if (state.role === "terminal") {
-      handleTerminalCallerMessage(this.ctx, socket, state, raw);
-      return;
+      return handleTerminalCallerMessage(this.ctx, socket, state, raw);
     }
     const message = decodeCallerRequest(raw);
     if (!message || state.settled) return;

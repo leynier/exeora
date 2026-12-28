@@ -8,6 +8,7 @@ use crate::{
     error::{ErrorCode, ExeoraError},
     mcp::McpManager,
     policy::{CommandPolicy, effective_policy, mcp_policy_allows, policy_allows},
+    print::{err, out},
     protocol::{
         CLOUD_FEATURE, CLOUD_HOOKS_FEATURE, HEARTBEAT_INTERVAL_MS, HEARTBEAT_REQUEST,
         MAX_RESULT_BYTES, PRESENCE_SIGNAL_INTERVAL_MS, PROJECT_CLONE_FEATURE, PROTOCOL_VERSION,
@@ -139,6 +140,8 @@ const CLOUD_WORKSPACE_MESSAGE: &str =
     "Cloud workspaces are machines, managed from the dashboard and the gateway, not from here.";
 const CLOUD_PREPARE_MESSAGE: &str = "A cloud machine holds the one repository it was created for. Projects are put on Exeora Cloud from the dashboard and the gateway, not cloned from here.";
 const CHATGPT_V1_FEATURE: &str = "chatgpt-v1";
+/// Terminals that keep to the pace of a viewer that says what it has shown.
+const TERMINAL_FLOW_FEATURE: &str = "terminal-flow-v1";
 /// The largest valid relay frame is a little above the protocol's 1 MiB
 /// result cap (MCP catalogs are larger), while still bounding JSON buffering
 /// if a gateway or proxy sends an unexpected message.
@@ -432,7 +435,7 @@ pub async fn connect_forever(
                     json!({ "reason": reason, "retryInSecs": rejected_delay.as_secs() }),
                 );
                 if !json_output {
-                    eprintln!("{reason} Retrying in {}s.", rejected_delay.as_secs());
+                    err!("{reason} Retrying in {}s.", rejected_delay.as_secs());
                 }
                 if !wait_before_reconnect(rejected_delay, &stop, &mode, json_output).await {
                     break;
@@ -480,9 +483,7 @@ pub async fn connect_forever(
         runtime.hooks.stop().await;
     }
     if !json_output {
-        // Not `println!`, which fails when the terminal is gone.
-        use std::io::Write;
-        let _ = writeln!(std::io::stdout(), "Disconnected.");
+        out!("Disconnected.");
     }
     Ok(())
 }
@@ -509,7 +510,7 @@ async fn tend_guard(engine: Arc<ToolEngine>, json_output: bool) {
 fn mcp_notice(json_output: bool, message: &str) {
     emit_event(json_output, "notice", json!({ "message": message }));
     if !json_output {
-        eprintln!("warning: {message}");
+        err!("warning: {message}");
     }
 }
 
@@ -670,7 +671,7 @@ fn acquire_keep_awake(json_output: bool) -> Option<keepawake::KeepAwake> {
         Ok(awake) => {
             emit_event(json_output, "awake", awake_event(true, None));
             if !json_output {
-                println!("✓ Keeping the system and display awake while connect runs.");
+                out!("✓ Keeping the system and display awake while connect runs.");
             }
             Some(awake)
         }
@@ -678,7 +679,7 @@ fn acquire_keep_awake(json_output: bool) -> Option<keepawake::KeepAwake> {
             let reason = error.to_string();
             emit_event(json_output, "awake", awake_event(false, Some(&reason)));
             if !json_output {
-                eprintln!(
+                err!(
                     "warning: Could not keep the system and display awake: {reason}. Continuing to connect."
                 );
             }
@@ -828,7 +829,7 @@ async fn connect_once(
     }))?);
     emit_event(json_output, "open", json!({}));
     if !json_output {
-        println!("✓ Connected. Waiting for tool calls.");
+        out!("✓ Connected. Waiting for tool calls.");
     }
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
@@ -959,7 +960,7 @@ async fn connect_once(
                                     && is_outdated(CLI_VERSION, latest) {
                                         let notice = format!("A newer Exeora CLI is available ({CLI_VERSION} → {latest}). Run `exeora upgrade`.");
                                         emit_event(json_output, "notice", json!({ "message": notice }));
-                                        if !json_output { println!("{notice}"); }
+                                        if !json_output { out!("{notice}"); }
                                 }
                             }
                             Some("cancel") => {
@@ -996,7 +997,7 @@ async fn connect_once(
                             Some("workspace.call") => {
                                 spawn_workspace_call(message, config_path.clone(), chatgpt.clone(), api.clone(), workspace.clone(), lifecycle.clone(), in_flight.clone(), out_tx.clone(), json_output, !mode.is_local()).await;
                             }
-                            Some("terminal.open") | Some("terminal.input") | Some("terminal.resize") | Some("terminal.close") => {
+                            Some("terminal.open") | Some("terminal.input") | Some("terminal.resize") | Some("terminal.shown") | Some("terminal.close") => {
                                 route_terminal_message(message, config_path.clone(), workspace.clone(), terminal_tx.clone(), gate.clone(), held_terminals.clone(), connection.clone()).await;
                             }
                             _ => {}
@@ -1199,7 +1200,7 @@ async fn spawn_tool_call(
         json!({ "tool": tool_name, "project": project.slug, "workspace": workspace_slug, "client": describe_client(message.get("client")) }),
     );
     if !json_output {
-        println!(
+        out!(
             "→ {tool_name} ({}/{})",
             project.slug,
             workspace_slug.as_deref().unwrap_or("main")
@@ -1267,7 +1268,7 @@ async fn spawn_tool_call(
             json!({ "tool": tool_name, "ok": ok, "durationMs": elapsed }),
         );
         if !json_output {
-            println!("{} {tool_name} {elapsed}ms", if ok { "✓" } else { "✗" });
+            out!("{} {tool_name} {elapsed}ms", if ok { "✓" } else { "✗" });
         }
     });
 }
@@ -1395,7 +1396,7 @@ async fn spawn_mcp_call(
         json!({ "tool": exposed, "project": project.slug, "workspace": workspace_slug, "client": describe_client(message.get("client")) }),
     );
     if !json_output {
-        println!(
+        out!(
             "→ MCP {server}/{tool} ({}/{})",
             project.slug,
             workspace_slug.as_deref().unwrap_or("main")
@@ -1431,7 +1432,7 @@ async fn spawn_mcp_call(
             json!({ "tool": exposed, "ok": ok, "durationMs": elapsed }),
         );
         if !json_output {
-            println!(
+            out!(
                 "{} MCP {server}/{tool} {elapsed}ms",
                 if ok { "✓" } else { "✗" }
             );
@@ -1753,6 +1754,10 @@ fn announced_features(local: bool) -> Vec<&'static str> {
         "terminal-v1",
         "mcp-proxy-v1",
     ];
+    // Not on Windows, whose console may not take a key while its output waits.
+    if cfg!(unix) {
+        features.push(TERMINAL_FLOW_FEATURE);
+    }
     if local {
         features.extend([PROJECT_CLONE_FEATURE, CHATGPT_V1_FEATURE]);
     } else {
@@ -2009,7 +2014,7 @@ async fn spawn_project_prepare(
         json!({ "tool": "project_prepare", "project": repository.slug }),
     );
     if !json_output {
-        println!("→ project_prepare ({})", repository.slug);
+        out!("→ project_prepare ({})", repository.slug);
     }
     tokio::spawn(async move {
         let slug = repository.slug.clone();
@@ -2034,7 +2039,7 @@ async fn spawn_project_prepare(
             json!({ "tool": "project_prepare", "project": slug, "ok": ok, "durationMs": elapsed }),
         );
         if !json_output {
-            println!(
+            out!(
                 "{} project_prepare ({slug}) {elapsed}ms",
                 if ok { "✓" } else { "✗" }
             );
@@ -2259,6 +2264,7 @@ async fn handle_terminal_message(
                             &target.root,
                             cols,
                             rows,
+                            message.get("flow").and_then(Value::as_bool) == Some(true),
                             outgoing.clone(),
                         )
                         .await
@@ -2298,6 +2304,16 @@ async fn handle_terminal_message(
                     "Invalid terminal size.",
                 )),
             }
+        }
+        "terminal.shown" => {
+            // A position that is not a number says nothing.
+            let position = message.get("position").map(Value::as_u64);
+            if position != Some(None) {
+                workspace
+                    .terminal_shown(&session_id, position.flatten())
+                    .await;
+            }
+            Ok(())
         }
         "terminal.close" => {
             workspace.terminal_close(&session_id).await;
@@ -2521,7 +2537,7 @@ pub(crate) fn emit_event(json_output: bool, event: &str, fields: Value) {
     if let (Some(target), Some(source)) = (value.as_object_mut(), fields.as_object()) {
         target.extend(source.clone());
     }
-    println!("{value}");
+    out!("{value}");
 }
 
 fn is_outdated(current: &str, latest: &str) -> bool {
@@ -2907,6 +2923,10 @@ done
     fn announces_the_scripts_only_from_an_instance() {
         assert!(announced_features(false).contains(&"cloud-hooks-v1"));
         assert!(!announced_features(true).contains(&"cloud-hooks-v1"));
+        for local in [true, false] {
+            let paces = announced_features(local).contains(&"terminal-flow-v1");
+            assert_eq!(paces, cfg!(unix));
+        }
     }
 
     #[test]
@@ -3846,7 +3866,7 @@ done
         let (outgoing, mut incoming) = mpsc::channel(4096);
         machine
             .workspace
-            .terminal_open("saves".to_owned(), &root, 80, 24, outgoing)
+            .terminal_open("saves".to_owned(), &root, 80, 24, false, outgoing)
             .await
             .unwrap();
         tokio::spawn(async move { while incoming.recv().await.is_some() {} });
