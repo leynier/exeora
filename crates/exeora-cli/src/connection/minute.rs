@@ -22,9 +22,6 @@ use tokio_util::task::AbortOnDropHandle;
 
 const MINUTE_MS: u64 = 60_000;
 const LOOK_EVERY: Duration = Duration::from_secs(1);
-/// A keychain that did not answer may have asked a person, who does not want to
-/// be asked every second.
-const ASK_AGAIN_AFTER: Duration = Duration::from_secs(10);
 /// How long after waking a lost connection is one that the sleep took.
 const JUST_WOKEN_MS: u64 = 10_000;
 
@@ -96,9 +93,7 @@ impl Minute {
                 let mut tick = every_second();
                 loop {
                     tick.tick().await;
-                    if !minute.look_who_is_signed_in().await {
-                        tokio::time::sleep(ASK_AGAIN_AFTER).await;
-                    }
+                    minute.look_who_is_signed_in().await;
                 }
             };
             tokio::join!(clock, sign_in);
@@ -163,21 +158,18 @@ impl Minute {
         }
     }
 
-    /// Answers whether that could be seen.
-    async fn look_who_is_signed_in(&self) -> bool {
+    async fn look_who_is_signed_in(&self) {
         if self.state.lock().await.cut_at.is_none() {
-            return true;
+            return;
         }
         // Not under the lock: the keychain can take its time, and the way
         // back must not wait for it.
-        let same = self.auth.is_same_sign_in().await;
-        if same == Some(false) {
+        if self.auth.is_same_sign_in().await == Some(false) {
             let mut state = self.state.lock().await;
             if state.cut_at.take().is_some() {
                 self.engine.kill_all().await;
             }
         }
-        same.is_some()
     }
 
     fn is_over(&self, state: &State) -> bool {

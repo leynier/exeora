@@ -16,12 +16,16 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
 /// How long the keychain may take when there is a sign-in to go on with.
 const PATIENCE: Duration = Duration::from_secs(2);
+
+/// A keychain that could not be read may have asked a person, who said no and
+/// does not want to be asked at every look and every try to connect.
+const ASK_AGAIN_AFTER: Duration = Duration::from_secs(30);
 
 /// Where a sign-in is saved.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -60,6 +64,9 @@ struct Places {
     keychain: Box<dyn Keychain>,
     /// None for the one of this machine.
     file: Option<PathBuf>,
+    ask_again_after: Duration,
+    /// When the keychain could not be read, if that was so the last time.
+    unreadable: Mutex<Option<Instant>>,
 }
 
 impl Places {
@@ -67,6 +74,8 @@ impl Places {
         Self {
             keychain: Box::new(SystemKeychain),
             file: None,
+            ask_again_after: ASK_AGAIN_AFTER,
+            unreadable: Mutex::default(),
         }
     }
 
@@ -77,8 +86,21 @@ impl Places {
         }
     }
 
+    fn read_keychain(&self) -> keyring::Result<String> {
+        let asked = self.unreadable.lock().ok().and_then(|at| *at);
+        if asked.is_some_and(|at| at.elapsed() < self.ask_again_after) {
+            return Err(keyring::Error::NoStorageAccess("asked a moment ago".into()));
+        }
+        let read = self.keychain.read();
+        if let Ok(mut unreadable) = self.unreadable.lock() {
+            let answered = matches!(read, Ok(_) | Err(keyring::Error::NoEntry));
+            *unreadable = (!answered).then(Instant::now);
+        }
+        read
+    }
+
     fn look_up(&self) -> Result<Saved> {
-        let in_keychain = self.keychain.read();
+        let in_keychain = self.read_keychain();
         if let Ok(value) = &in_keychain
             && !value.is_empty()
         {
@@ -98,16 +120,10 @@ impl Places {
     /// be read.
     fn holds(&self, used: &StoredCredentials, kept: Kept) -> Option<bool> {
         let saved: StoredCredentials = match kept {
-            Kept::Keychain => match self.keychain.read() {
+            Kept::Keychain => match self.read_keychain() {
                 Ok(value) => serde_json::from_str(&value).ok()?,
                 Err(keyring::Error::NoEntry) => return Some(false),
-                // Whoever signs in now is saved in the file, which is not there
-                // as long as the keychain takes it.
-                Err(_) => {
-                    let other = self.holds(used, Kept::File) == Some(false)
-                        && self.file().is_ok_and(|file| file.exists());
-                    return other.then_some(false);
-                }
+                Err(_) => return self.is_another_in_file(used).then_some(false),
             },
             Kept::File => match crate::private::read(&self.file().ok()?, 16 * 1024) {
                 Ok(bytes) => serde_json::from_slice(&bytes).ok()?,
@@ -116,6 +132,12 @@ impl Places {
             },
         };
         Some(saved == *used)
+    }
+
+    /// Whoever signs in while the keychain does not take it is saved in the
+    /// file, which is not there as long as the keychain does.
+    fn is_another_in_file(&self, used: &StoredCredentials) -> bool {
+        self.holds(used, Kept::File) == Some(false) && self.file().is_ok_and(|file| file.exists())
     }
 
     /// Deletes this sign-in, and not one that was saved since.
@@ -201,8 +223,17 @@ impl SignIn {
         let Some((used, kept)) = self.used() else {
             return Some(true);
         };
-        let holds = self.ask_for_a_while(move |places| places.holds(&used, kept));
-        holds.await.flatten()
+        if kept == Kept::File {
+            // Does not have to wait until a keychain that hangs is done.
+            return self.places.holds(&used, kept);
+        }
+        let asked = used.clone();
+        let holds = self.ask_for_a_while(move |places| places.holds(&asked, kept));
+        match holds.await {
+            Some(holds) => holds,
+            // The keychain hangs, and somebody may have signed in without it.
+            None => self.places.is_another_in_file(&used).then_some(false),
+        }
     }
 
     /// The gateway does not take this one any more.
@@ -267,7 +298,11 @@ pub(crate) mod stand_in {
     use std::{
         path::Path,
         sync::{Arc, Condvar, Mutex},
+        time::Duration,
     };
+
+    /// Shorter than the real one, so that no test waits for that.
+    const ASK_AGAIN_AFTER: Duration = Duration::from_secs(5);
 
     #[derive(Clone, PartialEq)]
     pub(crate) enum Mode {
@@ -328,6 +363,8 @@ pub(crate) mod stand_in {
             SignIn::kept_in(Places {
                 keychain: Box::new(self.clone()),
                 file: Some(folder.join("credentials.json")),
+                ask_again_after: ASK_AGAIN_AFTER,
+                unreadable: Mutex::default(),
             })
         }
     }
@@ -434,6 +471,15 @@ mod tests {
             self.refreshed.load(Ordering::SeqCst)
         }
 
+        /// The keychain does not take it, so it is in the file.
+        fn sign_in_as_another(&self) {
+            let Mode::Holds(other) = &self.other else {
+                unreachable!()
+            };
+            let file = self.home.path().join("credentials.json");
+            crate::private::write(&file, other.as_bytes(), 0o600).unwrap();
+        }
+
         async fn is_not_signed_in(&self) -> bool {
             let token = tokio::time::timeout(SOON, self.auth.access_token()).await;
             let error = token.expect("an answer in time").unwrap_err();
@@ -458,6 +504,26 @@ mod tests {
             fixture.auth.access_token().await.unwrap();
             let refreshed = if token_for == 1 { 2 } else { 1 };
             assert_eq!(fixture.refreshed(), refreshed);
+        }
+    }
+
+    #[tokio::test]
+    async fn somebody_who_does_not_unlock_the_keychain_is_not_asked_at_every_try() {
+        // Every token needs the saved sign-in here.
+        let fixture = Fixture::signed_in(1).await;
+        let before = fixture.ring.reads();
+        fixture.ring.set(Mode::Unreadable);
+        for _ in 0..5 {
+            assert_eq!(fixture.auth.is_same_sign_in().await, None);
+            fixture.auth.access_token().await.unwrap();
+        }
+        assert_eq!(fixture.ring.reads() - before, 1);
+        // After a while what the keychain says counts again.
+        fixture.ring.set(Mode::Empty);
+        let since = Instant::now();
+        while fixture.auth.is_same_sign_in().await != Some(false) {
+            assert!(since.elapsed() < SOON);
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
@@ -519,15 +585,19 @@ mod tests {
 
     #[tokio::test]
     async fn another_sign_in_is_noticed_though_the_keychain_cannot_be_read() {
+        // Also while it waits for a person.
+        for mode in [Mode::Unreadable, Mode::Waits] {
+            let fixture = Fixture::signed_in(3600).await;
+            fixture.ring.set(mode);
+            assert_eq!(fixture.auth.is_same_sign_in().await, None);
+            fixture.sign_in_as_another();
+            assert_eq!(fixture.auth.is_same_sign_in().await, Some(false));
+        }
+
         let fixture = Fixture::signed_in(3600).await;
         fixture.ring.set(Mode::Unreadable);
         assert_eq!(fixture.auth.is_same_sign_in().await, None);
-        let Mode::Holds(other) = &fixture.other else {
-            unreachable!()
-        };
-        // The keychain does not take it, so it is in the file.
-        let file = fixture.home.path().join("credentials.json");
-        crate::private::write(&file, other.as_bytes(), 0o600).unwrap();
+        fixture.sign_in_as_another();
         assert_eq!(fixture.auth.is_same_sign_in().await, Some(false));
         fixture.auth.forget_access_token().await;
         fixture.auth.access_token().await.unwrap();
