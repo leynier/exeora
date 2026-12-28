@@ -467,7 +467,7 @@ mod tests {
         incoming: &mut mpsc::Receiver<serde_json::Value>,
     ) -> String {
         let mut output = Vec::new();
-        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(20), async {
             while let Some(message) = incoming.recv().await {
                 if message["type"] == "terminal.output" {
                     let chunk = STANDARD.decode(message["data"].as_str().unwrap()).unwrap();
@@ -483,9 +483,15 @@ mod tests {
                 }
             }
         })
-        .await
-        .unwrap();
-        String::from_utf8_lossy(&output).into_owned()
+        .await;
+        let output = String::from_utf8_lossy(&output).into_owned();
+        if ended.is_err() {
+            // A test waits for the threads that serve its shells, so with one
+            // that goes on it would never end, and never say why.
+            registry.kill_all().await;
+            panic!("the terminal did not end: {output:?}");
+        }
+        output
     }
 
     #[tokio::test]

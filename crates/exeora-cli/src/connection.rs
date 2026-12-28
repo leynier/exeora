@@ -2451,6 +2451,8 @@ fn is_outdated(current: &str, latest: &str) -> bool {
 mod late_tests;
 #[cfg(test)]
 mod path_tests;
+#[cfg(test)]
+mod wake_tests;
 
 #[cfg(test)]
 mod tests {
