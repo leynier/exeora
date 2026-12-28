@@ -1524,11 +1524,15 @@ async fn execute_workspace_tool(
             let outcome = workspaces::unregister(&mut config, api, &project, removed)
                 .await
                 .map_err(workspace_error)?;
-            Ok(json!({
+            let mut value = json!({
                 "workspace": PublicWorkspace::from(&outcome.entry),
                 "outcome": outcome.outcome,
                 "branchDeleted": outcome.branch_deleted,
-            }))
+            });
+            if let Some(note) = outcome.note {
+                value["note"] = json!(note);
+            }
+            Ok(value)
         }
         _ => Err(ExeoraError::new(
             ErrorCode::InternalError,
@@ -3675,6 +3679,49 @@ done
                 WorkspaceSyncState::Active
             );
         }
+    }
+
+    /// A file that appears while git deletes the folder makes it fail, after it
+    /// has forgotten the worktree.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_removed_workspace_says_where_its_folder_still_is() {
+        let mut machine = SlowGit::new().await;
+        let id = machine.connected(&["old"]).await.remove(0);
+        let folder = machine.workspaces().remove(0).git_root;
+        git(
+            &machine.directory.path().join("repository"),
+            &["worktree", "remove", &folder.display().to_string()],
+        );
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("saved.txt"), "mine\n").unwrap();
+
+        let nothing = json!({});
+        machine
+            .tool_in(
+                "req_remove",
+                "prj_1",
+                Some(&id),
+                "remove_workspace",
+                nothing,
+            )
+            .await;
+        let (removed, _) = machine.answer().await;
+        let value = &removed["result"]["value"];
+        assert_eq!(value["outcome"], "removed", "{removed}");
+        let note = value["note"].as_str().expect("a note");
+        assert!(note.contains(&folder.display().to_string()), "{note}");
+        assert!(folder.join("saved.txt").exists());
+
+        machine.let_git_go_on();
+        let same = json!({ "branch": "old", "reuseExistingBranch": true });
+        machine
+            .tool("req_again", "prj_1", "create_workspace", same)
+            .await;
+        let (created, _) = machine.answer().await;
+        assert_eq!(created["result"]["ok"], true, "{created}");
+        assert_eq!(machine.checkouts(), ["old", "old-2"]);
+        assert!(folder.join("saved.txt").exists());
     }
 
     #[cfg(unix)]

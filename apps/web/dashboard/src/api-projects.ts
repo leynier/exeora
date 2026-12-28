@@ -255,7 +255,7 @@ export const projectsApi = {
 
   /** Refused with `unforced` when there is work that would be lost; `force` goes ahead. */
   removeWorkspace: (projectId: string, workspaceId: string, force = false) =>
-    request<{ ok: true; status: "removed" | "removing" }>(
+    request<{ ok: true; status: "removed" | "removing"; note?: string }>(
       `/api/projects/${projectId}/workspaces/${workspaceId}/remove`,
       { method: "POST", ...json({ force }) },
     ),

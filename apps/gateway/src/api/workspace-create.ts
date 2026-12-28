@@ -1,4 +1,4 @@
-import { DEFAULT_POLICY, ExeoraError } from "@exeora/protocol";
+import { DEFAULT_POLICY, ExeoraError, RemoveWorkspaceOutput } from "@exeora/protocol";
 import { zValidator } from "@hono/zod-validator";
 import { and, eq } from "drizzle-orm";
 import type { Context } from "hono";
@@ -274,9 +274,11 @@ workspaceCreate.post(
         return c.json({ ok: true, status: "removing" }, 202);
       }
 
-      await callRelayTool(relay, frame);
+      const removed = RemoveWorkspaceOutput.pick({ note: true }).safeParse(
+        await callRelayTool(relay, frame),
+      );
       await finishAudit(c.env, audit, { status: "ok" });
-      return c.json({ ok: true, status: "removed" });
+      return c.json({ ok: true, status: "removed", note: removed.data?.note });
     } catch (error) {
       const code = error instanceof ExeoraError ? error.code : "INTERNAL_ERROR";
       await finishAudit(c.env, audit, { status: "error", errorCode: code });

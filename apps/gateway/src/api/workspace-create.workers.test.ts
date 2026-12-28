@@ -213,14 +213,17 @@ describe("a workspace made from the dashboard", () => {
         deviceId: DESKTOP,
       })
       .run();
-    const cli = await desktop();
+    const note = "The folder /home/me/worktrees/api/fix-b is still there.";
+    const cli = await desktop({
+      tool: () => ({ ok: true, value: { outcome: "removed", note } }),
+    });
 
     const response = await call(`/api/projects/${PROJECT}/workspaces/wsp_wc_remove/remove`, {
       force: true,
     });
 
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ ok: true, status: "removed" });
+    expect(await response.json()).toEqual({ ok: true, status: "removed", note });
     expect(cli.asked).toEqual([
       {
         frame: "tool.call",

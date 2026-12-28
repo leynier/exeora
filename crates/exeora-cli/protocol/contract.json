@@ -5642,6 +5642,10 @@
             },
             "branchDeleted": {
               "type": "boolean"
+            },
+            "note": {
+              "description": "Set when the folder could not be deleted: where it is, and that its files are kept.",
+              "type": "string"
             }
           },
           "required": [

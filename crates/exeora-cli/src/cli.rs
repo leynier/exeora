@@ -658,11 +658,15 @@ async fn workspace_command(
             let outcome =
                 workspaces::remove(config, api, &project, entry, force, delete_branch).await?;
             if json_output {
-                emit(json!({
+                let mut value = json!({
                     "workspace": outcome.entry,
                     "outcome": outcome.outcome,
                     "branchDeleted": outcome.branch_deleted
-                }))
+                });
+                if let Some(note) = &outcome.note {
+                    value["note"] = json!(note);
+                }
+                emit(value)
             } else {
                 println!(
                     "Removed {}.{}",
@@ -673,6 +677,9 @@ async fn workspace_command(
                         " Gateway deletion is pending; run `exeora sync`."
                     }
                 );
+                if let Some(note) = &outcome.note {
+                    println!("{note}");
+                }
                 Ok(())
             }
         }
