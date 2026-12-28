@@ -651,8 +651,10 @@ mod cuts {
         }
         let cuts = [true, false].map(|goodbye| async move {
             // Without anybody's settings, and without a question about them.
-            let shell = |command: &mut Command| drop(command.env("SHELL", "/bin/sh"));
-            let mut machine = Machine::start(shell).await;
+            let mut machine = Machine::start(|command| {
+                command.env("SHELL", "/bin/sh");
+            })
+            .await;
             // Nobody asks about this one.
             machine.call("start_command", "beat.sh unknown").await;
             let unknown = machine.until("tool.result").await;
