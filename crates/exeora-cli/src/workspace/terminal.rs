@@ -1,3 +1,4 @@
+use super::keys::{Keys, Printed, Typed, mode_of};
 use crate::{
     cgroup::{CommandLimits, Leaf, oom_notice},
     error::{ErrorCode, ExeoraError},
@@ -7,10 +8,10 @@ use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_s
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex, mpsc as std_mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{
     Mutex,
@@ -28,7 +29,7 @@ struct TerminalSession {
     master: StdMutex<Box<dyn MasterPty + Send>>,
     /// Keystrokes go to a writer thread. A shell that is not reading its input
     /// fills the PTY buffer, and writing inline would stall the relay loop.
-    input: std_mpsc::Sender<Vec<u8>>,
+    input: std_mpsc::Sender<Typed>,
     killer: StdMutex<Box<dyn ChildKiller + Send + Sync>>,
     /// The cgroup leaf the shell runs in, when the machine caps memory.
     leaf: Option<Arc<Leaf>>,
@@ -102,6 +103,8 @@ impl TerminalRegistry {
         };
         let open_root = root.clone();
         let spawn_leaf = leaf.clone();
+        let printed = Printed::default();
+        let read_printed = printed.clone();
         let opened = tokio::task::spawn_blocking(move || {
             let pair = native_pty_system()
                 .openpty(PtySize {
@@ -125,6 +128,8 @@ impl TerminalRegistry {
             command.cwd(&open_root);
             command.env("TERM", "xterm-256color");
             command.env("COLORTERM", "truecolor");
+            #[cfg(all(test, unix))]
+            tests::live_in(&mut command, &open_root);
             let child = pair.slave.spawn_command(command).map_err(|error| {
                 ExeoraError::tool(format!("Could not start the shell: {error}"))
             })?;
@@ -132,20 +137,13 @@ impl TerminalRegistry {
             let reader = pair.master.try_clone_reader().map_err(|error| {
                 ExeoraError::tool(format!("Could not read from the PTY: {error}"))
             })?;
-            let mut writer = pair.master.take_writer().map_err(|error| {
+            let writer = pair.master.take_writer().map_err(|error| {
                 ExeoraError::tool(format!("Could not write to the PTY: {error}"))
             })?;
-            let (input, keystrokes) = std_mpsc::channel::<Vec<u8>>();
+            let (input, keystrokes) = std_mpsc::channel::<Typed>();
+            let mut keys = Keys::new(writer, mode_of(pair.master.as_ref()), printed);
             std::thread::spawn(move || {
-                while let Ok(data) = keystrokes.recv() {
-                    if writer
-                        .write_all(&data)
-                        .and_then(|_| writer.flush())
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
+                let _ = keys.run(&keystrokes);
             });
             let killer = child.clone_killer();
             Ok::<_, ExeoraError>((pair.master, reader, input, killer, child))
@@ -188,6 +186,7 @@ impl TerminalRegistry {
                 match reader.read(&mut buffer) {
                     Ok(0) | Err(_) => break,
                     Ok(count) => {
+                        read_printed.add();
                         let id = session_key.lock().map(|id| id.clone()).unwrap_or_default();
                         if read_outgoing
                             .blocking_send(json!({
@@ -279,7 +278,7 @@ impl TerminalRegistry {
         let session = self.session(session_id).await?;
         session
             .input
-            .send(data.to_vec())
+            .send((Instant::now(), data.to_vec()))
             .map_err(|_| ExeoraError::tool("Could not write to the terminal."))
     }
 
@@ -390,6 +389,28 @@ mod tests {
     use tempfile::tempdir;
     use tokio::sync::mpsc;
 
+    /// Gives the shell of a test its temporary project as its home. In the real
+    /// one it would write every line that a test types to the history of whoever
+    /// runs the tests, and push out their own.
+    #[cfg(unix)]
+    pub(super) fn live_in(command: &mut portable_pty::CommandBuilder, root: &std::path::Path) {
+        for name in [
+            "HISTFILE",
+            "ZDOTDIR",
+            "ENV",
+            "BASH_ENV",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+        ] {
+            command.env_remove(name);
+        }
+        command.env("HOME", root);
+        // Without any settings zsh asks which ones to make.
+        std::fs::write(root.join(".zshrc"), "").expect("the settings of the shell");
+    }
+
     /// Prints `PRINTED` and leaves, in the shell a terminal opens. What is
     /// typed is echoed as well, so the two are not the same text.
     #[cfg(not(windows))]
@@ -408,7 +429,7 @@ mod tests {
         incoming: &mut mpsc::Receiver<serde_json::Value>,
     ) -> String {
         let mut output = Vec::new();
-        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(20), async {
             while let Some(message) = incoming.recv().await {
                 if message["type"] == "terminal.output" {
                     let chunk = STANDARD.decode(message["data"].as_str().unwrap()).unwrap();
@@ -424,9 +445,15 @@ mod tests {
                 }
             }
         })
-        .await
-        .unwrap();
-        String::from_utf8_lossy(&output).into_owned()
+        .await;
+        let output = String::from_utf8_lossy(&output).into_owned();
+        if ended.is_err() {
+            // A test waits for the threads that serve its shells, so with one
+            // that goes on it would never end, and never say why.
+            registry.kill_all().await;
+            panic!("the terminal did not end: {output:?}");
+        }
+        output
     }
 
     #[tokio::test]
@@ -452,6 +479,32 @@ mod tests {
             .unwrap();
         let output = output_until_exit(&registry, "session_test", &mut incoming).await;
         assert!(output.contains(PRINTED), "{output:?}");
+        registry.kill_all().await;
+    }
+
+    /// Whoever runs the tests keeps their own shell history.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_test_shell_lives_in_its_temporary_project() {
+        let directory = tempdir().unwrap();
+        let registry = TerminalRegistry::with_limits(None);
+        let (outgoing, mut incoming) = mpsc::channel(256);
+        registry
+            .open("home".to_owned(), directory.path(), 200, 24, outgoing)
+            .await
+            .unwrap();
+        let ask = b"printf 'EXEORA_%s_' \"$HOME\" \"$HISTFILE\"; exit\n";
+        registry.input("home", ask).await.unwrap();
+        let output = output_until_exit(&registry, "home", &mut incoming).await;
+        let home = std::fs::canonicalize(directory.path()).unwrap();
+        let home = home.to_str().unwrap();
+        assert!(output.contains(&format!("EXEORA_{home}_")), "{output:?}");
+        // Named by the shell itself or by the settings of the machine.
+        let own = format!("EXEORA_{home}/.");
+        assert!(
+            output.contains("EXEORA__") || output.contains(&own),
+            "{output:?}"
+        );
         registry.kill_all().await;
     }
 
@@ -541,5 +594,69 @@ mod tests {
         assert!(registry.input("first", b"pwd\n").await.is_err());
         assert!(registry.input("second", b"printf ok\n").await.is_ok());
         registry.kill_all().await;
+    }
+
+    /// Keys that were typed one after another can arrive together, and a shell
+    /// at its prompt must not lose the one that comes behind a Ctrl+C.
+    #[cfg(unix)]
+    async fn runs_what_is_typed_right_after_an_interrupt(shell: &str) {
+        const ROUNDS: usize = 10;
+        let directory = tempdir().unwrap();
+        let registry = TerminalRegistry::with_limits(None);
+        let (outgoing, mut incoming) = mpsc::channel(4096);
+        registry
+            .open("keys".to_owned(), directory.path(), 80, 24, outgoing)
+            .await
+            .unwrap();
+        let print = |round: usize| format!("printf 'EXEORA_%s_\\n' {round}\n");
+        // Without the files of whoever runs this.
+        for keys in [format!("exec {shell}\n"), print(0)] {
+            registry.input("keys", keys.as_bytes()).await.unwrap();
+        }
+        for round in 0..=ROUNDS {
+            // Until the command before has run, and then to the next prompt,
+            // which is there once nothing was printed for a while.
+            let ran = format!("EXEORA_{round}_");
+            let mut output = String::new();
+            loop {
+                let there = output.contains(&ran);
+                let quiet = std::time::Duration::from_millis(if there { 400 } else { 10_000 });
+                let Ok(message) = tokio::time::timeout(quiet, incoming.recv()).await else {
+                    // Before a panic, which would wait for the shell to end.
+                    if !there {
+                        registry.kill_all().await;
+                    }
+                    assert!(there, "round {round} was lost: {output:?}");
+                    break;
+                };
+                let message = message.expect("the shell is still there");
+                if message["type"] == "terminal.output" {
+                    let chunk = STANDARD.decode(message["data"].as_str().unwrap()).unwrap();
+                    output.push_str(&String::from_utf8_lossy(&chunk));
+                }
+            }
+            // Also behind a command that has to be stopped, and many of them.
+            let before: &[u8] = [b"", &b"sleep 30\n"[..], &[3; 60]][round % 3];
+            for keys in [before, b"\x03", print(round + 1).as_bytes()] {
+                registry.input("keys", keys).await.unwrap();
+            }
+        }
+        registry.kill_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_runs_what_is_typed_right_after_an_interrupt() {
+        runs_what_is_typed_right_after_an_interrupt("bash --norc --noprofile -i").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn zsh_runs_what_is_typed_right_after_an_interrupt() {
+        // Not every machine has it; macOS does.
+        let known = std::process::Command::new("zsh").arg("--version").output();
+        if known.is_ok_and(|output| output.status.success()) {
+            runs_what_is_typed_right_after_an_interrupt("zsh -f -i").await;
+        }
     }
 }
