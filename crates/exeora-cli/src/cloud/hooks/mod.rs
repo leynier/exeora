@@ -30,6 +30,7 @@ pub mod state;
 use crate::{
     cgroup::{CommandLimits, Leaf, oom_notice},
     connection::emit_event,
+    print::{err, out},
     protocol::{CLOUD_HOOK_OUTPUT_BYTES, CLOUD_HOOK_SETTLE_MS, now_ms},
     tools::{ScriptOutcome, ScriptSpec, run_script},
     workspace::clone::quiet_environment,
@@ -728,7 +729,7 @@ impl HookRunner {
             }),
         );
         if !self.json_output {
-            println!("{} script: {}", hook.as_str(), run.status.as_str());
+            out!("{} script: {}", hook.as_str(), run.status.as_str());
         }
     }
 }
@@ -752,7 +753,7 @@ pub fn state_frame(hook: Hook, run: &HookRun) -> Value {
 fn notice(json_output: bool, message: &str) {
     emit_event(json_output, "notice", json!({ "message": message }));
     if !json_output {
-        eprintln!("warning: {message}");
+        err!("warning: {message}");
     }
 }
 

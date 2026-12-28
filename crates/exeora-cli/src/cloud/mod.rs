@@ -22,6 +22,7 @@ use crate::{
     cgroup::{CommandLimits, format_size, parse_size},
     config::ConfigStore,
     connection::{ConnectMode, connect_forever, emit_event},
+    print::{err, out},
     protocol::{RESUME_GAP_MS, WAKE_PORT},
     tools::ToolEngine,
     workspace::WorkspaceEngine,
@@ -254,7 +255,7 @@ impl CloudRuntime {
                     json!({ "message": error.to_string() }),
                 );
                 if !json_output {
-                    eprintln!("error: {error}");
+                    err!("error: {error}");
                 }
                 std::process::exit(1);
             }
@@ -291,7 +292,7 @@ impl CloudRuntime {
             }
             emit_event(json_output, "keepalive", fields);
             if !json_output && !ok {
-                eprintln!(
+                err!(
                     "warning: could not keep the machine awake: {}",
                     error.unwrap_or_default()
                 );
@@ -379,12 +380,12 @@ async fn run(config: ConfigStore, json_output: bool) -> Result<()> {
         }),
     );
     if !json_output {
-        println!(
+        out!(
             "✓ Cloud mode. Serving {} project(s) as {device_id}.",
             projects.len()
         );
         if let Some(reason) = &limits_reason {
-            eprintln!("warning: commands run without a memory limit: {reason}");
+            err!("warning: commands run without a memory limit: {reason}");
         }
     }
 

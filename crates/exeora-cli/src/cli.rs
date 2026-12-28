@@ -44,6 +44,19 @@ pub struct Cli {
     pub command: Commands,
 }
 
+impl Cli {
+    /// Whether this is the `connect` of a person's own machine. In a cloud
+    /// machine the service is started again when it ends, and what the scripts
+    /// of a project left running is meant to stay.
+    pub fn serves_this_machine(&self) -> bool {
+        self.serves_a_person(crate::cloud::enabled_by_env())
+    }
+
+    fn serves_a_person(&self, cloud: bool) -> bool {
+        matches!(&self.command, Commands::Connect(args) if !args.cloud && !cloud)
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     #[command(about = "Sign in to Exeora")]
@@ -3785,5 +3798,19 @@ mod tests {
             "main",
             projects.first()
         ));
+    }
+
+    /// What the scripts of a project leave running in a cloud machine stays.
+    #[test]
+    fn only_the_connect_of_a_persons_machine_has_a_guard() {
+        let serves = |args: &[&str], cloud| {
+            let args = ["exeora"].iter().chain(args);
+            Cli::try_parse_from(args).unwrap().serves_a_person(cloud)
+        };
+        assert!(serves(&["connect"], false));
+        assert!(serves(&["--json", "connect", "--yes"], false));
+        assert!(!serves(&["connect", "--cloud"], false));
+        assert!(!serves(&["connect"], true));
+        assert!(!serves(&["status"], false));
     }
 }

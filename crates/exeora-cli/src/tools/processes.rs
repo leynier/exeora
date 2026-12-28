@@ -25,7 +25,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     sync::Mutex,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
 use crate::cgroup::{CommandLimits, Leaf, oom_notice};
@@ -37,6 +37,8 @@ type SharedChild = Arc<Mutex<Box<dyn ChildWrapper>>>;
 const MAX_PROCESS_INPUT_BYTES: usize = 1 << 20;
 const PROCESS_INPUT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROCESS_OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the end of all processes together is waited for.
+const KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Running {
     root: PathBuf,
@@ -44,6 +46,8 @@ struct Running {
     workspace_key: String,
     owner_client_id: Option<String>,
     child: SharedChild,
+    #[cfg(unix)]
+    pid: Option<u32>,
     stdin: Arc<Mutex<Option<tokio::process::ChildStdin>>>,
     ring: Arc<Mutex<Ring>>,
     exit_code: Option<i32>,
@@ -135,6 +139,8 @@ impl Ring {
 
 pub struct ProcessRegistry {
     entries: Mutex<HashMap<String, Running>>,
+    /// The foreground commands that are not over yet.
+    foreground: TaskTracker,
     limits: Option<Arc<CommandLimits>>,
 }
 
@@ -152,6 +158,7 @@ impl ProcessRegistry {
     pub fn with_limits(limits: Option<Arc<CommandLimits>>) -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
+            foreground: TaskTracker::new(),
             limits,
         }
     }
@@ -186,6 +193,7 @@ impl ProcessRegistry {
         value: Value,
         cancel: CancellationToken,
     ) -> Result<Value, ExeoraError> {
+        let _running = self.foreground.token();
         let args: RunArgs = parse(value)?;
         let cwd = resolve_path(root, args.cwd.as_deref().unwrap_or("."), Access::Cwd)?;
         let timeout_ms = args.timeout_ms.unwrap_or(DEFAULT_COMMAND_TIMEOUT_MS);
@@ -284,6 +292,8 @@ impl ProcessRegistry {
                 workspace_key: workspace_key.to_owned(),
                 owner_client_id: owner_client_id.map(str::to_owned),
                 child: Arc::new(Mutex::new(child)),
+                #[cfg(unix)]
+                pid,
                 stdin,
                 ring,
                 exit_code: None,
@@ -474,18 +484,31 @@ impl ProcessRegistry {
 
     pub async fn kill_all(&self) {
         let mut entries = self.entries.lock().await;
-        for entry in entries.values_mut() {
-            if entry.running {
-                if let Some(leaf) = &entry.leaf {
-                    leaf.kill();
-                }
-                let mut child = entry.child.lock().await;
-                let _ = kill_child(child.as_mut()).await;
+        // All are told to end before any is waited for, so that one that takes
+        // its time, or never ends, does not keep the others running.
+        for entry in entries.values().filter(|entry| entry.running) {
+            if let Some(leaf) = &entry.leaf {
+                leaf.kill();
             }
+            let _ = entry.child.lock().await.start_kill();
         }
+        let _ = tokio::time::timeout(KILL_WAIT_TIMEOUT, async {
+            for entry in entries.values().filter(|entry| entry.running) {
+                let _ = entry.child.lock().await.wait().await;
+            }
+        })
+        .await;
         for (_, entry) in entries.drain() {
             release(entry.leaf);
         }
+    }
+
+    /// Waits until the foreground commands that were cancelled are over. For
+    /// the end of the process: one that leaves before has them cancelled and
+    /// not ended.
+    pub async fn settle(&self) {
+        self.foreground.close();
+        let _ = tokio::time::timeout(KILL_WAIT_TIMEOUT, self.foreground.wait()).await;
     }
 
     pub async fn kill_root(&self, root: &Path) {
@@ -595,6 +618,8 @@ fn spawn_program(
         {
             attach_error = Some(error);
         }
+        #[cfg(unix)]
+        crate::guard::watch(cmd);
     });
     if let Some(error) = attach_error {
         return Err(ExeoraError::tool(format!(
@@ -687,6 +712,8 @@ pub(crate) async fn run_script(
         }
     };
 
+    #[cfg(unix)]
+    let id = child.id();
     let mut timed_out = false;
     let mut cancelled = false;
     let status = {
@@ -703,6 +730,10 @@ pub(crate) async fn run_script(
     // another signal could race a recycled process-group id.
     if status.is_none() {
         let _ = kill_child(child.as_mut()).await;
+    }
+    #[cfg(unix)]
+    if status.is_some() {
+        crate::guard::left_by(id);
     }
     let mut lingering = None;
     match spec.settle {
@@ -1013,6 +1044,8 @@ async fn refresh(entry: &mut Running) {
     if let Ok(Some(status)) = entry.child.lock().await.try_wait() {
         entry.running = false;
         entry.exit_code = status.code();
+        #[cfg(unix)]
+        crate::guard::left_by(entry.pid);
         // The tree is done; say so in its output if memory ended it, then let
         // the leaf go. The entry itself stays for `get_command_output`.
         if let Some(leaf) = entry.leaf.take() {
