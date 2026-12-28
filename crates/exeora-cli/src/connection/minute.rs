@@ -22,6 +22,9 @@ use tokio_util::task::AbortOnDropHandle;
 
 const MINUTE_MS: u64 = 60_000;
 const LOOK_EVERY: Duration = Duration::from_secs(1);
+/// A keychain that did not answer may have asked a person, who does not want to
+/// be asked every second.
+const ASK_AGAIN_AFTER: Duration = Duration::from_secs(10);
 /// How long after waking a lost connection is one that the sleep took.
 const JUST_WOKEN_MS: u64 = 10_000;
 
@@ -81,12 +84,24 @@ impl Minute {
     pub(super) fn watch(self: &Arc<Self>) -> AbortOnDropHandle<()> {
         let minute = self.clone();
         AbortOnDropHandle::new(tokio::spawn(async move {
-            let mut tick = tokio::time::interval(LOOK_EVERY);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tick.tick().await;
-                minute.look().await;
-            }
+            let clock = async {
+                let mut tick = every_second();
+                loop {
+                    tick.tick().await;
+                    minute.look().await;
+                }
+            };
+            // Beside the clock, which must not wait for the keychain.
+            let sign_in = async {
+                let mut tick = every_second();
+                loop {
+                    tick.tick().await;
+                    if !minute.look_who_is_signed_in().await {
+                        tokio::time::sleep(ASK_AGAIN_AFTER).await;
+                    }
+                }
+            };
+            tokio::join!(clock, sign_in);
         }))
     }
 
@@ -134,29 +149,35 @@ impl Minute {
     }
 
     async fn look(&self) {
-        {
-            let mut state = self.state.lock().await;
-            let now = (self.clock)();
-            if now.saturating_sub(state.looked_at) > RESUME_GAP_MS {
-                state.slept = Some((state.looked_at, now));
-            }
-            state.looked_at = now;
-            self.end_if_over(&mut state).await;
-            if state.cut_at.is_none() {
-                return;
-            }
+        let mut state = self.state.lock().await;
+        let now = (self.clock)();
+        if now.saturating_sub(state.looked_at) > RESUME_GAP_MS {
+            state.slept = Some((state.looked_at, now));
+        }
+        state.looked_at = now;
+        self.end_if_over(&mut state).await;
+        if state.cut_at.is_some() {
             self.engine
                 .keep_roots(&served_roots(&self.config_path))
                 .await;
         }
+    }
+
+    /// Answers whether that could be seen.
+    async fn look_who_is_signed_in(&self) -> bool {
+        if self.state.lock().await.cut_at.is_none() {
+            return true;
+        }
         // Not under the lock: the keychain can take its time, and the way
         // back must not wait for it.
-        if !self.auth.is_same_sign_in().await {
+        let same = self.auth.is_same_sign_in().await;
+        if same == Some(false) {
             let mut state = self.state.lock().await;
             if state.cut_at.take().is_some() {
                 self.engine.kill_all().await;
             }
         }
+        same.is_some()
     }
 
     fn is_over(&self, state: &State) -> bool {
@@ -171,6 +192,12 @@ impl Minute {
             self.engine.kill_all().await;
         }
     }
+}
+
+fn every_second() -> tokio::time::Interval {
+    let mut tick = tokio::time::interval(LOOK_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick
 }
 
 fn going_on(left: usize) -> String {
@@ -213,7 +240,12 @@ fn now() -> u64 {
 #[cfg(all(test, unix))]
 mod tests {
     use super::{MINUTE_MS, Minute};
-    use crate::{auth::AuthManager, config::ConfigStore, protocol::ToolName, tools::ToolEngine};
+    use crate::{
+        auth::stand_in::{Mode, Ring},
+        config::ConfigStore,
+        protocol::ToolName,
+        tools::ToolEngine,
+    };
     use serde_json::{Value, json};
     use std::sync::{
         Arc,
@@ -223,7 +255,8 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     struct Fixture {
-        minute: Minute,
+        minute: Arc<Minute>,
+        ring: Ring,
         engine: Arc<ToolEngine>,
         time: Arc<AtomicU64>,
         home: TempDir,
@@ -241,14 +274,21 @@ mod tests {
             std::fs::write(&config_path, config.to_string()).unwrap();
             ConfigStore::load_from(config_path.clone()).expect("a config");
             let engine = Arc::new(ToolEngine::with_limits(None).unwrap());
-            let http = reqwest::Client::new();
-            let auth = Arc::new(AuthManager::new("http://127.0.0.1:9".to_owned(), http));
+            let (ring, auth) = Ring::signed_in(home.path());
+            let auth = Arc::new(auth);
             // Not zero, so that a time before it can be told from none.
             let time = Arc::new(AtomicU64::new(1_000_000));
             let clock = time.clone();
             let clock = Arc::new(move || clock.load(Ordering::SeqCst));
             Self {
-                minute: Minute::with_clock(engine.clone(), auth, config_path, true, clock),
+                minute: Arc::new(Minute::with_clock(
+                    engine.clone(),
+                    auth,
+                    config_path,
+                    true,
+                    clock,
+                )),
+                ring,
                 engine,
                 time,
                 home,
@@ -292,6 +332,18 @@ mod tests {
                 self.time.fetch_add(1_000, Ordering::SeqCst);
                 self.minute.look().await;
             }
+        }
+
+        /// Waits for the task that watches, in real time.
+        async fn ended_within(&self, seconds: u64) -> bool {
+            let since = std::time::Instant::now();
+            while self.engine.running_processes().await > 0 {
+                if since.elapsed().as_secs() >= seconds {
+                    return false;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            true
         }
 
         fn sleep(&self, seconds: u64) {
@@ -453,6 +505,37 @@ mod tests {
         fixture.minute.cut().await;
         fixture.minute.connected().await;
         assert_eq!(fixture.engine.running_processes().await, 0);
+    }
+
+    /// It waits for a person to unlock it, and nobody is there.
+    #[tokio::test]
+    async fn a_keychain_that_does_not_answer_does_not_hold_up_the_clock() {
+        let fixture = Fixture::new();
+        fixture.known().await;
+        fixture.ring.set(Mode::Waits);
+        let _watching = fixture.minute.watch();
+        fixture.minute.cut().await;
+        while fixture.ring.reads() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(!fixture.ended_within(3).await);
+        fixture.sleep(60);
+        assert!(fixture.ended_within(5).await);
+        fixture.ring.set(Mode::Unreadable);
+    }
+
+    #[tokio::test]
+    async fn only_a_sign_out_ends_the_minute_early() {
+        let fixture = Fixture::new();
+        fixture.known().await;
+        fixture.ring.set(Mode::Unreadable);
+        let _watching = fixture.minute.watch();
+        fixture.minute.cut().await;
+        assert!(!fixture.ended_within(3).await);
+        // Somebody who said no is not asked again right away.
+        assert_eq!(fixture.ring.reads(), 1);
+        fixture.ring.set(Mode::Empty);
+        assert!(fixture.ended_within(15).await);
     }
 
     #[test]

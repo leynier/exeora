@@ -3,6 +3,9 @@
 //! real program against a stand-in gateway, with commands that write to a file
 //! for as long as they live.
 
+#[cfg(target_os = "linux")]
+mod keychain;
+
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
@@ -788,6 +791,40 @@ mod cuts {
             _ = dial(&machine.listener, 0) => panic!("it dialled the relay without a token"),
             () = machine.all_ended_at_once("refused") => {}
         }
+    }
+
+    /// It asks a person to unlock it, and nobody is there. Every dial needs a
+    /// new token here, and so the saved sign-in.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_keychain_that_does_not_answer_keeps_nobody_away() {
+        let folder = tempfile::tempdir().unwrap();
+        let bus = folder.path().join("bus");
+        let address = format!("unix:path={}", bus.display());
+        let prepare = |command: &mut Command| {
+            command.env("DBUS_SESSION_BUS_ADDRESS", &address);
+        };
+        let keychain = keychain::Keychain::listen(&bus);
+        let mut machine = Machine::start_with(&["--json", "connect"], 1, prepare).await;
+        let handle = machine.run_known_commands().await;
+        let asked = keychain.asked();
+        assert!(asked > 0, "the keychain is in use");
+        keychain.wait_for_a_person();
+        machine.cut(false).await;
+        machine.let_in().await;
+        let output = machine.output(&handle).await;
+        assert_eq!(output["result"]["value"]["running"], true, "{output}");
+
+        machine.cut(true).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(machine.alive().await, BACKGROUND);
+        let since = Instant::now();
+        machine.signal(libc::SIGINT);
+        machine.ended().await;
+        assert!(since.elapsed() < Duration::from_secs(10));
+        assert_eq!(machine.alive().await, [""; 0]);
+        // The person was asked, and only once.
+        assert_eq!(keychain.asked(), asked + 1);
     }
 
     /// With a request that nobody answers, to the relay or for a new token.

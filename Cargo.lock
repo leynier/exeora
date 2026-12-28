@@ -1183,6 +1183,7 @@ dependencies = [
  "unicode-normalization",
  "url",
  "uuid",
+ "zbus",
 ]
 
 [[package]]

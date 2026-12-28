@@ -364,11 +364,15 @@ pub async fn connect_forever(
         }
         // What was signed in with is no longer what is saved here, so the
         // token in memory is not used to come back.
-        if let Some(minute) = &minute
-            && !auth.is_same_sign_in().await
-        {
-            minute.end().await;
-            auth.forget_access_token().await;
+        if let Some(minute) = &minute {
+            let same = tokio::select! {
+                same = auth.is_same_sign_in() => same,
+                _ = stop.cancelled() => break,
+            };
+            if same == Some(false) {
+                minute.end().await;
+                auth.forget_access_token().await;
+            }
         }
         let outcome = connect_once(
             &gateway,

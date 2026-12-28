@@ -1,3 +1,8 @@
+mod sign_in;
+#[cfg(all(test, unix))]
+pub(crate) use sign_in::stand_in;
+
+use self::sign_in::{Kept, SignIn};
 use crate::config::credential_fallback_path;
 use anyhow::{Context, Result, anyhow, bail};
 use axum::{
@@ -62,8 +67,7 @@ pub struct AuthManager {
     gateway: String,
     http: reqwest::Client,
     cached: AsyncMutex<Option<CachedToken>>,
-    /// The saved sign-in that the token in memory came from.
-    signed_in: Arc<Mutex<Option<StoredCredentials>>>,
+    sign_in: SignIn,
     /// Set on a cloud machine: the token is read from here and never refreshed.
     machine_token_file: Option<std::path::PathBuf>,
 }
@@ -120,7 +124,7 @@ impl AuthManager {
             gateway,
             http,
             cached: AsyncMutex::new(None),
-            signed_in: Arc::default(),
+            sign_in: SignIn::of_this_machine(),
             machine_token_file: None,
         }
     }
@@ -138,7 +142,7 @@ impl AuthManager {
             gateway,
             http,
             cached: AsyncMutex::new(None),
-            signed_in: Arc::default(),
+            sign_in: SignIn::of_this_machine(),
             machine_token_file: Some(file),
         }
     }
@@ -164,7 +168,7 @@ impl AuthManager {
             }
         }
 
-        let credentials = load_credentials()?.ok_or(NotSignedIn)?;
+        let (credentials, kept) = self.sign_in.current().await?.ok_or(NotSignedIn)?;
         let origin = gateway.origin().ascii_serialization();
         if credentials.issuer != origin {
             bail!(
@@ -185,7 +189,7 @@ impl AuthManager {
             .send()
             .await?;
         if matches!(response.status().as_u16(), 400 | 401) {
-            clear_credentials()?;
+            self.sign_in.refused(credentials, kept).await;
             bail!(NotSignedIn);
         }
         if !response.status().is_success() {
@@ -199,7 +203,7 @@ impl AuthManager {
             .access_token
             .ok_or_else(|| anyhow!("The gateway returned no access token."))?;
         let expires_at = crate::protocol::now_ms() + token.expires_in.unwrap_or(3600) * 1000;
-        self.remember_sign_in(credentials);
+        self.sign_in.remember(credentials, kept);
         *self.cached.lock().await = Some(CachedToken {
             token: access.clone(),
             expires_at,
@@ -207,33 +211,20 @@ impl AuthManager {
         Ok(access)
     }
 
-    fn remember_sign_in(&self, credentials: StoredCredentials) {
-        if let Ok(mut signed_in) = self.signed_in.lock() {
-            *signed_in = Some(credentials);
-        }
-    }
-
     /// Whether the sign-in that is saved on this machine is still the one that
-    /// the token in memory came from: nobody signed out, or in again. One that
-    /// cannot be read has not changed as far as is known.
-    pub async fn is_same_sign_in(&self) -> bool {
-        let signed_in = self.signed_in.clone();
-        // The keychain is asked, which can take a while.
-        let same = tokio::task::spawn_blocking(move || {
-            let used = signed_in.lock().ok().and_then(|used| used.clone());
-            match (used, load_credentials()) {
-                (Some(used), Ok(saved)) => saved == Some(used),
-                _ => true,
-            }
-        });
-        same.await.unwrap_or(true)
+    /// the token in memory came from: nobody signed out, or in again. None
+    /// when it cannot be read, which says nothing about that.
+    pub async fn is_same_sign_in(&self) -> Option<bool> {
+        self.sign_in.is_unchanged().await
     }
 
     pub async fn cache_access_token(&self, token: String, expires_at: u64) {
         *self.cached.lock().await = Some(CachedToken { token, expires_at });
     }
 
+    /// Forgets the token, and the sign-in that it came from.
     pub async fn forget_access_token(&self) {
+        self.sign_in.forget();
         *self.cached.lock().await = None;
     }
 
@@ -422,8 +413,8 @@ impl AuthManager {
             refresh_token: token.refresh_token,
             issuer: expected_issuer,
         };
-        save_credentials(&credentials)?;
-        self.remember_sign_in(credentials);
+        let kept = save_credentials(&credentials)?;
+        self.sign_in.remember(credentials, kept);
         let result = LoginResult {
             access_token: token.access_token,
             expires_at: crate::protocol::now_ms() + token.expires_in * 1000,
@@ -515,13 +506,13 @@ pub async fn discover_client(http: &reqwest::Client, gateway: &str) -> Result<Cl
     Ok(info)
 }
 
-pub fn save_credentials(credentials: &StoredCredentials) -> Result<()> {
+fn save_credentials(credentials: &StoredCredentials) -> Result<Kept> {
     let serialized = serde_json::to_string(credentials)?;
     if let Ok(entry) = Entry::new(SERVICE, ACCOUNT)
         && entry.set_password(&serialized).is_ok()
     {
         let _ = crate::private::remove(&credential_fallback_path()?);
-        return Ok(());
+        return Ok(Kept::Keychain);
     }
     let path = credential_fallback_path()?;
     if let Some(parent) = path.parent() {
@@ -531,21 +522,11 @@ pub fn save_credentials(credentials: &StoredCredentials) -> Result<()> {
         crate::private::make_way(parent)?;
     }
     crate::private::write(&path, serialized.as_bytes(), 0o600)?;
-    Ok(())
+    Ok(Kept::File)
 }
 
 pub fn load_credentials() -> Result<Option<StoredCredentials>> {
-    if let Ok(entry) = Entry::new(SERVICE, ACCOUNT)
-        && let Ok(value) = entry.get_password()
-        && !value.is_empty()
-    {
-        return Ok(Some(serde_json::from_str(&value)?));
-    }
-    match crate::private::read(&credential_fallback_path()?, 16 * 1024) {
-        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+    sign_in::load()
 }
 
 pub fn clear_credentials() -> Result<()> {
