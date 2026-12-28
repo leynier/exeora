@@ -605,6 +605,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_sign_in_that_is_kept_in_the_file_does_not_need_the_keychain() {
+        let fixture = Fixture::signed_in(1).await;
+        fixture.ring.set(Mode::Empty);
+        fixture.auth.forget_access_token().await;
+        fixture.sign_in_as_another();
+        fixture.auth.access_token().await.unwrap();
+        // From here on a look at the keychain hangs.
+        fixture.ring.set(Mode::Waits);
+        fixture.auth.access_token().await.unwrap();
+        assert_eq!(fixture.auth.is_same_sign_in().await, Some(true));
+        std::fs::remove_file(fixture.home.path().join("credentials.json")).unwrap();
+        assert_eq!(fixture.auth.is_same_sign_in().await, Some(false));
+    }
+
+    #[tokio::test]
     async fn a_refused_sign_in_is_deleted_and_a_newer_one_is_not() {
         let fixture = Fixture::signed_in(1).await;
         fixture.refuse.store(true, Ordering::SeqCst);
