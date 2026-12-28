@@ -22,12 +22,19 @@
 //! replaces the executable means nothing to it. It is not started again if it
 //! ends: that would need the program as it was. `connect` says so instead.
 //!
+//! When macOS ends a group, it can miss a process that is being made at that
+//! moment. So more than one look is needed there, and as long as somebody
+//! looks, something holds the id of the group: see `clear_around` for a
+//! `connect` that is gone, and `finish` for one that ends a command itself.
+//!
 //! Windows needs none of this. A command runs in a job object there, which the
 //! system ends with the process that holds it.
 
 use crate::print::err;
 #[cfg(not(target_os = "macos"))]
 use std::collections::HashMap;
+#[cfg(target_os = "macos")]
+use std::time::{Duration, Instant};
 use std::{
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
@@ -282,6 +289,8 @@ fn stand_guard(list: &OwnedFd, connect: libc::pid_t) {
             entries.retain(|entry| entry.state() != State::Over);
         }
     }
+    #[cfg(target_os = "macos")]
+    wait_until_gone(connect);
     end(&entries);
 }
 
@@ -318,35 +327,114 @@ fn next(list: &OwnedFd, connect: libc::pid_t) -> Option<Entry> {
 }
 
 fn end(entries: &[Entry]) {
-    let mut ended = Vec::new();
+    let mut found: Vec<&Entry> = Vec::new();
     let mut unsure = Vec::new();
     for entry in entries {
-        if ended.contains(&entry.group) {
+        if found.iter().any(|known| known.group == entry.group) {
             continue;
         }
         match entry.state() {
-            State::Running => {
-                if unsafe { libc::kill(-entry.group, libc::SIGKILL) } == 0 {
-                    ended.push(entry.group);
-                } else if io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
-                    unsure.push(entry);
-                }
-            }
+            State::Running => found.push(entry),
             State::Over => {}
             State::Unsure => unsure.push(entry),
         }
     }
-    if !ended.is_empty() {
-        err!(
-            "exeora: connect has ended. Stopped what was left of its commands: {}.",
-            ended.len()
-        );
+    #[cfg(target_os = "macos")]
+    clear_around(&mut found);
+    let mut ended = 0;
+    for entry in found {
+        if unsafe { libc::kill(-entry.group, libc::SIGKILL) } == 0 {
+            ended += 1;
+        } else if io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+            unsure.push(entry);
+        }
+    }
+    if ended > 0 {
+        err!("exeora: connect has ended. Stopped what was left of its commands: {ended}.");
     }
     for entry in unsure {
         err!(
             "exeora: connect has ended, and process {} may still be one of its commands. It was left alone.",
             entry.process
         );
+    }
+}
+
+/// The pipe is closed while `connect` still ends. When macOS then finds a
+/// process that stands still in one of its groups, it hangs all of the group up
+/// and lets it go on. That is over once the guard has another parent.
+#[cfg(target_os = "macos")]
+fn wait_until_gone(connect: libc::pid_t) {
+    const AT_MOST: Duration = Duration::from_secs(1);
+    let started = Instant::now();
+    // SAFETY: only asks for the id of the parent.
+    while unsafe { libc::getppid() } == connect && started.elapsed() < AT_MOST {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Ends everything in these groups but the one process of each that is known,
+/// until nothing new has come for a while. That one stands still meanwhile: it
+/// makes no more processes, and as long as it is there, the id of its group
+/// cannot be given to another one.
+#[cfg(target_os = "macos")]
+fn clear_around(known: &mut Vec<&Entry>) {
+    const QUIET: Duration = Duration::from_millis(50);
+    const AT_MOST: Duration = Duration::from_secs(2);
+    let started = Instant::now();
+    let mut last_seen = started;
+    while !known.is_empty() && last_seen.elapsed() < QUIET && started.elapsed() < AT_MOST {
+        known.retain(|entry| {
+            let state = entry.state();
+            if state == State::Unsure {
+                // Nobody ends it from here on, so it must not stand still.
+                unsafe { libc::kill(entry.process, libc::SIGCONT) };
+            }
+            state == State::Running
+        });
+        for entry in known.iter() {
+            // Before the others are ended, or it might notice and end as well.
+            // The system forgets a stop that comes while a process becomes
+            // another program.
+            if !stands_still(entry.process) {
+                unsafe { libc::kill(entry.process, libc::SIGSTOP) };
+                last_seen = Instant::now();
+                continue;
+            }
+            for other in Look::new().members(entry.group) {
+                if other.process != entry.process {
+                    unsafe { libc::kill(other.process, libc::SIGKILL) };
+                    last_seen = Instant::now();
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Ends what was missed in groups that were just told to end. To be called
+/// before their leaders are waited for: until then the id of each group is its
+/// own, whatever still runs in it.
+pub async fn finish(leaders: impl IntoIterator<Item = Option<u32>>) {
+    #[cfg(not(target_os = "macos"))]
+    drop(leaders);
+    #[cfg(target_os = "macos")]
+    {
+        const QUIET: Duration = Duration::from_millis(10);
+        const AT_MOST: Duration = Duration::from_millis(500);
+        let groups = leaders.into_iter().flatten().map(|id| id as libc::pid_t);
+        let groups: Vec<_> = groups.filter(|group| *group > 1).collect();
+        let started = Instant::now();
+        let mut last_seen = started;
+        while !groups.is_empty() && last_seen.elapsed() < QUIET && started.elapsed() < AT_MOST {
+            for group in &groups {
+                if !Look::new().members(*group).is_empty() {
+                    unsafe { libc::kill(-group, libc::SIGKILL) };
+                    last_seen = Instant::now();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 }
 
@@ -411,22 +499,9 @@ fn seen_in(process: libc::pid_t, stat: &[u8]) -> Seen {
 
 #[cfg(target_os = "macos")]
 fn look(id: libc::pid_t) -> Seen {
-    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
-    let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    // SAFETY: the call writes at most `size` bytes to memory of that size, and
-    // all zeros is a value of the type.
-    let info = unsafe {
-        let read = libc::proc_pidinfo(
-            id,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            info.as_mut_ptr().cast(),
-            size,
-        );
-        if read != size {
-            return gone_or_unknown();
-        }
-        info.assume_init()
+    let info = match about(id) {
+        Ok(info) => info,
+        Err(seen) => return seen,
     };
     if info.pbi_status == libc::SZOMB {
         return Seen::Gone;
@@ -436,6 +511,32 @@ fn look(id: libc::pid_t) -> Seen {
         group: info.pbi_pgid as libc::pid_t,
         started: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
     })
+}
+
+#[cfg(target_os = "macos")]
+fn stands_still(id: libc::pid_t) -> bool {
+    about(id).is_ok_and(|info| info.pbi_status == libc::SSTOP)
+}
+
+#[cfg(target_os = "macos")]
+fn about(id: libc::pid_t) -> Result<libc::proc_bsdinfo, Seen> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: the call writes at most `size` bytes to memory of that size, and
+    // all zeros is a value of the type.
+    unsafe {
+        let read = libc::proc_pidinfo(
+            id,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        );
+        if read != size {
+            return Err(gone_or_unknown());
+        }
+        Ok(info.assume_init())
+    }
 }
 
 /// Elsewhere nothing is known, so nothing is written down and nothing ended.
@@ -499,7 +600,7 @@ fn running(id: libc::pid_t) -> Option<Entry> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Entry, Look, Seen, State, end, look, next, pipe};
+    use super::{Entry, Look, Seen, State, end, finish, look, next, pipe};
     use std::{
         io::{BufRead, BufReader},
         os::{
@@ -610,6 +711,133 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(Look::new().members(group), []);
+    }
+
+    /// Groups that are ended while they still start processes, each at another
+    /// moment. One in twenty kept a process on macOS when it was ended once.
+    #[tokio::test]
+    async fn nothing_is_missed_that_starts_at_that_moment() {
+        const TRIES: u64 = 240;
+        for number in 0..TRIES {
+            let busy = "sleep 5 & sleep 5 & sleep 5 & sleep 5 & sleep 5";
+            let mut leader = Ended(
+                Command::new("sh")
+                    .args(["-c", busy])
+                    .stdout(Stdio::null())
+                    .process_group(0)
+                    .spawn()
+                    .unwrap(),
+            );
+            let known = written_down(&leader);
+            std::thread::sleep(Duration::from_micros(number * 50));
+            let by_the_guard = number % 2 == 0;
+            if by_the_guard {
+                end(&[known]);
+            } else {
+                unsafe { libc::kill(-known.group, libc::SIGKILL) };
+                finish([Some(leader.0.id())]).await;
+            }
+            // Longer than it takes to make a process.
+            std::thread::sleep(Duration::from_millis(15));
+            // On a busy machine one that was ended is there for a moment, and
+            // one that was missed for 5 seconds.
+            let since = Instant::now();
+            let mut left = Look::new().members(known.group);
+            while !left.is_empty() && since.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(5));
+                left = Look::new().members(known.group);
+            }
+            unsafe { libc::kill(-known.group, libc::SIGKILL) };
+            assert_eq!(left, [], "{number}, by the guard: {by_the_guard}");
+            leader.0.wait().unwrap();
+        }
+    }
+
+    /// Also one that becomes another program at the moment it is told to.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_known_process_stands_still_until_the_end() {
+        for number in 0..100 {
+            let mut command = Command::new("sh");
+            command.args(["-c", "exec sh -c 'exec sh -c \"exec sleep 5\"'"]);
+            let leader = Ended(command.process_group(0).spawn().unwrap());
+            let entry = written_down(&leader);
+            std::thread::sleep(Duration::from_micros(number * 80));
+            let mut known = vec![&entry];
+            super::clear_around(&mut known);
+            assert_eq!(known, [&entry], "{number}");
+            assert!(super::stands_still(entry.process), "{number}");
+        }
+    }
+
+    /// While `connect` still ends, macOS hangs up a group in which something
+    /// stands still. A guard that is too early loses the process it knows, and
+    /// with it the one that ignores the hangup.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_command_that_ignores_a_hangup_is_ended_too() {
+        const STAND_IN: &str = "EXEORA_TEST_CONNECT";
+        if std::env::var_os(STAND_IN).is_some() {
+            return connect_until_it_is_killed();
+        }
+        for number in 0..8 {
+            // Without other tests beside it: its guard is a fork.
+            let mut connect = Ended(
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["a_command_that_ignores_a_hangup_is_ended_too"])
+                    .args(["--nocapture", "--test-threads=1"])
+                    .env(STAND_IN, "1")
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+            let said = BufReader::new(connect.0.stdout.take().unwrap()).lines();
+            let group = said
+                .map_while(Result::ok)
+                .find_map(|line| line.split_once("group ")?.1.parse().ok())
+                .expect("a command");
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(Look::new().members(group).len() > 1, "{number}");
+            connect.0.kill().unwrap();
+            connect.0.wait().unwrap();
+
+            let since = Instant::now();
+            let mut left = Look::new().members(group);
+            while !left.is_empty() && since.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(Duration::from_millis(5));
+                left = Look::new().members(group);
+            }
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+            assert_eq!(left, [], "{number}");
+        }
+    }
+
+    /// With files that are closed after the pipe of the guard, so that it takes
+    /// a moment to end.
+    #[cfg(target_os = "macos")]
+    fn connect_until_it_is_killed() {
+        let limit = libc::rlimit {
+            rlim_cur: 2_000,
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        unsafe {
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+        }
+        let files: Vec<_> = (0..1_000)
+            .map_while(|_| std::net::UdpSocket::bind("127.0.0.1:0").ok())
+            .collect();
+        unsafe { super::start().unwrap() };
+        let leader = Command::new("sh")
+            .args(["-c", "(trap '' HUP; exec sleep 8) & sleep 8"])
+            .stdout(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        super::note(Some(leader.id()));
+        println!("\ngroup {}", leader.id());
+        std::thread::sleep(Duration::from_secs(8));
+        drop(files);
     }
 
     #[test]

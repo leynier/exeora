@@ -500,8 +500,12 @@ impl ProcessRegistry {
         // walks away from an entry already marked stopped. Left alone the
         // killed group is a zombie for the rest of the session.
         let child = entry.child.clone();
+        #[cfg(unix)]
+        let id = entry.pid;
         tokio::spawn(async move {
             let mut child = child.lock().await;
+            #[cfg(unix)]
+            crate::guard::finish([id]).await;
             let _ = child.wait().await;
             drop(child);
             release(leaf);
@@ -569,6 +573,8 @@ async fn end_all(entries: Vec<Running>) {
         }
         let _ = entry.child.lock().await.start_kill();
     }
+    #[cfg(unix)]
+    crate::guard::finish(running().map(|entry| entry.pid)).await;
     let _ = tokio::time::timeout(KILL_WAIT_TIMEOUT, async {
         for entry in running() {
             let _ = entry.child.lock().await.wait().await;
@@ -1147,7 +1153,10 @@ fn join_error(error: tokio::task::JoinError) -> ExeoraError {
 }
 
 async fn kill_child(child: &mut dyn ChildWrapper) -> std::io::Result<()> {
-    Box::into_pin(child.kill()).await
+    child.start_kill()?;
+    #[cfg(unix)]
+    crate::guard::finish([child.id()]).await;
+    child.wait().await.map(drop)
 }
 
 #[cfg(test)]

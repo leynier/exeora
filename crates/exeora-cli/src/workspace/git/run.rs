@@ -415,6 +415,8 @@ fn abort_readers(readers: &mut [Reader]) {
 
 async fn stop_git(child: &mut dyn ChildWrapper) {
     let _ = child.start_kill();
+    #[cfg(unix)]
+    crate::guard::finish([child.id()]).await;
     let _ = tokio::time::timeout(GIT_DRAIN_TIMEOUT, child.wait()).await;
 }
 
