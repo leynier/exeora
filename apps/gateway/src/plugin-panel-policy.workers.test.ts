@@ -1,6 +1,7 @@
 import { env } from "cloudflare:test";
 import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { rememberAuthorization } from "./clients.js";
 import { db, schema } from "./db/client.js";
 import { listMachines } from "./machines-view.js";
 import { PluginAccess } from "./plugin-access.js";
@@ -14,7 +15,17 @@ import {
 import { panelRequest } from "./plugin-panel-api.js";
 
 const origin = "https://exeora.web-sandbox.oaiusercontent.com";
-beforeEach(setupPluginFixture);
+beforeEach(async () => {
+  await setupPluginFixture();
+  // The fixture connects through the account URL; here also through the project's.
+  await rememberAuthorization(env, {
+    userId: USER,
+    projectId: PROJECT,
+    clientId: props.clientId,
+    clientName: undefined,
+    clientUri: undefined,
+  });
+});
 
 async function policy(value: Record<string, unknown>) {
   await db(env)
