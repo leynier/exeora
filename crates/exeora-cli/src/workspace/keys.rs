@@ -9,6 +9,7 @@
 //! Ctrl+C and the keys around it are written one after another, each once the
 //! shell is done with the one before.
 
+use super::{closing::Over, line::Line};
 use std::{
     collections::VecDeque,
     io::{Result, Write},
@@ -82,6 +83,10 @@ pub(crate) struct Keys<W, M> {
     printed: Printed,
     last: Option<Written>,
     waiting: VecDeque<Typed>,
+    over: Over,
+    line: Line,
+    /// Whether the terminal takes a key at once.
+    room: Box<dyn Fn() -> bool + Send>,
 }
 
 impl<W: Write, M: Fn() -> Mode> Keys<W, M> {
@@ -92,7 +97,21 @@ impl<W: Write, M: Fn() -> Mode> Keys<W, M> {
             printed,
             last: None,
             waiting: VecDeque::new(),
+            over: Over::default(),
+            line: Line::default(),
+            room: Box::new(|| true),
         }
+    }
+
+    pub(crate) fn with_room(mut self, room: impl Fn() -> bool + Send + 'static) -> Self {
+        self.room = Box::new(room);
+        self
+    }
+
+    /// Once this is set the line that has begun is written to its end and
+    /// nothing behind it, and nothing is waited for.
+    pub(crate) fn over(&self) -> Over {
+        self.over.clone()
     }
 
     /// Writes what is typed until nobody can type any more.
@@ -132,9 +151,15 @@ impl<W: Write, M: Fn() -> Mode> Keys<W, M> {
                 None => waited = self.wait_for_answer(last),
             }
         }
+        if self.over.is_set() {
+            return self.finish_line(interrupt);
+        }
         let now = self.take(count);
         if now.is_empty() {
             return Ok(());
+        }
+        for key in &now {
+            self.line.add(*key, interrupt);
         }
         let before = (self.mode)();
         let printed = self.printed.count();
@@ -183,12 +208,39 @@ impl<W: Write, M: Fn() -> Mode> Keys<W, M> {
         taken
     }
 
+    /// Drops the waiting keys of a terminal that is over, but for the rest of a
+    /// line that has begun. The end of the keys comes with an Enter, and a shell
+    /// that wants no hangup would run half of that line. A program that reads
+    /// nothing gets no more than there is room for: nobody waits for it here.
+    fn finish_line(&mut self, interrupt: Option<u8>) -> Result<()> {
+        let mut waited = Duration::ZERO;
+        for key in std::mem::take(&mut self.waiting)
+            .into_iter()
+            .flat_map(|(_, keys)| keys)
+        {
+            if !self.line.begun {
+                break;
+            }
+            while !(self.room)() {
+                // One that does read may only need a moment.
+                if waited >= ANSWER_MAX {
+                    return Ok(());
+                }
+                std::thread::sleep(LOOK_AGAIN);
+                waited += LOOK_AGAIN;
+            }
+            self.terminal.write_all(&[key])?;
+            self.line.add(key, interrupt);
+        }
+        self.terminal.flush()
+    }
+
     /// Until the shell has dealt with the last keys and edits a line again. Or
     /// they started a command, and it has the terminal by now: a Ctrl+C before
     /// that would miss it. Whether there was anything to wait for.
     fn wait_for_answer(&self, last: &Written) -> bool {
         let waits = last.since.elapsed() < ANSWER_MAX;
-        while last.since.elapsed() < ANSWER_MAX {
+        while last.since.elapsed() < ANSWER_MAX && !self.over.is_set() {
             let mode = (self.mode)();
             let started = !last.interrupts && mode.foreground != last.foreground;
             let answered = mode.edits && self.printed.count() != last.printed;
@@ -496,5 +548,134 @@ mod tests {
             assert!(started.elapsed() < AT_ONCE);
             assert_eq!(terminal.bytes(), b"\x03q".repeat(20));
         }
+    }
+
+    #[test]
+    fn no_new_line_is_written_once_the_terminal_is_over() {
+        let terminal = Terminal::default();
+        let mut keys = Keys::new(terminal.clone(), || EDITS, Printed::default());
+        let over = keys.over();
+        let (queue, waiting) = std::sync::mpsc::channel();
+        // Commands that are each cut off, sent at once.
+        for number in 0..600 {
+            let keys: &[u8] = if number % 2 == 0 { b"ls\r" } else { b"\x03" };
+            queue.send((Instant::now(), keys.to_vec())).unwrap();
+        }
+        let writer = std::thread::spawn(move || keys.run(&waiting));
+        while terminal.bytes().is_empty() {
+            std::thread::sleep(super::LOOK_AGAIN);
+        }
+        over.set();
+        let written = terminal.bytes().len();
+        std::thread::sleep(3 * ANSWER_MAX);
+        // But for one that was on its way.
+        assert!(terminal.bytes().len() <= written + 3);
+        // The terminal gets the end of the keys only when nobody can type any
+        // more, and that is after the hangup.
+        assert!(!writer.is_finished());
+        drop(queue);
+        writer.join().unwrap().unwrap();
+        assert!(terminal.bytes().len() <= written + 3);
+    }
+
+    #[test]
+    fn a_line_that_has_begun_is_written_to_its_end() {
+        let paste = ["\x1b[200~ls\rpw", "d\r\x1b[201~", "\r"];
+        let cases: [(&str, &[&str], &str); 8] = [
+            ("ec", &["h", "o\r", "ls\r"], "ho\r"),
+            ("ec", &["ho a\rls\r"], "ho a\r"),
+            // Never ended, so all of it.
+            ("ec", &["h", "o"], "ho"),
+            // Ended, or never begun.
+            ("ls\r", &["pwd\r"], ""),
+            ("", &["ls\r"], ""),
+            // Whatever is behind a Ctrl+C is another line.
+            ("ec", &["\x03", "ls\r"], "\x03"),
+            // An Enter in a pasted text ends nothing.
+            (
+                "ec",
+                &[paste[0], paste[1], paste[2], "ls\r"],
+                "\x1b[200~ls\rpwd\r\x1b[201~\r",
+            ),
+            (paste[0], &[paste[1], paste[2], "ls\r"], "d\r\x1b[201~\r"),
+        ];
+        for (before, waiting, rest) in cases {
+            let terminal = Terminal::default();
+            let mut keys = Keys::new(terminal.clone(), || EDITS, Printed::default());
+            keys.write(before.as_bytes()).unwrap();
+            let (queue, typed) = std::sync::mpsc::channel();
+            for keys in waiting {
+                let keys = keys.as_bytes().to_vec();
+                queue.send((Instant::now(), keys)).unwrap();
+            }
+            drop(queue);
+            keys.over().set();
+            keys.run(&typed).unwrap();
+            let expected = [before, rest].concat();
+            assert_eq!(terminal.bytes(), expected.as_bytes(), "{before:?}");
+        }
+    }
+
+    #[test]
+    fn the_rest_of_a_line_never_waits_for_a_program_that_reads_nothing() {
+        for (room, expected) in [(0, "ec"), (3, "echo ")] {
+            let terminal = Terminal::default();
+            let left = Arc::new(AtomicI32::new(room));
+            let has_room = move || left.fetch_sub(1, Ordering::SeqCst) > 0;
+            let mut keys =
+                Keys::new(terminal.clone(), || EDITS, Printed::default()).with_room(has_room);
+            keys.write(b"ec").unwrap();
+            let (queue, typed) = std::sync::mpsc::channel();
+            let rest = format!("ho {}", "x".repeat(90_000)).into_bytes();
+            queue.send((Instant::now(), rest)).unwrap();
+            drop(queue);
+            keys.over().set();
+            keys.run(&typed).unwrap();
+            assert_eq!(terminal.bytes(), expected.as_bytes());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_that_nobody_reads_runs_out_of_room() {
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .unwrap();
+        let mut state = std::mem::MaybeUninit::<libc::termios>::uninit();
+        let terminal = pair.master.as_raw_fd().unwrap();
+        // SAFETY: the descriptor is open, and `state` is filled in before it is
+        // read. Every key counts then, not only whole lines.
+        unsafe {
+            assert_eq!(libc::tcgetattr(terminal, state.as_mut_ptr()), 0);
+            libc::cfmakeraw(state.as_mut_ptr());
+            assert_eq!(libc::tcsetattr(terminal, libc::TCSANOW, state.as_ptr()), 0);
+        }
+        let room = crate::workspace::line::room_of(pair.master.as_ref());
+        let mut writer = pair.master.take_writer().unwrap();
+        assert!(room());
+        let mut written = 0;
+        while room() {
+            writer.write_all(b"x").unwrap();
+            written += 1;
+            assert!(written < 1_000_000);
+        }
+        // Its end would wait for room.
+        std::mem::forget(writer);
+    }
+
+    #[test]
+    fn a_wait_for_the_shell_ends_with_the_terminal() {
+        assert!(is_quick(|| {
+            let mut keys = Keys::new(Terminal::default(), || EDITS, Printed::default());
+            let over = keys.over();
+            let started = Instant::now();
+            keys.write(b"\x03").unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(ANSWER_MIN);
+                over.set();
+            });
+            keys.write(b"ls\r").unwrap();
+            started.elapsed()
+        }));
     }
 }

@@ -1080,14 +1080,21 @@ async fn spawn_tool_call(
         // stop everything running in it. The gateway asks what the checkout
         // holds only after this answer, and a command still writing would
         // make that answer stale before it was acted on.
-        if matches!(tool, ToolName::DetachWorkspace | ToolName::RemoveWorkspace) {
+        let leaving = matches!(tool, ToolName::DetachWorkspace | ToolName::RemoveWorkspace);
+        if leaving {
             stop_root(&in_flight, &engine, &workspace, &mcp, &root).await;
         }
-        let _ = outgoing.send(result_frame(
-            &request_id,
-            started,
-            Ok(json!({ "verdict": "allowed" })),
-        ));
+        // Not in the loop that every other terminal waits for.
+        tokio::spawn(async move {
+            if leaving {
+                workspace.wait_for_shells(&root).await;
+            }
+            let _ = outgoing.send(result_frame(
+                &request_id,
+                started,
+                Ok(json!({ "verdict": "allowed" })),
+            ));
+        });
         return;
     }
 
@@ -1140,7 +1147,12 @@ async fn spawn_tool_call(
                 arguments,
                 expires_at,
                 cancel,
-                stop_root(&in_flight, &engine, &workspace, &mcp, &root),
+                async {
+                    stop_root(&in_flight, &engine, &workspace, &mcp, &root).await;
+                    if matches!(tool, ToolName::RemoveWorkspace) {
+                        workspace.wait_for_shells(&root).await;
+                    }
+                },
             )
             .await
         } else {
@@ -3690,6 +3702,55 @@ done
             .await;
         let (output, _) = machine.answer().await;
         assert_eq!(output["result"]["ok"], false, "{output}");
+    }
+
+    /// The loop that takes a call also carries every other terminal.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn taking_the_removal_of_a_workspace_waits_for_no_shell() {
+        let mut machine = SlowGit::new().await;
+        let id = machine.connected(&["old"]).await.remove(0);
+        let root = machine.workspaces().remove(0).git_root;
+        let (outgoing, mut incoming) = mpsc::channel(4096);
+        machine
+            .workspace
+            .terminal_open("saves".to_owned(), &root, 80, 24, outgoing)
+            .await
+            .unwrap();
+        tokio::spawn(async move { while incoming.recv().await.is_some() {} });
+        let file = |name: &str| machine.directory.path().join(name);
+        // It ends when it may.
+        let line = format!(
+            "trap 'while [ ! -e {} ]; do sleep 0.05; done' EXIT; echo > {}\n",
+            file("may-end").display(),
+            file("ready").display()
+        );
+        machine
+            .workspace
+            .terminal_input("saves", line.as_bytes())
+            .await
+            .unwrap();
+        while !file("ready").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let started = std::time::Instant::now();
+        // Forced, since the shell has its settings in there.
+        let force = json!({ "force": true });
+        machine
+            .tool_in("req_remove", "prj_1", Some(&id), "remove_workspace", force)
+            .await;
+        let taken = started.elapsed();
+        fs::write(file("may-end"), "").unwrap();
+        let (removed, _) = machine.answer().await;
+        // Only now, since a panic waits for the shell to end. Whoever waits for
+        // it before it may end waits for two seconds.
+        assert!(taken < Duration::from_secs(2), "{taken:?}");
+        assert_eq!(
+            removed["result"]["value"]["outcome"], "removed",
+            "{removed}"
+        );
+        assert!(machine.checkouts().is_empty());
     }
 
     #[cfg(unix)]

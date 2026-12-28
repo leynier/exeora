@@ -2,6 +2,7 @@ use super::keys::{Keys, Printed, Typed, mode_of};
 use crate::{
     cgroup::{CommandLimits, Leaf, oom_notice},
     error::{ErrorCode, ExeoraError},
+    workspace::closing::{Closing, Shell},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -19,6 +20,9 @@ use tokio::sync::{
 };
 
 const OUTPUT_CHUNK_BYTES: usize = 16 * 1024;
+/// A shell may save something before it ends, and one that wants no hangup may
+/// never end.
+const SHELLS_END_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long the exit frame waits for the reader to drain the final output. A
 /// background job can hold the PTY open past the shell, so this is bounded.
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
@@ -31,6 +35,7 @@ struct TerminalSession {
     /// fills the PTY buffer, and writing inline would stall the relay loop.
     input: std_mpsc::Sender<Typed>,
     killer: StdMutex<Box<dyn ChildKiller + Send + Sync>>,
+    shell: Shell,
     /// The cgroup leaf the shell runs in, when the machine caps memory.
     leaf: Option<Arc<Leaf>>,
 }
@@ -60,6 +65,8 @@ pub struct TerminalRegistry {
     sessions: Arc<Mutex<HashMap<String, Arc<TerminalSession>>>>,
     opening: Arc<Mutex<()>>,
     limits: Option<Arc<CommandLimits>>,
+    /// The shells that were closed and may still be there, with their root.
+    ending: Arc<StdMutex<Vec<(PathBuf, Shell)>>>,
 }
 
 impl TerminalRegistry {
@@ -68,6 +75,7 @@ impl TerminalRegistry {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             opening: Arc::new(Mutex::new(())),
             limits,
+            ending: Arc::default(),
         }
     }
 
@@ -141,11 +149,13 @@ impl TerminalRegistry {
                 ExeoraError::tool(format!("Could not write to the PTY: {error}"))
             })?;
             let (input, keystrokes) = std_mpsc::channel::<Typed>();
-            let mut keys = Keys::new(writer, mode_of(pair.master.as_ref()), printed);
+            let mut keys = Keys::new(writer, mode_of(pair.master.as_ref()), printed)
+                .with_room(super::line::room_of(pair.master.as_ref()));
+            let over = keys.over();
             std::thread::spawn(move || {
                 let _ = keys.run(&keystrokes);
             });
-            let killer = child.clone_killer();
+            let killer = Closing::new(child.as_ref(), pair.master.as_ref(), input.clone(), over);
             Ok::<_, ExeoraError>((pair.master, reader, input, killer, child))
         })
         .await
@@ -153,13 +163,15 @@ impl TerminalRegistry {
 
         let (master, mut reader, input, killer, mut child) = opened;
         let session_key = Arc::new(StdMutex::new(session_id.clone()));
+        let shell = killer.shell();
         let wait_id = session_key.clone();
         let session = Arc::new(TerminalSession {
             id: session_key.clone(),
             root,
             master: StdMutex::new(master),
             input,
-            killer: StdMutex::new(killer),
+            killer: StdMutex::new(Box::new(killer)),
+            shell: shell.clone(),
             leaf: leaf.clone(),
         });
         self.sessions
@@ -207,6 +219,7 @@ impl TerminalRegistry {
         let sessions = self.sessions.clone();
         let wait_leaf = leaf;
         tokio::task::spawn_blocking(move || {
+            shell.wait();
             let exit_code = child.wait().ok().map(|status| status.exit_code());
             // The reader and this thread race. Without the wait, the exit frame
             // can overtake the last chunk and the browser drops the tail.
@@ -301,7 +314,7 @@ impl TerminalRegistry {
     pub async fn close(&self, session_id: &str) {
         let session = self.sessions.lock().await.remove(session_id);
         if let Some(session) = session {
-            end(&session);
+            self.end(&session);
         }
     }
 
@@ -314,7 +327,7 @@ impl TerminalRegistry {
                 .collect::<Vec<_>>()
         };
         for session in sessions {
-            end(&session);
+            self.end(&session);
         }
     }
 
@@ -332,7 +345,32 @@ impl TerminalRegistry {
                 .collect::<Vec<_>>()
         };
         for session in sessions {
-            end(&session);
+            self.end(&session);
+        }
+    }
+
+    /// Ends a session, and remembers its shell until that has ended.
+    fn end(&self, session: &TerminalSession) {
+        if let Ok(mut ending) = self.ending.lock() {
+            ending.retain(|(_, shell)| !shell.is_over());
+            ending.push((session.root.clone(), session.shell.clone()));
+        }
+        end(session);
+    }
+
+    /// Before the folder of a workspace is removed: until the shells that were
+    /// closed in it have ended, so that they do not go on writing into it.
+    pub async fn wait_for_shells(&self, root: &Path) {
+        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let still = || {
+            self.ending.lock().is_ok_and(|ending| {
+                let mut there = ending.iter();
+                there.any(|(of, shell)| *of == root && !shell.is_over())
+            })
+        };
+        let started = Instant::now();
+        while still() && started.elapsed() < SHELLS_END_TIMEOUT {
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
     }
 
@@ -531,6 +569,83 @@ mod tests {
         assert!(registry.input("first", b"pwd\n").await.is_err());
         assert!(registry.input("second", b"printf ok\n").await.is_ok());
         registry.kill_all().await;
+    }
+
+    /// A folder that a shell goes on writing into cannot be removed whole.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nothing_is_written_into_a_removed_root_any_more() {
+        let registry = TerminalRegistry::with_limits(None);
+        let mut terminals = tokio::task::JoinSet::new();
+        for number in 0..24 {
+            let registry = registry.clone();
+            terminals.spawn(async move {
+                let directory = tempdir().unwrap();
+                let root = directory.path().join("root");
+                std::fs::create_dir(&root).unwrap();
+                let (outgoing, mut incoming) = mpsc::channel(4096);
+                let session = format!("writes{number}");
+                registry
+                    .open(session.clone(), &root, 80, 24, outgoing)
+                    .await
+                    .unwrap();
+                tokio::spawn(async move { while incoming.recv().await.is_some() {} });
+                // Always the same few names, or a slow machine gets a million files.
+                let line = b"while :; do i=$(((i+1)%200)); echo > file$i; done\n";
+                registry.input(&session, line).await.unwrap();
+                while !root.join("file50").exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                registry.kill_root(&root).await;
+                registry.wait_for_shells(&root).await;
+                std::fs::remove_dir_all(&root).map_err(|error| error.to_string())
+            });
+        }
+        let removed = terminals.join_all().await;
+        let failed: Vec<_> = removed
+            .iter()
+            .filter_map(|one| one.as_ref().err())
+            .collect();
+        assert!(failed.is_empty(), "{} of 24: {failed:?}", failed.len());
+    }
+
+    /// Whoever stops a workspace is the loop that every other terminal waits for,
+    /// so only the removal of the folder waits for a shell that is still busy.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_the_removal_of_a_root_waits_for_its_shells() {
+        let directory = tempdir().unwrap();
+        let other = tempdir().unwrap();
+        let registry = TerminalRegistry::with_limits(None);
+        let (outgoing, mut incoming) = mpsc::channel(4096);
+        registry
+            .open("saves".to_owned(), directory.path(), 80, 24, outgoing)
+            .await
+            .unwrap();
+        tokio::spawn(async move { while incoming.recv().await.is_some() {} });
+        // It ends when it may, and says so with its last breath.
+        let line =
+            b"trap 'while [ ! -e go ]; do sleep 0.05; done; echo > saved' EXIT; echo > ready\n";
+        registry.input("saves", line).await.unwrap();
+        let file = |name: &str| directory.path().join(name);
+        let pause = std::time::Duration::from_millis(5);
+        while !file("ready").exists() {
+            tokio::time::sleep(pause).await;
+        }
+        // It cannot end yet, so whoever waits for it waits for all of the time.
+        let started = std::time::Instant::now();
+        registry.kill_root(directory.path()).await;
+        registry.wait_for_shells(other.path()).await;
+        let (waited, saved) = (started.elapsed(), file("saved").exists());
+        let waiting = registry.clone();
+        let root = directory.path().to_owned();
+        let removal = tokio::spawn(async move { waiting.wait_for_shells(&root).await });
+        std::fs::write(file("go"), "").unwrap();
+        removal.await.unwrap();
+        // Only now, since a panic waits for the shell to end.
+        assert!(waited < super::SHELLS_END_TIMEOUT);
+        assert!(!saved);
+        assert!(file("saved").exists());
     }
 
     #[tokio::test]
