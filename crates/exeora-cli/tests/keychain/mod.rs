@@ -30,7 +30,7 @@ impl Keychain {
         std::thread::spawn(move || {
             let mut open = Vec::new();
             for stream in listener.incoming().map_while(Result::ok) {
-                let peer = Builder::unix_stream(stream)
+                let peer = Builder::async_io_unix_stream(stream)
                     .server(Guid::generate())
                     .unwrap()
                     .p2p()
