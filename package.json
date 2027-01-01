@@ -60,15 +60,15 @@
     "plugin:check:submission": "bun run scripts/check-openai-submission.ts"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.9",
+    "@biomejs/biome": "2.6.12",
     "@exeora/design": "workspace:*",
-    "@playwright/test": "1.65.1",
+    "@playwright/test": "1.66.1",
     "@resvg/resvg-js": "^2.6.2",
     "@types/node": "latest",
     "ajv": "8.20.0",
-    "fflate": "^0.8.3",
-    "material-icon-theme": "5.40.0",
-    "typescript": "7.0.2",
+    "fflate": "^0.8.4",
+    "material-icon-theme": "5.41.0",
+    "typescript": "7.1.2",
     "vitest": "^4.1.12",
     "zod": "^4.6.7"
   }
